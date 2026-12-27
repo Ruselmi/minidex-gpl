@@ -48,7 +48,7 @@ public class Process {
         throw new droiduin.NotImplemented("android.os.Process#getExclusiveCores()");
     }
     public static final int getGidForName(String p0) {
-        throw new droiduin.NotImplemented("android.os.Process#getGidForName(java.lang.String)");
+        return AndroidIds.forName(p0);
     }
     public static final int getSdkSandboxUidForAppUid(int p0) {
         throw new droiduin.NotImplemented("android.os.Process#getSdkSandboxUidForAppUid(int)");
@@ -71,7 +71,7 @@ public class Process {
         return THREAD_PRIORITY_DEFAULT; // setThreadPriority is ignored (see below)
     }
     public static final int getUidForName(String p0) {
-        throw new droiduin.NotImplemented("android.os.Process#getUidForName(java.lang.String)");
+        return AndroidIds.forName(p0);
     }
     public static final boolean is64Bit() {
         return System.getProperty("os.arch").contains("64");
