@@ -131,14 +131,24 @@ pub(crate) fn class_file(t: &Translator, def: &ClassDef) -> Result<ClassFile> {
                 .push(inner_class_entry(dex, internal_name(dex, inner.ty)?, &n)?);
         }
     }
-    // Members defined in another dex: their own flags and name are out of reach here.
+    // Those another dex of the app defines (TikTok's optimizer splits them so), read there.
+    if let Some(class) = t.app.class_of(t.dex_index, def.ty) {
+        for (d, inner) in t.app.nested_elsewhere(class) {
+            let dex = &t.app.dexes[d];
+            if let Some(n) = nesting(dex, &inner.annotations)? {
+                cf.inner_classes
+                    .push(inner_class_entry(dex, internal_name(dex, inner.ty)?, &n)?);
+            }
+        }
+    }
+    // Listed members the app does not define: their own flags and name are unknown.
     // HotSpot reads a class's flags and simple name only from its own entry.
     for m in members {
         let &EncodedValue::Type(ty) = m else {
             return Err(bad_annotation("MemberClasses"));
         };
-        if t.nested_in(def.ty).all(|c| c.ty != ty) {
-            let inner = internal_name(dex, ty)?;
+        let inner = internal_name(dex, ty)?;
+        if cf.inner_classes.iter().all(|e| e.inner != inner) {
             let name = member_simple_name(&this, &inner).to_owned();
             cf.inner_classes.push(InnerClass {
                 inner,
@@ -855,6 +865,36 @@ mod tests {
         assert_eq!(member_simple_name("a/Outer", "a/Outer$In$ner"), "In$ner");
         assert_eq!(member_simple_name("a/Outer", "b/Elsewhere$Name"), "Name");
         assert_eq!(member_simple_name("a/Outer", "b/Plain"), "Plain");
+    }
+
+    /// An outer class and its member in different dexes agree on `InnerClasses` (HotSpot's
+    /// reflection throws `IncompatibleClassChangeError` when they don't).
+    #[test]
+    fn nested_class_in_another_dex() {
+        let mut a = DexBuilder::default();
+        let outer = a.class("LOuter;", 1, vec![]);
+        a.0.classes = vec![outer];
+        let mut b = DexBuilder::default();
+        let outer_ty = b.t("LOuter;");
+        let annos = vec![
+            b.inner_class(Some("In"), access::PRIVATE | access::STATIC),
+            b.anno(
+                VISIBILITY_SYSTEM,
+                "Ldalvik/annotation/EnclosingClass;",
+                vec![("value", V::Type(outer_ty))],
+            ),
+        ];
+        let inner = b.class("LX;", 0, annos);
+        b.0.classes = vec![inner];
+        let dexes = [a.0, b.0];
+        let app = crate::translate::App::new(&dexes, &crate::translate::NoClassInfo);
+        let entries = |d: usize| {
+            let t = Translator::new(&app, d);
+            class_file(&t, &dexes[d].classes[0]).unwrap().inner_classes
+        };
+        assert_eq!(entries(0), entries(1));
+        assert_eq!(entries(0).len(), 1);
+        assert_eq!(entries(0)[0].access, access::PRIVATE | access::STATIC);
     }
 
     /// Outer lists its members and anonymous classes; each nested class lists itself.

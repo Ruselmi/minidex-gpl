@@ -17,6 +17,8 @@ mod libraries;
 mod parse;
 mod rename;
 
+pub use rename::renamed_class;
+
 #[cfg(test)]
 pub(crate) use builder::DexBuilder;
 pub use decode::{decode, insn_units};

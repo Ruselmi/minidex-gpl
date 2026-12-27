@@ -78,7 +78,7 @@
 //! android-15.0.0_r36.
 
 use std::{
-    ffi::{CStr, c_char, c_void},
+    ffi::{CStr, CString, c_char, c_void},
     ptr,
     sync::OnceLock,
 };
@@ -437,7 +437,15 @@ unsafe fn for_name(
         for (d, &c) in buf.iter_mut().zip(jni_name) {
             *d = if c == b'/' { b'.' } else { c };
         }
-        let jname = f.NewStringUTF.unwrap_unchecked()(env, buf.as_ptr().cast());
+        // An app's own class in a `java/` package is found under its translated name, which
+        // `forName` must be asked for: the JVM checks the name of what a loader returns.
+        let renamed = jni_name
+            .starts_with(b"java/")
+            .then(|| dex2class::dex::renamed_class(CStr::from_ptr(name).to_str().ok()?))
+            .flatten()
+            .and_then(|n| CString::new(n.replace('/', ".")).ok());
+        let dotted_name = renamed.as_ref().map_or(buf.as_ptr().cast(), |n| n.as_ptr());
+        let jname = f.NewStringUTF.unwrap_unchecked()(env, dotted_name);
         if jname.is_null() {
             return ptr::null_mut();
         }

@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use super::ClassInfo;
 use super::codegen::{self, SyntheticInit};
 use super::enums;
+use super::meta;
 use crate::dex::{ClassDef, Dex};
 
 /// All dex files of an app, with app-wide class ids: class def `i` of dex `d` is class
@@ -22,6 +23,8 @@ pub struct App<'a> {
     /// Per dex: the class of each type (by type index) a dex of the app defines, else
     /// `u32::MAX`. A type defined twice is the first dex's, as on ART.
     classes: Vec<Vec<u32>>,
+    /// `(enclosing class, nested class)` where the two are in different dexes, sorted.
+    nested: Vec<(u32, u32)>,
     /// Constructors to add, sorted by class.
     inits: Vec<SyntheticInit>,
     /// [`enums::constant_names`] of the enums annotations have named so far, by class.
@@ -53,11 +56,39 @@ impl<'a> App<'a> {
             info,
             base,
             classes,
+            nested: Vec::new(),
             inits: Vec::new(),
             enum_names: Mutex::default(),
         };
+        app.nested = app.nested_across_dexes();
         app.inits = codegen::synthetic_inits(&app);
         app
+    }
+
+    fn nested_across_dexes(&self) -> Vec<(u32, u32)> {
+        let mut nested = Vec::new();
+        for (d, dex) in self.dexes.iter().enumerate() {
+            for (i, def) in dex.classes.iter().enumerate() {
+                let outer = meta::enclosing_type(dex, def).and_then(|ty| self.class_of(d, ty));
+                if let Some(outer) = outer.filter(|&o| self.def(o).0 != d) {
+                    nested.push((outer, self.class_at(d, i)));
+                }
+            }
+        }
+        nested.sort_unstable();
+        nested
+    }
+
+    /// The dex index and class def of each class nested in `class` that another dex defines.
+    pub(crate) fn nested_elsewhere(
+        &self,
+        class: u32,
+    ) -> impl Iterator<Item = (usize, &'a ClassDef)> + '_ {
+        let start = self.nested.partition_point(|&(outer, _)| outer < class);
+        self.nested[start..]
+            .iter()
+            .take_while(move |&&(outer, _)| outer == class)
+            .map(|&(_, inner)| self.def(inner))
     }
 
     /// The class of type `ty` of dex `dex`, if a dex of the app defines it.

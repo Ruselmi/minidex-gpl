@@ -165,11 +165,26 @@ public class BaseDexClassLoader extends ClassLoader {
      * native code passes (the Android Games SDK's {@code loadClass} helper asks the activity's
      * loader for {@code dalvik/system/PathClassLoader}). The JDK's loaders take only binary
      * names: the framework's then fails with {@code NoClassDefFoundError} ("IllegalName"),
-     * not {@code ClassNotFoundException}.
+     * not {@code ClassNotFoundException}. An app's own class in a {@code java.*} package that
+     * Android lacks is named as the translator renamed it (crates/dex2class/src/dex/rename.rs).
      */
     static String binaryName(String name) {
-        return name.indexOf('/') >= 0 ? name.replace('/', '.') : name;
+        if (name.indexOf('/') >= 0) {
+            name = name.replace('/', '.');
+        }
+        if (name.startsWith("java.")) {
+            int end = name.indexOf('.', 5);
+            if (end > 0 && !JAVA_PACKAGES.contains(name.substring(5, end))) {
+                return "java_" + name.substring(4);
+            }
+        }
+        return name;
     }
+
+    /** The packages under {@code java} of Android and the JDK. */
+    private static final java.util.Set<String> JAVA_PACKAGES = java.util.Set.of("applet", "awt",
+            "beans", "io", "lang", "math", "net", "nio", "rmi", "security", "sql", "text", "time",
+            "util");
 
     /** {@link #parent}, for {@code DelegateLastClassLoader}. */
     final ClassLoader parent() {
