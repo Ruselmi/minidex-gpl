@@ -413,6 +413,7 @@ public class MainActivity extends Activity {
         Log.d(TAG, "hello " + hello("java"));
         Log.d(TAG, "twice " + twice(21) + " " + twice("abc"));
         Log.d(TAG, "add " + add(40, 2));
+        Log.d(TAG, "java.com class " + java.com.example.Controller.name());
         Log.d(TAG, "libc " + libc());
         Log.d(TAG, "trap " + trapHook());
         try {

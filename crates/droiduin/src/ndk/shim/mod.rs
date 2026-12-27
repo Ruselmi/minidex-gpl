@@ -3,7 +3,7 @@
 //!
 //! A lookup asks the translated functions first (libc: [`malloc`] when counting the app's
 //! allocations, [`bionic`], [`auxv`], [`exit`], [`fortify`], [`stdio`], [`procfs`], [`signal`],
-//! [`netdb`], [`passwd`], [`sem`], [`thread`], [`pattern`], [`dl`]; [`log`]; libandroid and friends:
+//! [`netdb`], [`passwd`], [`sem`], [`thread`], [`pattern`], [`locale`], [`dl`]; [`log`]; libandroid and friends:
 //! [`android`], [`shared_memory`], [`hardware_buffer`], [`configuration`], [`bitmap`],
 //! [`image_decoder`], [`window`], [`activity`], [`looper`], [`input`], [`choreographer`],
 //! [`trace`], [`sensor`], [`font`], [`surface_control`]; libsync, [`sync`]; [`egl`] (with [`buffer_texture`]);
@@ -43,6 +43,7 @@ mod icu;
 mod image_decoder;
 mod input;
 mod jvm_signals;
+mod locale;
 mod log;
 mod looper;
 mod malloc;
@@ -258,6 +259,7 @@ pub(crate) fn lookup(lib: &SystemLib, name: &[u8]) -> Option<usize> {
         .or_else(|| signal::lookup(name))
         .or_else(|| netdb::lookup(name))
         .or_else(|| passwd::lookup(name))
+        .or_else(|| locale::lookup(name))
         .or_else(|| sem::lookup(name))
         .or_else(|| thread::lookup(name))
         .or_else(|| pattern::lookup(name))

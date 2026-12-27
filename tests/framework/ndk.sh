@@ -50,6 +50,8 @@
 # transitions, fixed blocks, positions and timestamps; an output fed by blocking writes,
 # primed before start, paused and flushed; an input read with blocking reads, silence in
 # real time, its open failing with the microphone denied; the callback timings are logged),
+# bionic's locale (a dot in strtod under a host locale with a decimal comma, no other locale
+# settable), an app class in a java.com package from Java and through FindClass,
 # FileDescriptor.descriptor
 # (ART's name for HotSpot's fd) on the main thread and an attached one, FindClass with an
 # exception pending (finds the class, the exception stays), a native thread with a 32 KiB
@@ -120,10 +122,13 @@ sh tests/build.sh -p droiduin -p system -p wl-inject
 root=target/framework-tests/ndk
 rm -rf "$root"
 want='D/NdkNative: JNI_OnLoad found MainActivity
+D/NdkNative: locale C.UTF-8 strtod 5 after "" 5 comma locale refused
+D/NdkNative: java/com class found
 D/NdkNative: auxv hwcap kernel 1 hwcap2 kernel 1 absent 0 enoent 1 execfn /system/bin/app_process64
 D/Ndk: hello from native, java
 D/Ndk: twice 42 6
 D/Ndk: add 42
+D/Ndk: java.com class loaded
 I/NdkNative: thread said 42
 D/Ndk: libc created=0 thread=42 caught=42 string=12345
 D/Ndk: trap hooked 995 after 5 dlopen=1 segv=0 usr1=1 jail=42 1011
@@ -168,7 +173,24 @@ D/Ndk: process exec argc 3 pb args init 1 env pb dep found ld unset execfn argv0
 window='D/Ndk: window 300x200 posted 3 yv12 stride 160 center #c2185b'
 gl='D/Ndk: gl read #2e7d32 swapped 1 error 0x0 pbuffer flushed 1'
 
-log=$(DROIDUIN_ROOT=$root target/debug/droiduin run --framework target/framework \
+# A host locale with a decimal comma (xx_XX, built here), which creating the VM adopts:
+# hostlocale.c makes setlocale(category, "") pick it. Skipped without glibc's localedef.
+preload=
+locales=$PWD/$root-locale
+mkdir -p "$locales"
+printf '%s\n' 'comment_char %' 'escape_char /' LC_NUMERIC 'decimal_point ","' \
+    'thousands_sep "."' 'grouping 3;3' 'END LC_NUMERIC' > "$locales/xx_XX"
+# It warns of the categories left out (exit status 1), and writes the locale with -c.
+localedef -c -i "$locales/xx_XX" -f UTF-8 "$locales/xx_XX.UTF-8" > /dev/null 2>&1 || true
+if [ -f "$locales/xx_XX.UTF-8/LC_NUMERIC" ]; then
+    cc -shared -fPIC -O1 -DLOCALES="\"$locales\"" -o "$locales/hostlocale.so" \
+        tests/framework/ndk/hostlocale.c -ldl
+    preload=$locales/hostlocale.so
+else
+    echo "ndk.sh: no localedef, the comma locale is skipped" >&2
+fi
+
+log=$(LD_PRELOAD=$preload DROIDUIN_ROOT=$root target/debug/droiduin run --framework target/framework \
     -J-Ddroiduin.headless=1 tests/apks/ndk/build/ndk.apk 2>&1) || {
     echo "FAIL: droiduin run exited nonzero:" >&2
     echo "$log" >&2

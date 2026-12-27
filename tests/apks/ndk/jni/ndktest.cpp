@@ -45,6 +45,8 @@ int snprintf(char *, size_t, const char *, ...);
 int pthread_create(pthread_t *, const void *, void *(*)(void *), void *);
 int pthread_join(pthread_t, void **);
 int __android_log_print(int prio, const char *tag, const char *fmt, ...);
+char *setlocale(int category, const char *name);
+double strtod(const char *s, char **end);
 struct AAssetManager;
 struct AAsset;
 AAssetManager *AAssetManager_fromJava(JNIEnv *env, jobject assets);
@@ -1942,6 +1944,13 @@ extern "C" jint JNI_OnLoad(JavaVM *vm, void *) {
     static const JNINativeMethod probe[] = {{"directProbe", "(Ljava/nio/Buffer;[Ljava/nio/Buffer;)Ljava/lang/String;", (void *)direct_probe}};
     if (RegisterNatives(env, c, probe, 1) != 0) return -1;
     __android_log_print(3, "NdkNative", "JNI_OnLoad found %s", "MainActivity");
+    // bionic has one locale: numbers use a dot whatever the host's, and others are refused.
+    __android_log_print(3, "NdkNative", "locale %s strtod %d after \"\" %d comma locale %s",
+                        setlocale(6, nullptr), (int)(strtod("0.5", nullptr) * 10),
+                        setlocale(6, "") ? (int)(strtod("0.5", nullptr) * 10) : -1,
+                        setlocale(6, "xx_XX.UTF-8") ? "set" : "refused");
+    __android_log_print(3, "NdkNative", "java/com class %s",
+                        FindClass(env, "java/com/example/Controller") ? "found" : "missing");
     auxv_check();
     // ART's GetVersion is JNI_VERSION_1_6, which Play's PairIP returns from its JNI_OnLoad
     // (HotSpot's own would fail the load).

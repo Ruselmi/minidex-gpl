@@ -187,7 +187,31 @@ pub fn create_vm(lib: &Path, opts: &[String]) -> Result<JavaVM> {
     if rc != JNI_OK {
         return Err(format!("JNI_CreateJavaVM failed with code {rc}").into());
     }
+    reset_c_locale();
     Ok(unsafe { JavaVM::from_raw(vm)? })
+}
+
+/// Puts the C library's locale back to bionic's only one, `C.UTF-8`. Creating the VM ran
+/// `setlocale(LC_ALL, "")` (the JDK reads `user.language` and the encodings from it, once), so
+/// under a host locale with a decimal comma `strtod("0.5")` in native code gave 0: Skia
+/// rejected its own shaders (Chrome's GPU process crashed again and again) and games misread
+/// their data. Apps' own `setlocale` calls never reach glibc (`ndk::shim::locale`).
+fn reset_c_locale() {
+    // SAFETY: valid C strings; at startup, before app code and its threads run.
+    unsafe {
+        if libc::setlocale(libc::LC_ALL, c"C.UTF-8".as_ptr()).is_null() {
+            // A host without that locale keeps its own character set (UTF-8), nothing else.
+            for category in [
+                libc::LC_NUMERIC,
+                libc::LC_TIME,
+                libc::LC_COLLATE,
+                libc::LC_MONETARY,
+                libc::LC_MESSAGES,
+            ] {
+                libc::setlocale(category, c"C".as_ptr());
+            }
+        }
+    }
 }
 
 /// Puts `SIGSEGV` and `SIGBUS` back to their default action before the VM installs its
