@@ -43,6 +43,26 @@ pub struct Effective {
     pub tts_engine: Option<String>,
 }
 
+/// `Settings.System` values Android's settings provider writes on a new device, which apps
+/// read without a default (`getInt` throws `SettingNotFoundException` for a missing one).
+/// AOSP `SettingsProvider` `DatabaseHelper.loadSystemSettings`, `res/values/defaults.xml`.
+fn initial(ns: Namespace, key: &str) -> Option<&'static str> {
+    if ns != Namespace::System {
+        return None;
+    }
+    Some(match key {
+        "accelerometer_rotation" => "0",
+        "dtmf_tone" => "1",
+        "haptic_feedback_enabled" => "1",
+        "pointer_speed" => "0",
+        "screen_brightness" => "102",
+        "screen_brightness_mode" => "0",
+        "screen_off_timeout" => "60000",
+        "sound_effects_enabled" => "1",
+        _ => return None,
+    })
+}
+
 impl Effective {
     pub fn resolve(store: &Store, host: &Host) -> Effective {
         fn or<T>(pref: Pref<T>, host: Option<T>) -> Option<T> {
@@ -107,7 +127,10 @@ impl Effective {
         match self.derived(ns, key) {
             Derived::Value(v) => Some(v),
             Derived::Unset => None,
-            Derived::Stored => store.get(ns, key).map(str::to_owned),
+            Derived::Stored => store
+                .get(ns, key)
+                .or_else(|| initial(ns, key))
+                .map(str::to_owned),
         }
     }
 
@@ -287,6 +310,18 @@ mod tests {
         );
         assert_eq!(get(Namespace::Global, "adb_enabled").as_deref(), Some("0"));
         assert_eq!(get(Namespace::Global, "missing"), None);
+    }
+
+    #[test]
+    fn system_settings_android_seeds_always_exist() {
+        let mut store = Store::default();
+        let get = |store: &Store, ns| {
+            Effective::resolve(store, &Host::default()).lookup(store, ns, "accelerometer_rotation")
+        };
+        assert_eq!(get(&store, Namespace::System).as_deref(), Some("0"));
+        assert_eq!(get(&store, Namespace::Global), None);
+        store.set(Namespace::System, "accelerometer_rotation", "1");
+        assert_eq!(get(&store, Namespace::System).as_deref(), Some("1"));
     }
 
     #[test]
