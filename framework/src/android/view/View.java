@@ -3036,7 +3036,8 @@ public class View implements android.view.accessibility.AccessibilityEventSource
         if (requestLayout) {
             requestLayout();
         }
-        invalidate();
+        // Not the overridable invalidate(): this may run in View's constructor.
+        invalidateInternal();
     }
 
     /** The background Drawable; a plain color background becomes a ColorDrawable on request. */
