@@ -53,6 +53,7 @@ mod launch;
 mod links;
 mod live_settings;
 mod logcat;
+mod login_session;
 mod manifest;
 mod mem_trim;
 mod microg;

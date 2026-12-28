@@ -78,10 +78,13 @@ pub(crate) fn force_stopped(prefix: &Prefix, package: &str) -> io::Result<()> {
 }
 
 /// `droiduin boot-completed`: tells the prefix's broker the user's session started, so it
-/// sends `BOOT_COMPLETED` to the apps that receive it (the login unit `droiduin-boot.service`).
+/// sends `BOOT_COMPLETED` to the apps that receive it. With `--wait-session` (the login unit
+/// `droiduin-boot.service`), once the graphical session is ready.
 pub fn boot_completed(args: &[String]) -> crate::Result<()> {
-    if !args.is_empty() {
-        return Err(crate::USAGE.into());
+    match args {
+        [] => {}
+        [flag] if flag == "--wait-session" => crate::login_session::wait()?,
+        _ => return Err(crate::USAGE.into()),
     }
     send_boot_completed(&Prefix::from_env()?)?;
     Ok(())

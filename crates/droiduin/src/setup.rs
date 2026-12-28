@@ -26,7 +26,7 @@
 //! `~/.config/systemd/user`) and the socket is enabled and started: the first app to connect
 //! starts the broker. The login unit `droiduin-boot.service` goes there too, enabled only while
 //! an installed package receives `BOOT_COMPLETED` ([`sync_boot_unit`]): at each login it runs
-//! `droiduin boot-completed`. Without systemd, or for another prefix, the first app starts it itself
+//! `droiduin boot-completed` once the desktop is ready (`login_session`). Without systemd, or for another prefix, the first app starts it itself
 //! (`system::client`).
 //!
 //! Installed apps' desktop entries are then rewritten by the installed binary

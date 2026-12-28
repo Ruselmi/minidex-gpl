@@ -1,6 +1,9 @@
 # Installed by `droiduin setup` (which fills in the path): at login, tells droiduin-system the
 # session started, so the Android apps that receive BOOT_COMPLETED get it and set their alarms
 # again, as on a phone's boot (alarms end with the broker, as Android's with a reboot).
+# default.target comes before the desktop is ready, and graphical-session.target never comes on
+# some compositors, so the command itself waits for the session. Type=exec: default.target
+# doesn't wait for it.
 [Unit]
 Description=Droiduin: BOOT_COMPLETED to Android apps at login
 Requires=droiduin-system.socket
@@ -8,8 +11,8 @@ After=droiduin-system.socket
 ConditionPathExists=@BIN@/droiduin
 
 [Service]
-Type=oneshot
-ExecStart=@BIN@/droiduin boot-completed
+Type=exec
+ExecStart=@BIN@/droiduin boot-completed --wait-session
 
 [Install]
 WantedBy=default.target
