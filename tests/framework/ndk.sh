@@ -313,6 +313,9 @@ cenv() {
         DBUS_SESSION_BUS_ADDRESS="unix:path=$ct/no-bus" DBUS_SYSTEM_BUS_ADDRESS="unix:path=$ct/no-bus" \
         DROIDUIN_ROOT="$croot" "$@"
 }
+# arm64-bridge.sh runs the same app, whose forked child dumps core on purpose: not meanwhile.
+exec 8> target/.ndk-dumps.lock
+flock 8
 since=$(date +%s)
 cenv target/debug/droiduin install --framework target/framework tests/apks/ndk/build/ndk.apk > /dev/null 2>&1
 clog=$ct/run.log
@@ -402,6 +405,7 @@ if command -v journalctl > /dev/null; then
     )
     [ -z "$dumped" ] || cfail "a core dump (see coredumpctl): $dumped"
 fi
+flock -u 8
 syslog=$croot/log/droiduin-system.log
 k=com.example.ndk/com.example.ndk:crashy
 want="W/droiduin-system: $k crashed

@@ -175,9 +175,13 @@ echo "$log" | grep -qF 'runs through ARM translation, which is not available' ||
     fail "the arm64 libraries were removed without the bridge"
 
 # ---- an app with x86_64 code never sees the bridge, on or not ----
+# Not while ndk.sh checks that its run of this app dumps no core: this one does, on purpose.
+exec 8> target/.ndk-dumps.lock
+flock 8
 log=$(droiduin run --framework target/framework \
     -J-Ddroiduin.headless=1 \
     tests/apks/ndk/build/ndk.apk 2>&1) || fail "the x86_64 app's run exited nonzero" "$log"
+flock -u 8
 echo "$log" | grep -qxF 'D/Ndk: add 42' || fail "the x86_64 app's natives" "$log"
 head -n 1 "$root/data/app/com.example.ndk/lib/.stamp" | grep -q '^abi ' &&
     fail "the x86_64 app's libraries are marked for the bridge"
