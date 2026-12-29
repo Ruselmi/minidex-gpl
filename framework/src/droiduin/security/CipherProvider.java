@@ -14,9 +14,11 @@ import javax.crypto.Cipher;
 import javax.crypto.CipherSpi;
 import javax.crypto.IllegalBlockSizeException;
 import javax.crypto.NoSuchPaddingException;
+import javax.crypto.SecretKey;
 import javax.crypto.ShortBufferException;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * Ciphers Android's Conscrypt offers under names or parameters the JDK's refuse, each over the
@@ -32,9 +34,15 @@ import javax.crypto.spec.IvParameterSpec;
  *   <li>{@code PKCS7Padding} is Conscrypt's alias of {@code PKCS5Padding} for AES (ECB, CBC)
  *       and DESede (CBC), which the JDK does not know (game SDKs decrypt their settings with
  *       {@code AES/ECB/PKCS7Padding}).
+ *   <li>Any secret key whose material has a valid size will do, whatever algorithm it names:
+ *       Conscrypt never looks at that, the JDK's ciphers do ("Wrong algorithm: AES or Rijndael
+ *       required"; Supercell's games name their key after the transformation). Under the names
+ *       the JDK has too, only such keys come here. A {@code Cipher} first used with a properly
+ *       named key stays the JDK's, and then still refuses one that isn't.
  * </ul>
  *
- * <p>Reference: Conscrypt {@code OpenSSLAeadCipher.engineInitInternal} and
+ * <p>Reference: Conscrypt {@code OpenSSLAeadCipher.engineInitInternal},
+ * {@code OpenSSLCipher.checkAndSetEncodedKey} and
  * {@code OpenSSLProvider} (the {@code PKCS7Padding} aliases) @ android-15.0.0_r36.
  */
 public final class CipherProvider extends Provider {
@@ -52,9 +60,31 @@ public final class CipherProvider extends Provider {
         for (String alg : new String[] {"AES/ECB/", "AES/CBC/", "DESEDE/CBC/"}) {
             cipher(alg + "PKCS7Padding", alg + "PKCS5Padding");
         }
+        for (String transformation : new String[] {
+                "AES/ECB/NoPadding", "AES/ECB/PKCS5Padding", "AES/CBC/NoPadding",
+                "AES/CBC/PKCS5Padding", "AES/CTR/NoPadding", "DESEDE/CBC/NoPadding",
+                "DESEDE/CBC/PKCS5Padding"}) {
+            cipher(transformation, transformation);
+        }
     }
 
-    /** Cipher {@code transformation}, over the JDK's {@code jdkTransformation}. */
+    /** The JDK's key algorithm for {@code transformation}. */
+    private static String algorithm(String transformation) {
+        return transformation.startsWith("AES") ? "AES" : "DESede";
+    }
+
+    /** Whether {@code key} is one the JDK's {@code algorithm} cipher takes by its name. */
+    private static boolean named(Key key, String algorithm) {
+        String name = key.getAlgorithm();
+        return algorithm.equalsIgnoreCase(name) || (algorithm.equalsIgnoreCase("AES")
+                ? "Rijndael".equalsIgnoreCase(name) : "TripleDES".equalsIgnoreCase(name));
+    }
+
+    /**
+     * Cipher {@code transformation}, over the JDK's {@code jdkTransformation}. Where both are
+     * the same it is only for keys the JDK's refuses by their name: {@code Cipher.init} passes
+     * it over for the others, which go to SunJCE directly.
+     */
     private void cipher(String transformation, String jdkTransformation) {
         putService(new Service(this, "Cipher", transformation, Spi.class.getName(), null, null) {
             @Override
@@ -62,11 +92,20 @@ public final class CipherProvider extends Provider {
                     throws NoSuchAlgorithmException {
                 return new Spi(transformation, jdkTransformation);
             }
+
+            @Override
+            public boolean supportsParameter(Object key) {
+                return !transformation.equals(jdkTransformation)
+                        || transformation.contains("/GCM/")
+                        || key instanceof SecretKey secret && secret.getEncoded() != null
+                                && !named(secret, algorithm(transformation));
+            }
         });
     }
 
     private static final class Spi extends CipherSpi {
         private final Cipher jdk;
+        private final String algorithm;
         /** The transformation's mode and padding, as asked for. */
         private final String mode;
         private final String padding;
@@ -78,8 +117,19 @@ public final class CipherProvider extends Provider {
                 throw new NoSuchAlgorithmException(transformation, e);
             }
             String[] parts = transformation.split("/");
+            algorithm = algorithm(transformation);
             mode = parts[1];
             padding = parts[2];
+        }
+
+        /** {@code key} under the name the JDK's cipher wants. */
+        private Key key(Key key) {
+            if (!(key instanceof SecretKey) || named(key, algorithm)) {
+                return key;
+            }
+            byte[] encoded = key.getEncoded();
+            return encoded == null || encoded.length == 0 ? key
+                    : new SecretKeySpec(encoded, algorithm);
         }
 
         // The service is the whole transformation: the mode and padding are never set apart.
@@ -129,7 +179,7 @@ public final class CipherProvider extends Provider {
         @Override
         protected void engineInit(int opmode, Key key, SecureRandom random)
                 throws InvalidKeyException {
-            jdk.init(opmode, key, random);
+            jdk.init(opmode, key(key), random);
         }
 
         @Override
@@ -139,14 +189,14 @@ public final class CipherProvider extends Provider {
             if (params instanceof IvParameterSpec iv && mode.equals("GCM")) {
                 params = new GCMParameterSpec(DEFAULT_TAG_BITS, iv.getIV());
             }
-            jdk.init(opmode, key, params, random);
+            jdk.init(opmode, key(key), params, random);
         }
 
         @Override
         protected void engineInit(int opmode, Key key, AlgorithmParameters params,
                 SecureRandom random) throws InvalidKeyException,
                 InvalidAlgorithmParameterException {
-            jdk.init(opmode, key, params, random);
+            jdk.init(opmode, key(key), params, random);
         }
 
         @Override

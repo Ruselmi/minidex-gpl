@@ -7,7 +7,7 @@ import javax.crypto.spec.SecretKeySpec;
 /**
  * Ciphers under Android's (Conscrypt's) names and parameters: PKCS7Padding as PKCS5Padding
  * for AES (ECB, CBC) and DESede (CBC), bytes for bytes, and AES-GCM taking its nonce as an
- * IvParameterSpec.
+ * IvParameterSpec, and keys that name another algorithm, which only then leave the JDK's cipher.
  */
 public class CipherProviderTest {
     static void check(boolean ok, String what) {
@@ -47,6 +47,29 @@ public class CipherProviderTest {
         byte[] box = gcm.doFinal("note".getBytes("UTF-8"));
         gcm.init(Cipher.DECRYPT_MODE, key, new IvParameterSpec(nonce));
         check(new String(gcm.doFinal(box), "UTF-8").equals("note"), "GCM with an IV spec");
+
+        // In the app's provider order: before SunJCE.
+        java.security.Security.insertProviderAt(p, 1);
+        IvParameterSpec iv = new IvParameterSpec(new byte[16]);
+        SecretKeySpec misnamed = new SecretKeySpec(new byte[32], "AES/CBC/PKCS5Padding");
+        SecretKeySpec named = new SecretKeySpec(new byte[32], "AES");
+        for (String t : new String[] {"AES/CBC/PKCS5Padding", "AES/CTR/NoPadding",
+                "AES/CBC/PKCS7Padding"}) {
+            Cipher c = Cipher.getInstance(t);
+            c.init(Cipher.ENCRYPT_MODE, misnamed, iv);
+            byte[] sealed = c.doFinal("note".getBytes("UTF-8"));
+            c = Cipher.getInstance(t);
+            c.init(Cipher.DECRYPT_MODE, named, iv);
+            check(new String(c.doFinal(sealed), "UTF-8").equals("note"), t + " misnamed key");
+            check(t.contains("PKCS7") || c.getProvider().getName().equals("SunJCE"),
+                    t + " by " + c.getProvider());
+        }
+        try {
+            Cipher.getInstance("AES/CBC/PKCS5Padding").init(Cipher.ENCRYPT_MODE,
+                    new SecretKeySpec(new byte[7], "x"), iv);
+            check(false, "7-byte key taken");
+        } catch (java.security.InvalidKeyException expected) {
+        }
         System.out.println("ok: CipherProvider");
     }
 }
