@@ -1539,7 +1539,9 @@ public class Activity extends android.view.ContextThemeWrapper implements androi
     private Runnable mFinishRequest;
     private Thread mUiThread;
     private int mVolumeControlStream = android.media.AudioManager.USE_DEFAULT_STREAM_TYPE;
-    private android.os.Handler mHandler;
+    /** From construction on, as in AOSP: an app's constructor may post through it. */
+    private final android.os.Handler mHandler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
     /** The window; its decor view is added to a ViewRoot when the Activity first resumes. */
     private droiduin.view.PhoneWindow mWindow;
     /** The bar of the toolbar given to {@link #setActionBar}. */
@@ -1680,7 +1682,6 @@ public class Activity extends android.view.ContextThemeWrapper implements androi
         mTitle = loadLabel(mActivityInfo);
         mFinishRequest = finishRequest;
         mUiThread = Thread.currentThread();
-        mHandler = new android.os.Handler(android.os.Looper.getMainLooper());
         mWindow = new droiduin.view.PhoneWindow(this);
         mWindow.setCallback(this);
         mWindow.setWindowManager(null, null, null);

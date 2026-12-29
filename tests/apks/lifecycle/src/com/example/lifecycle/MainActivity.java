@@ -23,6 +23,16 @@ import android.view.WindowInsetsController;
 public class MainActivity extends Activity {
     private static final String TAG = LifecycleApp.TAG;
 
+    /** Before the activity is attached (Outfit7's splash screens): posted, not run yet. */
+    public MainActivity() {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                Log.d(TAG, "constructor post ran attached=" + (getApplication() != null));
+            }
+        });
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);

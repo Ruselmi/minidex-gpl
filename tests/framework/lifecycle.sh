@@ -43,6 +43,7 @@ D/Lifecycle: onPostCreate
 D/Lifecycle: onResume
 D/Lifecycle: onPostResume
 D/Lifecycle: onTopResumedActivityChanged true
+D/Lifecycle: constructor post ran attached=true
 D/Lifecycle: same-frame layout postOnAnimation=true,20 frameCallback=true,30
 D/Lifecycle: postDelayed fired, finishing
 D/Lifecycle: finish() returned, isFinishing=true
