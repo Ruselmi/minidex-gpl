@@ -81,20 +81,25 @@ final class KeystoreSpi extends KeyStoreSpi {
             throw new KeyStoreException("Must supply at least one Certificate with PrivateKey");
         }
         int purposes;
+        KeyLimits limits;
         if (param instanceof KeyProtection protection) {
             purposes = protection.getPurposes();
+            limits = KeyLimits.imported(key.getAlgorithm(), protection);
         } else if (holds(alias, key)) {
             // A new certificate chain for a key of the store: its authorizations stay.
-            purposes = store().entry(alias).purposes();
+            Keystore.Entry stored = store().entry(alias);
+            purposes = stored.purposes();
+            limits = stored.limits();
         } else {
             // AOSP's getLegacyKeyProtectionParameter.
             purposes = KeyProperties.PURPOSE_SIGN | KeyProperties.PURPOSE_VERIFY;
             if (KeyProperties.KEY_ALGORITHM_RSA.equalsIgnoreCase(key.getAlgorithm())) {
                 purposes |= KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT;
             }
+            limits = KeyLimits.any(key.getAlgorithm(), KeyProperties.ORIGIN_IMPORTED);
         }
         store().put(alias, new Keystore.Entry(Keystore.PRIVATE, System.currentTimeMillis(), key,
-                chain.clone(), purposes));
+                chain.clone(), purposes, limits));
     }
 
     private static void setSecretKey(String alias, SecretKey key,
@@ -113,8 +118,10 @@ final class KeystoreSpi extends KeyStoreSpi {
             throw new KeyStoreException(
                     "Only secret keys that export their key material are supported");
         }
+        KeyProtection protection = (KeyProtection) param;
         store().put(alias, new Keystore.Entry(Keystore.SECRET, System.currentTimeMillis(), key,
-                new Certificate[0], ((KeyProtection) param).getPurposes()));
+                new Certificate[0], protection.getPurposes(),
+                KeyLimits.imported(key.getAlgorithm(), protection)));
     }
 
     /** Whether {@code key} is the key stored under {@code alias}. */
@@ -138,7 +145,7 @@ final class KeystoreSpi extends KeyStoreSpi {
             throw new KeyStoreException("entry exists and is not a trusted certificate");
         }
         store().put(alias, new Keystore.Entry(Keystore.CERTIFICATE, System.currentTimeMillis(),
-                null, new Certificate[] {cert}, 0));
+                null, new Certificate[] {cert}, 0, null));
     }
 
     @Override
@@ -202,8 +209,8 @@ final class KeystoreSpi extends KeyStoreSpi {
     }
 
     /**
-     * Imports an entry. Of its {@link KeyProtection} only the purposes are kept; the JDK's
-     * ciphers enforce none of it. A {@link WrappedKeyEntry} is unwrapped with a key already in
+     * Imports an entry. Its {@link KeyProtection} is kept as the key's purposes and
+     * {@link KeyLimits}; the JDK's ciphers enforce none of it. A {@link WrappedKeyEntry} is unwrapped with a key already in
      * the store ({@link WrappedKeyImport}).
      */
     @Override

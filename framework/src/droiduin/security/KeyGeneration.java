@@ -194,7 +194,8 @@ final class KeyGeneration {
                         mSpec.getCertificateNotBefore(), mSpec.getCertificateNotAfter());
                 Keystore.get().put(mSpec.getKeystoreAlias(), new Keystore.Entry(
                         Keystore.PRIVATE, System.currentTimeMillis(), pair.getPrivate(),
-                        new Certificate[] {cert}, mSpec.getPurposes()));
+                        new Certificate[] {cert}, mSpec.getPurposes(),
+                        KeyLimits.generated(mAlgorithm, mSpec)));
                 return pair;
             } catch (java.security.GeneralSecurityException e) {
                 throw new ProviderException("Failed to generate key pair", e);
@@ -256,7 +257,7 @@ final class KeyGeneration {
                 SecretKey key = g.generateKey();
                 Keystore.get().put(mSpec.getKeystoreAlias(), new Keystore.Entry(
                         Keystore.SECRET, System.currentTimeMillis(), key, new Certificate[0],
-                        mSpec.getPurposes()));
+                        mSpec.getPurposes(), KeyLimits.generated(mAlgorithm, mSpec)));
                 return key;
             } catch (java.security.GeneralSecurityException e) {
                 throw new ProviderException("Failed to generate key", e);

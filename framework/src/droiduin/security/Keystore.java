@@ -1,5 +1,7 @@
 package droiduin.security;
 
+import android.security.keystore.KeyProperties;
+
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -44,7 +46,9 @@ import javax.crypto.spec.SecretKeySpec;
  * algorithm (UTF, empty for a certificate), key bytes (int length + PKCS#8 or raw bytes) and
  * the certificate chain (count, then each X.509 DER with its length). After the entries: magic
  * {@code PURP} and each entry's purposes, in the same order. Files written before purposes were
- * kept end without that part; their keys are authorized for any purpose.
+ * kept end without that part; their keys are authorized for any purpose. Then magic
+ * {@code LIMS} and each key's {@link KeyLimits}, in the same order (nothing for a certificate);
+ * keys of files written before that report no limits.
  */
 final class Keystore {
     static final int PRIVATE = 1;
@@ -59,13 +63,16 @@ final class Keystore {
     private static final int IV_BYTES = 12;
     private static final int TAG_BITS = 128;
     private static final int PURPOSES_MAGIC = 0x50555250; // "PURP"
+    private static final int LIMITS_MAGIC = 0x4c494d53; // "LIMS"
 
     /**
      * One alias's entry; the key is null for a trusted certificate. {@code purposes} are the
      * {@code KeyProperties.PURPOSE_*} bits the key is authorized for (0 for a certificate).
      * Only key import checks them ({@link WrappedKeyImport}): the JDK's ciphers don't.
+     * {@code limits} is null for a certificate.
      */
-    record Entry(int kind, long created, Key key, Certificate[] chain, int purposes) {
+    record Entry(int kind, long created, Key key, Certificate[] chain, int purposes,
+            KeyLimits limits) {
     }
 
     /**
@@ -121,6 +128,16 @@ final class Keystore {
     synchronized Entry entry(String alias) {
         refresh();
         return mEntries.get(alias);
+    }
+
+    /** What Android reports about {@code key}, or null when it isn't a key of this store. */
+    synchronized android.security.keystore.KeyInfo info(Key key) {
+        refresh();
+        for (java.util.Map.Entry<String, Entry> e : mEntries.entrySet()) {
+            Entry entry = e.getValue();
+            if (key.equals(entry.key())) return entry.limits().info(e.getKey(), entry);
+        }
+        return null;
     }
 
     synchronized List<String> aliases() {
@@ -231,14 +248,25 @@ final class Keystore {
                     case SECRET -> new SecretKeySpec(material, algorithm);
                     default -> null;
                 };
-                mEntries.put(alias, new Entry(kind, created, key, chain, ANY_PURPOSE));
+                mEntries.put(alias, new Entry(kind, created, key, chain, ANY_PURPOSE,
+                        key != null ? KeyLimits.any(algorithm, KeyProperties.ORIGIN_UNKNOWN)
+                                : null));
             }
             if (in.available() > 0) {
                 if (in.readInt() != PURPOSES_MAGIC) throw new IOException("bad purposes");
                 for (java.util.Map.Entry<String, Entry> e : mEntries.entrySet()) {
                     Entry entry = e.getValue();
                     e.setValue(new Entry(entry.kind(), entry.created(), entry.key(),
-                            entry.chain(), in.readInt()));
+                            entry.chain(), in.readInt(), entry.limits()));
+                }
+            }
+            if (in.available() > 0) {
+                if (in.readInt() != LIMITS_MAGIC) throw new IOException("bad limits");
+                for (java.util.Map.Entry<String, Entry> e : mEntries.entrySet()) {
+                    Entry entry = e.getValue();
+                    if (entry.key() == null) continue;
+                    e.setValue(new Entry(entry.kind(), entry.created(), entry.key(),
+                            entry.chain(), entry.purposes(), KeyLimits.read(in)));
                 }
             }
         } catch (IOException | GeneralSecurityException e) {
@@ -274,6 +302,10 @@ final class Keystore {
             }
             out.writeInt(PURPOSES_MAGIC);
             for (Entry entry : mEntries.values()) out.writeInt(entry.purposes());
+            out.writeInt(LIMITS_MAGIC);
+            for (Entry entry : mEntries.values()) {
+                if (entry.key() != null) entry.limits().write(out);
+            }
             out.flush();
             SecretKeySpec sealing = sealingKey();
             byte[] content = bytes.toByteArray();

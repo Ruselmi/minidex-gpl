@@ -6,7 +6,8 @@ import java.util.function.Supplier;
 /**
  * The {@code AndroidKeyStore} security provider: the app's key store ({@link KeystoreSpi})
  * and the generators that create keys in it ({@link KeyGeneration}): RSA and EC key pairs,
- * AES and HMAC-SHA* secret keys. Ciphers, signatures and MACs on its keys are the JDK's.
+ * AES and HMAC-SHA* secret keys; the factories only describe its keys
+ * ({@link KeystoreKeyFactory}). Ciphers, signatures and MACs on its keys are the JDK's.
  * Listed in the JDK's provider list ({@code META-INF/droiduin/java.security}); the app's data
  * dir, which holds the store, is set at process start ({@link #init}).
  */
@@ -20,6 +21,12 @@ public final class KeystoreProvider extends Provider {
         add("KeyStore", NAME, KeystoreSpi::new);
         add("KeyPairGenerator", "RSA", () -> new KeyGeneration.Pair("RSA"));
         add("KeyPairGenerator", "EC", () -> new KeyGeneration.Pair("EC"));
+        add("KeyFactory", "RSA", KeystoreKeyFactory.Pair::new);
+        add("KeyFactory", "EC", KeystoreKeyFactory.Pair::new);
+        for (String algorithm : new String[] {"AES", "HmacSHA1", "HmacSHA224", "HmacSHA256",
+                "HmacSHA384", "HmacSHA512"}) {
+            add("SecretKeyFactory", algorithm, KeystoreKeyFactory.Secret::new);
+        }
         add("KeyGenerator", "AES", () -> new KeyGeneration.Secret("AES", 128));
         add("KeyGenerator", "HmacSHA1", () -> new KeyGeneration.Secret("HmacSHA1", 160));
         add("KeyGenerator", "HmacSHA224", () -> new KeyGeneration.Secret("HmacSHA224", 224));

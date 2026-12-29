@@ -107,8 +107,10 @@ public class KeystoreSealTest {
     private static void put(Object store, String alias) throws Exception {
         Constructor<?> c = ENTRY.getDeclaredConstructors()[0];
         c.setAccessible(true);
+        Object limits = call(type("droiduin.security.KeyLimits")
+                .getDeclaredMethod("any", String.class, int.class), null, "AES", 4);
         Object entry = c.newInstance(2, 1L, new SecretKeySpec(SECRET, "AES"),
-                new Certificate[0], 3);
+                new Certificate[0], 3, limits);
         call(STORE.getDeclaredMethod("put", String.class, ENTRY), store, alias, entry);
     }
 

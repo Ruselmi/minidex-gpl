@@ -220,7 +220,8 @@ final class WrappedKeyImport {
                     };
                     Keystore.get().put(alias, new Keystore.Entry(Keystore.SECRET, now,
                             new SecretKeySpec(material, name), new Certificate[0],
-                            auths.purposes));
+                            auths.purposes,
+                            KeyLimits.any(name, KeyProperties.ORIGIN_SECURELY_IMPORTED)));
                 }
                 case ALGORITHM_RSA, ALGORITHM_EC -> {
                     if (format != FORMAT_PKCS8) throw failure(UNSUPPORTED_KEY_FORMAT, null);
@@ -235,7 +236,8 @@ final class WrappedKeyImport {
                             new X500Principal("CN=Android Keystore Key"), BigInteger.ONE,
                             new Date(0), new Date(253402300799000L));
                     Keystore.get().put(alias, new Keystore.Entry(Keystore.PRIVATE, now, key,
-                            new Certificate[] {cert}, auths.purposes));
+                            new Certificate[] {cert}, auths.purposes,
+                            KeyLimits.any(name, KeyProperties.ORIGIN_SECURELY_IMPORTED)));
                 }
                 default -> throw failure(UNSUPPORTED_ALGORITHM, null);
             }

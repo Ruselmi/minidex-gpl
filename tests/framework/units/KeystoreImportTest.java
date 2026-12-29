@@ -168,7 +168,10 @@ public class KeystoreImportTest {
         refused(-3, forOld, "old");
         Path file = dir.resolve(".droiduin_keystore");
         byte[] bytes = Files.readAllBytes(file);
-        Files.write(file, Arrays.copyOf(bytes, bytes.length - 4 - 4 * sStore.size()));
+        int end = new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1)
+                .lastIndexOf("PURP");
+        check(end > 0, "purposes in the file");
+        Files.write(file, Arrays.copyOf(bytes, end));
         KeystoreProvider.init(dir.toFile());
         set("again", forOld, "old");
     }
