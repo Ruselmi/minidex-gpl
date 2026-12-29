@@ -21,11 +21,11 @@ public final class KeystoreProvider extends Provider {
         add("KeyStore", NAME, KeystoreSpi::new);
         add("KeyPairGenerator", "RSA", () -> new KeyGeneration.Pair("RSA"));
         add("KeyPairGenerator", "EC", () -> new KeyGeneration.Pair("EC"));
-        add("KeyFactory", "RSA", KeystoreKeyFactory.Pair::new);
-        add("KeyFactory", "EC", KeystoreKeyFactory.Pair::new);
+        add("KeyFactory", "RSA", () -> new KeystoreKeyFactory.Pair());
+        add("KeyFactory", "EC", () -> new KeystoreKeyFactory.Pair());
         for (String algorithm : new String[] {"AES", "HmacSHA1", "HmacSHA224", "HmacSHA256",
                 "HmacSHA384", "HmacSHA512"}) {
-            add("SecretKeyFactory", algorithm, KeystoreKeyFactory.Secret::new);
+            add("SecretKeyFactory", algorithm, () -> new KeystoreKeyFactory.Secret());
         }
         add("KeyGenerator", "AES", () -> new KeyGeneration.Secret("AES", 128));
         add("KeyGenerator", "HmacSHA1", () -> new KeyGeneration.Secret("HmacSHA1", 160));
