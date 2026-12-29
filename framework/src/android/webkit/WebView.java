@@ -360,11 +360,12 @@ public class WebView extends android.widget.AbsoluteLayout implements android.vi
     public android.os.Looper getWebViewLooper() {
         return android.os.Looper.getMainLooper();
     }
+    /** Null, what Android gives where a renderer can't be told apart: the helper owns them. */
     public android.webkit.WebViewRenderProcess getWebViewRenderProcess() {
-        throw new droiduin.NotImplemented("android.webkit.WebView#getWebViewRenderProcess()");
+        return null;
     }
     public android.webkit.WebViewRenderProcessClient getWebViewRenderProcessClient() {
-        throw new droiduin.NotImplemented("android.webkit.WebView#getWebViewRenderProcessClient()");
+        return mRenderProcessClient;
     }
     public void goBack() {
         navigate(WebViewHost.NAV_BACK);
@@ -632,11 +633,18 @@ public class WebView extends android.widget.AbsoluteLayout implements android.vi
             onSettingsChanged();
         }
     }
+    /** Stored only: renderers that stop responding are not reported yet. */
     public void setWebViewRenderProcessClient(java.util.concurrent.Executor p0, android.webkit.WebViewRenderProcessClient p1) {
-        throw new droiduin.NotImplemented("android.webkit.WebView#setWebViewRenderProcessClient(java.util.concurrent.Executor,android.webkit.WebViewRenderProcessClient)");
+        if (p0 == null) {
+            throw new IllegalArgumentException("executor cannot be null");
+        }
+        if (p1 == null) {
+            throw new IllegalArgumentException("webViewRenderProcessClient cannot be null");
+        }
+        mRenderProcessClient = p1;
     }
     public void setWebViewRenderProcessClient(android.webkit.WebViewRenderProcessClient p0) {
-        throw new droiduin.NotImplemented("android.webkit.WebView#setWebViewRenderProcessClient(android.webkit.WebViewRenderProcessClient)");
+        mRenderProcessClient = p0;
     }
     @Deprecated public boolean shouldDelayChildPressedState() {
         return false;
@@ -709,6 +717,7 @@ public class WebView extends android.widget.AbsoluteLayout implements android.vi
             + "document.body ? document.body.scrollHeight : 0)";
     private int mRendererPriority = RENDERER_PRIORITY_IMPORTANT;
     private boolean mRendererWaivedWhenNotVisible;
+    private WebViewRenderProcessClient mRenderProcessClient;
     private boolean mCanGoBack;
     private boolean mCanGoForward;
     /** The pointer hovers over the view (between hover enter and exit). */

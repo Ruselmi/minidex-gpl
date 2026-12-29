@@ -1189,6 +1189,7 @@ DROIDUIN_AUDIO=null target/debug/wl-inject --log "$log" --script "$root/steps" -
     -J-Dwebtest.mode=scripts "$apk" || fail "wl-inject failed (scripts)" "$log"
 check "$log" "evaluateJavascript with JavaScript off" '^D/WebTest: scripts early null$'
 check "$log" "JavaScript turned on after the browser exists" '^D/WebTest: scripts first title=script$'
+check "$log" "a render process client is accepted" '^D/WebTest: scripts render client=true$'
 check "$log" "JavaScript turned off, then a reload" '^D/WebTest: scripts reload title=noscript$'
 check "$log" "evaluateJavascript after turning it off" '^D/WebTest: scripts late null$'
 echo "ok: webview JavaScript setting on a live WebView"

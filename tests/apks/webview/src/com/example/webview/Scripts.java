@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.util.Log;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.WebViewRenderProcess;
+import android.webkit.WebViewRenderProcessClient;
 
 /**
  * {@code webtest.mode=scripts}: {@code setJavaScriptEnabled} takes effect at the next page
@@ -51,6 +53,17 @@ final class Scripts {
     private void finished(WebView web) {
         if (++loads == 1) {
             Log.d(TAG, "scripts first title=" + web.getTitle());
+            // As Vungle's ads do once their page has loaded.
+            web.setWebViewRenderProcessClient(new WebViewRenderProcessClient() {
+                @Override
+                public void onRenderProcessResponsive(WebView view, WebViewRenderProcess p) {
+                }
+
+                @Override
+                public void onRenderProcessUnresponsive(WebView view, WebViewRenderProcess p) {
+                }
+            });
+            Log.d(TAG, "scripts render client=" + (web.getWebViewRenderProcessClient() != null));
             web.getSettings().setJavaScriptEnabled(false);
             web.reload();
         } else if (loads == 2) {
