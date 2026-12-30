@@ -387,8 +387,20 @@ strip_tree() {
       done
       rm -rf "$rdir/priv-app/ImsServiceEntitlement" \
              "$rdir/priv-app/QualifiedNetworksService" \
+             "$rdir/priv-app/TeleService" \
              "$rdir/media/audio/ringtones" "$rdir/media/audio/alarms" \
              "$rdir/media/audio/notifications"
+      # APEX sistem non-inti (bukan bootclasspath inti; art/i18n/media/
+      # swcodec/tethering/permission/wifi/mediaprovider dijaga).
+      for apex in com.android.virt.apex com.android.bt.apex \
+                  com.android.cellbroadcast.apex com.android.adservices.apex \
+                  com.android.healthfitness.apex \
+                  com.android.ondevicepersonalization.apex \
+                  com.android.nfcservices.apex com.android.webapp.apex \
+                  com.android.apex.cts.shim.apex com.android.uwb.apex \
+                  com.android.threadnetwork.apex; do
+        rm -f "$ROOT/apex/$apex" "$ROOT/system/apex/$apex" "$rdir/apex/$apex"
+      done
     fi
   done
 }
@@ -627,7 +639,7 @@ for stage in "$WORK/stage"/*; do
   du -sh "$stage"/* 2>/dev/null | sort -rh | head -8 | sed 's/^/    /' || true
   if [ -d "$stage/system" ]; then
     du -sh "$stage"/system/* 2>/dev/null | sort -rh | head -15 | sed 's/^/    /' || true
-    du -sh "$stage"/system/apex/* "$stage"/system/app/* "$stage"/system/priv-app/* 2>/dev/null | sort -rh | head -20 | sed 's/^/    /' || true
+    du -sh "$stage"/system/apex/* "$stage"/system/app/* "$stage"/system/priv-app/* "$stage"/system/fonts/* 2>/dev/null | sort -rh | head -25 | sed 's/^/    /' || true
   fi
   if [ "$base" = "system_a" ] && [ -n "$BRIDGE_DIR" ]; then
     install_native_bridge
