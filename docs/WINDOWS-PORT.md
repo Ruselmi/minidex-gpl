@@ -130,6 +130,19 @@ jalur Linux:
 - Build native desktop alternatif (`scratch/rushtune`):
   - `rushtune.exe` (**20.68 MB**) + `rushtify.dll` (**17.29 MB**)
 
+## Tahap 3b — selesai di branch ini (`jvm.dll` JNI runner)
+
+- `droiduin-win run-jvm <apk>` (`crates/droiduin-win/src/main.rs`):
+  - Menyiapkan `SetDllDirectoryW` + `PATH` ke `<JAVA_HOME>\bin` & `bin\server`.
+  - Memuat `bin/server/jvm.dll` langsung via `libloading` dan memanggil
+    `JNI_CreateJavaVM` dengan `-Djava.class.path=<classes.jar>`.
+  - Terverifikasi pada `rushtune-arm64-v8a-signed-release.apk`:
+    - Translasi ulang ke `%LOCALAPPDATA%\Droiduin\data/app\com.rushtune.musik\classes.jar`
+      (**5,770/5,770 class bersih**, **7.59 MB**, **1,243 ms**).
+    - `OpenJDK 64-Bit Server VM` `17.0.19` berhasil start in-process via JNI.
+    - Class launcher alias (`LauncherGold`, `LauncherViolet`) terdeteksi
+      membutuhkan `framework.jar` (JDK 25 + stub AOSP API 35) untuk eksekusi UI.
+
 ## Tahap berikutnya (urutan kerja)
 
 1. **Lapisan `platform`** di crate utama: pisahkan IPC (named pipe),

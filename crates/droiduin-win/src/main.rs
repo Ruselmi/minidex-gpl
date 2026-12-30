@@ -8,22 +8,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::{CString, c_void};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::time::Instant;
 
 use apk::{Event, Typed, XmlParser, signing};
 use dex2class::dex::Dex;
 use dex2class::translate::{App, NoClassInfo, Translator};
+use jni::JavaVM;
+use jni::objects::{JObject, JString, JValue};
+use jni::sys::{JNI_OK, JNI_VERSION_1_6, JavaVMInitArgs, JavaVMOption, jint};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+type CreateJavaVm =
+    unsafe extern "system" fn(*mut *mut jni::sys::JavaVM, *mut *mut c_void, *mut c_void) -> jint;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Doctor,
     Inspect { apk: PathBuf },
     Translate { apk: PathBuf, out: Option<PathBuf> },
+    RunJvm { apk: PathBuf },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,8 +81,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             apk: PathBuf::from(apk),
             out: Some(PathBuf::from(out)),
         }),
+        [cmd, apk] if cmd == "run-jvm" => Ok(Command::RunJvm {
+            apk: PathBuf::from(apk),
+        }),
         _ => Err(
-            "usage: droiduin-win <doctor | inspect <apk> | translate <apk> [--out <jar>]>"
+            "usage: droiduin-win <doctor | inspect <apk> | translate <apk> [--out <jar>] | run-jvm <apk>>"
                 .to_owned(),
         ),
     }
@@ -105,7 +117,8 @@ fn main() {
     let result = match cmd {
         Command::Doctor => cmd_doctor(),
         Command::Inspect { apk } => cmd_inspect(&apk),
-        Command::Translate { apk, out } => cmd_translate(&apk, out.as_deref()),
+        Command::Translate { apk, out } => cmd_translate(&apk, out.as_deref()).map(|_| ()),
+        Command::RunJvm { apk } => cmd_run_jvm(&apk),
     };
     if let Err(err) = result {
         eprintln!("error: {err}");
@@ -370,7 +383,10 @@ fn cmd_inspect(apk_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn cmd_translate(apk_path: &Path, out_override: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_translate(
+    apk_path: &Path,
+    out_override: Option<&Path>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let started = Instant::now();
     let file = File::open(apk_path)?;
     let mut archive = ZipArchive::new(file)?;
@@ -481,6 +497,156 @@ fn cmd_translate(apk_path: &Path, out_override: Option<&Path>) -> Result<(), Box
             println!("    - {s}");
         }
     }
+    Ok(out_path)
+}
+
+fn find_java_home() -> Option<PathBuf> {
+    if let Some(home) = env::var_os("JAVA_HOME").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(home);
+        if p.join(platform::jvm_library_relpath()).is_file() {
+            return Some(p);
+        }
+    }
+    let java = find_java_on_path()?;
+    let home = java.parent()?.parent()?.to_owned();
+    home.join(platform::jvm_library_relpath())
+        .is_file()
+        .then_some(home)
+}
+
+#[cfg(windows)]
+fn prepare_jvm_dll_search_path(java_home: &Path) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDllDirectoryW(path: *const u16) -> i32;
+    }
+    let bin = java_home.join("bin");
+    let wide: Vec<u16> = bin.to_string_lossy().encode_utf16().chain([0]).collect();
+    unsafe {
+        SetDllDirectoryW(wide.as_ptr());
+    }
+    let current = env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin.join("server"), bin];
+    paths.extend(env::split_paths(&current));
+    if let Ok(joined) = env::join_paths(paths) {
+        unsafe { env::set_var("PATH", joined) };
+    }
+}
+
+#[cfg(not(windows))]
+fn prepare_jvm_dll_search_path(_java_home: &Path) {}
+
+fn cmd_run_jvm(apk_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let java_home =
+        find_java_home().ok_or("no JDK found: set JAVA_HOME or put java on PATH")?;
+    let jvm_lib = java_home.join(platform::jvm_library_relpath());
+    let file = File::open(apk_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    let manifest = read_manifest_from_zip(&mut archive)?;
+    drop(archive);
+
+    let pfx = prefix::Prefix::from_env()?;
+    let pkg = if manifest.package.is_empty() {
+        "unknown"
+    } else {
+        &manifest.package
+    };
+    let jar_path = pfx.app_dir(pkg).join("classes.jar");
+    if !jar_path.is_file() {
+        println!("[run-jvm] translating APK to {} ...", jar_path.display());
+        cmd_translate(apk_path, Some(&jar_path))?;
+    } else {
+        println!("[run-jvm] using cached {}", jar_path.display());
+    }
+
+    println!("[run-jvm] loading JVM library: {}", jvm_lib.display());
+    prepare_jvm_dll_search_path(&java_home);
+    let lib: &'static libloading::Library =
+        Box::leak(Box::new(unsafe { libloading::Library::new(&jvm_lib) }?));
+    let create: libloading::Symbol<CreateJavaVm> =
+        unsafe { lib.get(b"JNI_CreateJavaVM\0")? };
+
+    let cp_opt = CString::new(format!("-Djava.class.path={}", jar_path.display()))?;
+    let mut jvm_opts = [JavaVMOption {
+        optionString: cp_opt.as_ptr() as *mut _,
+        extraInfo: ptr::null_mut(),
+    }];
+    let mut vm_args = JavaVMInitArgs {
+        version: JNI_VERSION_1_6,
+        nOptions: jvm_opts.len() as jint,
+        options: jvm_opts.as_mut_ptr(),
+        ignoreUnrecognized: 1,
+    };
+    let mut raw_vm: *mut jni::sys::JavaVM = ptr::null_mut();
+    let mut raw_env: *mut c_void = ptr::null_mut();
+    let rc = unsafe {
+        create(
+            &mut raw_vm,
+            &mut raw_env,
+            (&mut vm_args as *mut JavaVMInitArgs).cast(),
+        )
+    };
+    if rc != JNI_OK || raw_vm.is_null() {
+        return Err(format!("JNI_CreateJavaVM failed with code {rc}").into());
+    }
+
+    let vm = unsafe { JavaVM::from_raw(raw_vm)? };
+    let mut env = vm.attach_current_thread()?;
+    let get_prop = |env: &mut jni::JNIEnv<'_>, key: &str| -> String {
+        let Ok(k) = env.new_string(key) else {
+            return "?".into();
+        };
+        let Ok(val) = env.call_static_method(
+            "java/lang/System",
+            "getProperty",
+            "(Ljava/lang/String;)Ljava/lang/String;",
+            &[JValue::Object(&JObject::from(k))],
+        ) else {
+            let _ = env.exception_clear();
+            return "?".into();
+        };
+        match val.l() {
+            Ok(obj) if !obj.is_null() => env
+                .get_string(&JString::from(obj))
+                .map(|s| s.into())
+                .unwrap_or_else(|_| "?".into()),
+            _ => "?".into(),
+        }
+    };
+
+    println!("[run-jvm] JVM started OK!");
+    println!("  java.version: {}", get_prop(&mut env, "java.version"));
+    println!("  java.vm.name: {}", get_prop(&mut env, "java.vm.name"));
+    println!("  package:      {}", manifest.package);
+    println!("  classpath:    {}", jar_path.display());
+
+    let targets: Vec<String> = manifest
+        .launchers
+        .iter()
+        .take(2)
+        .map(|l| l.replace('.', "/"))
+        .collect();
+    for cls in targets {
+        match env.find_class(&cls) {
+            Ok(_) => println!("  find_class({cls}): LOADED"),
+            Err(_) => {
+                let msg = env
+                    .exception_occurred()
+                    .ok()
+                    .and_then(|exc| {
+                        let _ = env.exception_clear();
+                        let s = env
+                            .call_method(exc, "toString", "()Ljava/lang/String;", &[])
+                            .ok()?
+                            .l()
+                            .ok()?;
+                        env.get_string(&JString::from(s)).ok().map(String::from)
+                    })
+                    .unwrap_or_else(|| "unknown error".into());
+                println!("  find_class({cls}): NEEDS FRAMEWORK ({msg})");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -510,6 +676,12 @@ mod tests {
             Command::Translate {
                 apk: PathBuf::from("a.apk"),
                 out: Some(PathBuf::from("out.jar"))
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["run-jvm", "a.apk"])).unwrap(),
+            Command::RunJvm {
+                apk: PathBuf::from("a.apk")
             }
         );
         assert!(parse_args(&s(&[])).is_err());
