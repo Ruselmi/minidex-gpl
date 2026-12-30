@@ -246,6 +246,9 @@ jobs:
       - name: Boot crosvm (serial log)
         run: |
           set +e
+          sudo ip tuntap add dev cvd-mtap-01 mode tap user "$(id -un)" || true
+          sudo ip link set cvd-mtap-01 up || true
+          sudo chmod 666 /dev/vhost-vsock /dev/vhost-net 2>/dev/null || true
           timeout "${{ inputs.timeout_seconds || '300' }}" ./crosvm-linux-x86_64 run \
             --disable-sandbox \
             --cpus 4 \
