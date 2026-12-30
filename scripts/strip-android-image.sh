@@ -160,7 +160,6 @@ strip_tree() {
         'com.android.crashrecovery*' \
         'com.android.nfc*' \
         'com.android.wifi*' \
-        'com.android.tethering*' \
         'com.android.neuralnetworks*' \
         'com.android.sdksandbox*' \
         'com.android.ipsec*' \
