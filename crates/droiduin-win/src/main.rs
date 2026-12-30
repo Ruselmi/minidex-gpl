@@ -13,6 +13,7 @@ mod graphics_jni;
 mod packages_jni;
 mod resources;
 mod style;
+mod webview_jni;
 mod xml_jni;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1121,6 +1122,7 @@ fn register_native_loader(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error
     display_jni::register(env).map_err(|e| format!("display_jni::register: {e} ({})", java_exc_summary(env)))?;
     graphics_jni::register(env).map_err(|e| format!("graphics_jni::register: {e} ({})", java_exc_summary(env)))?;
     bitmap_jni::register(env).map_err(|e| format!("bitmap_jni::register: {e} ({})", java_exc_summary(env)))?;
+    webview_jni::register(env).map_err(|e| format!("webview_jni::register: {e} ({})", java_exc_summary(env)))?;
     Ok(())
 }
 
@@ -1342,7 +1344,7 @@ fn cmd_run_jvm(
     let targets: Vec<String> = manifest.launchers.iter().take(2).cloned().collect();
     if fw_jar.is_some() {
         register_native_loader(&mut env)?;
-        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, BinderTransport, AssetManager, XmlBlock, InstalledPackages, Bridge, DisplayList, Bitmap)");
+        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, BinderTransport, AssetManager, XmlBlock, InstalledPackages, Bridge, DisplayList, Bitmap, WebViewHost)");
         let prefix_data_dir = pfx.root.join("data");
         let _ = fs::create_dir_all(&prefix_data_dir);
         let pfx_data_j = env.new_string(prefix_data_dir.display().to_string())?;

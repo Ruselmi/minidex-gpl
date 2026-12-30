@@ -201,6 +201,10 @@ unsafe fn with_bmp<R>(handle: jlong, f: impl FnOnce(&mut WinBitmap) -> R) -> Opt
     Some(f(&mut guard))
 }
 
+pub(crate) fn copy_rgba(handle: jlong) -> Option<(u32, u32, Vec<u8>)> {
+    unsafe { with_bmp(handle, |bmp| (bmp.width, bmp.height, bmp.pixels.clone())) }
+}
+
 extern "system" fn n_create(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,

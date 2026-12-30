@@ -143,10 +143,18 @@ impl JobObject {
         if process.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let ok = unsafe { AssignProcessToJobObject(self.handle, process) };
-        let err = io::Error::last_os_error();
+        let res = self.assign_handle(process);
         unsafe { CloseHandle(process) };
-        if ok != 0 { Ok(()) } else { Err(err) }
+        res
+    }
+
+    pub(crate) fn assign_handle(&self, process: Handle) -> io::Result<()> {
+        let ok = unsafe { AssignProcessToJobObject(self.handle, process) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 }
 
@@ -359,6 +367,7 @@ pub fn appcontainer_delete(name: &str) -> io::Result<()> {
     }
 }
 
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
 const WAIT_TIMEOUT_MS: u32 = 10_000;
@@ -438,9 +447,26 @@ unsafe extern "system" {
         lp_process_information: *mut ProcessInformation,
     ) -> i32;
     fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+    fn ResumeThread(h_thread: Handle) -> u32;
 }
 
 pub fn appcontainer_spawn_and_wait(profile_name: &str, command_line: &str) -> io::Result<u32> {
+    appcontainer_spawn_inner(profile_name, command_line, None)
+}
+
+pub fn appcontainer_spawn_in_job(
+    profile_name: &str,
+    command_line: &str,
+    job: &JobObject,
+) -> io::Result<u32> {
+    appcontainer_spawn_inner(profile_name, command_line, Some(job))
+}
+
+fn appcontainer_spawn_inner(
+    profile_name: &str,
+    command_line: &str,
+    job: Option<&JobObject>,
+) -> io::Result<u32> {
     let w_name = to_wide(profile_name);
     let mut sid: Handle = null_mut();
     let hr = unsafe { DeriveAppContainerSidFromAppContainerName(w_name.as_ptr(), &mut sid) };
@@ -496,6 +522,7 @@ pub fn appcontainer_spawn_and_wait(profile_name: &str, command_line: &str) -> io
     let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
     let mut cmd_w = to_wide(command_line);
 
+    let flags = EXTENDED_STARTUPINFO_PRESENT | if job.is_some() { CREATE_SUSPENDED } else { 0 };
     let ok = unsafe {
         CreateProcessW(
             null(),
@@ -503,7 +530,7 @@ pub fn appcontainer_spawn_and_wait(profile_name: &str, command_line: &str) -> io
             null(),
             null(),
             0,
-            EXTENDED_STARTUPINFO_PRESENT,
+            flags,
             null(),
             null(),
             &mut si.startup_info,
@@ -517,6 +544,18 @@ pub fn appcontainer_spawn_and_wait(profile_name: &str, command_line: &str) -> io
     }
     if ok == 0 {
         return Err(create_err);
+    }
+
+    if let Some(j) = job {
+        if let Err(e) = j.assign_handle(pi.h_process) {
+            unsafe {
+                TerminateProcess(pi.h_process, 1);
+                CloseHandle(pi.h_thread);
+                CloseHandle(pi.h_process);
+            }
+            return Err(e);
+        }
+        unsafe { ResumeThread(pi.h_thread) };
     }
 
     unsafe { WaitForSingleObject(pi.h_process, WAIT_TIMEOUT_MS) };

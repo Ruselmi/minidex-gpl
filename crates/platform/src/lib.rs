@@ -96,6 +96,10 @@ pub mod process {
         pub fn assign_pid(&self, pid: u32) -> io::Result<()> {
             self.0.assign_pid(pid)
         }
+
+        pub(crate) fn inner(&self) -> &super::imp::JobObject {
+            &self.0
+        }
     }
 }
 
@@ -175,6 +179,14 @@ pub mod sandbox {
 
         pub fn spawn_and_wait(&self, command_line: &str) -> io::Result<u32> {
             super::imp::appcontainer_spawn_and_wait(&self.name, command_line)
+        }
+
+        pub fn spawn_in_job(
+            &self,
+            command_line: &str,
+            job: &crate::process::JobObject,
+        ) -> io::Result<u32> {
+            super::imp::appcontainer_spawn_in_job(&self.name, command_line, job.inner())
         }
 
         pub fn delete(name: &str) -> io::Result<()> {
@@ -267,7 +279,29 @@ mod tests {
             .spawn_and_wait("cmd.exe /C exit 0")
             .expect("AppContainer spawn_and_wait should succeed");
         assert_eq!(code, 0);
+        let job = process::JobObject::new().expect("JobObject::new should succeed");
+        let job_code = profile
+            .spawn_in_job("cmd.exe /C exit 0", &job)
+            .expect("AppContainer spawn_in_job should succeed");
+        assert_eq!(job_code, 0);
         sandbox::AppContainerProfile::delete(&name)
             .expect("DeleteAppContainerProfile should succeed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winmm_audio_opens_and_writes_silence_when_device_present() {
+        if audio::output_device_count() == 0 {
+            return;
+        }
+        let mut out = audio::AudioOut::open(audio::AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            float32: false,
+        })
+        .expect("winmm AudioOut::open should succeed");
+        let silence = vec![0u8; 3840];
+        out.write_pcm(&silence)
+            .expect("winmm write_pcm silence should succeed");
     }
 }

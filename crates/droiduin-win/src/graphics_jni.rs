@@ -32,6 +32,7 @@ const OP_DRAW_POINTS: u8 = 22;
 const OP_DRAW_PATH: u8 = 23;
 const OP_DRAW_TEXT: u8 = 24;
 const OP_PAINT: u8 = 25;
+const OP_DRAW_IMAGE_RECT: u8 = 26;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CanvasState {
@@ -83,6 +84,13 @@ pub enum DrawCmd {
         y: i32,
         text: String,
         bgra: [u8; 4],
+    },
+    BlitImage {
+        src_w: u32,
+        src_h: u32,
+        rgba: Vec<u8>,
+        src: [i32; 4],
+        dst: [i32; 4],
     },
 }
 
@@ -166,7 +174,12 @@ fn read_f32(bytes: &[u8], off: usize) -> Option<f32> {
 }
 
 /// Decodes a `DisplayList` (`Op.java`) binary stream into software draw commands.
+#[allow(dead_code)]
 pub fn decode_display_list(bytes: &[u8]) -> Vec<DrawCmd> {
+    decode_display_list_with_handles(bytes, &[])
+}
+
+pub fn decode_display_list_with_handles(bytes: &[u8], handles: &[jni::sys::jlong]) -> Vec<DrawCmd> {
     let mut cmds = Vec::new();
     let mut paints = [[0x00, 0x00, 0x00, 0xFF]; PAINT_SLOTS];
     let mut stack = vec![CanvasState {
@@ -490,12 +503,52 @@ pub fn decode_display_list(bytes: &[u8]) -> Vec<DrawCmd> {
                     break;
                 };
                 paints[arg] = argb_to_bgra(argb);
-                // Fixed paint header: 11 words + shader kind + colorFilter kind + shadowRadius +
-                // pathEffect + maskFilter. Advance cleanly only for the simple zero-tail form.
                 if off + 15 * 4 <= bytes.len() {
                     off += 15 * 4;
                 } else {
                     break;
+                }
+            }
+            OP_DRAW_IMAGE_RECT => {
+                let (
+                    Some(obj_idx),
+                    Some(sl),
+                    Some(st),
+                    Some(sr),
+                    Some(sb),
+                    Some(dl),
+                    Some(dt),
+                    Some(dr),
+                    Some(db),
+                ) = (
+                    read_u32(bytes, off),
+                    read_f32(bytes, off + 4),
+                    read_f32(bytes, off + 8),
+                    read_f32(bytes, off + 12),
+                    read_f32(bytes, off + 16),
+                    read_f32(bytes, off + 20),
+                    read_f32(bytes, off + 24),
+                    read_f32(bytes, off + 28),
+                    read_f32(bytes, off + 32),
+                ) else {
+                    break;
+                };
+                off += 36;
+                if let Some(&h) = handles.get(obj_idx as usize)
+                    && let Some((sw, sh, rgba)) = crate::bitmap_jni::copy_rgba(h)
+                {
+                    cmds.push(DrawCmd::BlitImage {
+                        src_w: sw,
+                        src_h: sh,
+                        rgba,
+                        src: [sl.round() as i32, st.round() as i32, sr.round() as i32, sb.round() as i32],
+                        dst: [
+                            (dl * cur.sx + cur.tx).round() as i32,
+                            (dt * cur.sy + cur.ty).round() as i32,
+                            (dr * cur.sx + cur.tx).round() as i32,
+                            (db * cur.sy + cur.ty).round() as i32,
+                        ],
+                    });
                 }
             }
             _ => break,
@@ -693,6 +746,41 @@ impl RecordedPicture {
                         pen_x += 6;
                     }
                 }
+                DrawCmd::BlitImage {
+                    src_w,
+                    src_h,
+                    ref rgba,
+                    src,
+                    dst: rect,
+                } => {
+                    let dw = (rect[2] - rect[0]).max(0);
+                    let dh = (rect[3] - rect[1]).max(0);
+                    let sw = (src[2] - src[0]).max(1);
+                    let sh = (src[3] - src[1]).max(1);
+                    if dw == 0 || dh == 0 || src_w == 0 || src_h == 0 {
+                        continue;
+                    }
+                    for dy in 0..dh {
+                        let py = rect[1] + dy;
+                        if py < 0 || py >= h as i32 {
+                            continue;
+                        }
+                        let sy = (src[1] + dy * sh / dh).clamp(0, src_h as i32 - 1) as usize;
+                        for dx in 0..dw {
+                            let px = rect[0] + dx;
+                            if px < 0 || px >= w as i32 {
+                                continue;
+                            }
+                            let sx = (src[0] + dx * sw / dw).clamp(0, src_w as i32 - 1) as usize;
+                            let si = (sy * src_w as usize + sx) * 4;
+                            if si + 4 <= rgba.len() {
+                                let bgra = [rgba[si + 2], rgba[si + 1], rgba[si], rgba[si + 3]];
+                                let di = (py as usize * w as usize + px as usize) * 4;
+                                blend_pixel(&mut dst[di..di + 4], bgra);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -714,8 +802,8 @@ extern "system" fn n_record_picture(
     _lists: JIntArray<'_>,
     list_count: jint,
     _refs: JIntArray<'_>,
-    _handles: JLongArray<'_>,
-    _handle_count: jint,
+    handles_arr: JLongArray<'_>,
+    handle_count: jint,
     _props: JByteBuffer<'_>,
     _props_size: jint,
     _sync: JIntArray<'_>,
@@ -724,6 +812,14 @@ extern "system" fn n_record_picture(
 ) -> jlong {
     let w = width.max(1) as u32;
     let h = height.max(1) as u32;
+    let mut handle_vec = Vec::new();
+    if !handles_arr.is_null() && handle_count > 0 {
+        let n = handle_count as usize;
+        handle_vec.resize(n, 0i64);
+        if env.get_long_array_region(&handles_arr, 0, &mut handle_vec).is_err() {
+            handle_vec.clear();
+        }
+    }
     let mut decoded = Vec::new();
     if !buffers.is_null()
         && let Ok(len) = env.get_array_length(&buffers)
@@ -739,7 +835,7 @@ extern "system" fn n_record_picture(
             && cap > 0
         {
             let slice = unsafe { std::slice::from_raw_parts(ptr, cap) };
-            decoded = decode_display_list(slice);
+            decoded = decode_display_list_with_handles(slice, &handle_vec);
         }
     }
     let pic = if !decoded.is_empty() {
@@ -922,5 +1018,39 @@ mod tests {
         // Text 'H' top-left pixel at (12, 4)
         let text_px = (4 * 32 + 12) * 4;
         assert_eq!(&buf[text_px..text_px + 4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn blits_win_bitmap_via_draw_image_rect() {
+        let mut bmp = crate::bitmap_jni::WinBitmap::new(2, 2, crate::bitmap_jni::CONFIG_ARGB_8888, true);
+        bmp.set_pixel(0, 0, 0xFF11_2233_u32 as i32);
+        bmp.set_pixel(1, 0, 0xFF11_2233_u32 as i32);
+        bmp.set_pixel(0, 1, 0xFF11_2233_u32 as i32);
+        bmp.set_pixel(1, 1, 0xFF11_2233_u32 as i32);
+        let handle = bmp.into_handle();
+
+        let mut stream = Vec::new();
+        push_u32(&mut stream, OP_DRAW_IMAGE_RECT as u32);
+        push_u32(&mut stream, 0); // object index 0
+        for v in [0.0f32, 0.0, 2.0, 2.0, 4.0, 4.0, 8.0, 8.0] {
+            push_f32(&mut stream, v);
+        }
+        let cmds = decode_display_list_with_handles(&stream, &[handle]);
+        unsafe {
+            drop(std::sync::Arc::from_raw(
+                handle as usize as *const std::sync::Mutex<crate::bitmap_jni::WinBitmap>,
+            ));
+        }
+        let pic = RecordedPicture {
+            width: 16,
+            height: 16,
+            list_count: 1,
+            commands: cmds,
+        };
+        let mut buf = Vec::new();
+        pic.rasterize_bgra(&mut buf, 16, 16);
+        // #FF112233 -> BGRA [0x33, 0x22, 0x11, 0xFF]
+        let px = (5 * 16 + 5) * 4;
+        assert_eq!(&buf[px..px + 4], &[0x33, 0x22, 0x11, 0xFF]);
     }
 }

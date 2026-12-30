@@ -369,7 +369,41 @@ jalur Linux:
     attach(com.aster.music.MainActivity): ATTACHED OK
   W/RemoteBroadcasts: Receiver for com.aster.music.action.TOGGLE_PLAYBACK not visible outside this process
   W/RemoteBroadcasts: Receiver for com.rushtune.MUSIC_ALARM not visible outside this process
-  ## Tahap 5m — selesai di branch ini (`NinePatchDrawable` + `setTheme(0x7f11023e)` → lolos ke `WebViewHost.nVersion()`)
+  ## Tahap 6b — **MILESTONE: `MainActivity.onCreate(null): RETURNED OK` di Windows!**
+
+1. **Layer 2 (`WebViewHost` JNI — `crates/droiduin-win/src/webview_jni.rs`):**
+   - Registrasi 39/39 native method `android/webkit/WebViewHost` (cookie jar
+     in-process, `nFrameBitmap` → `WinBitmap`, `nStart` mengembalikan `null`).
+   - **Hasil nyata RushTune APK (`rushtune-arm64-v8a-signed-release.apk`):**
+     ```text
+     [native] loaded DLL: D:\cargo\target\release\rushtify.dll
+     I/RushTune: Native Rust library (librushtify.so) loaded successfully
+       Application.onCreate(): OK
+       attach(com.aster.music.MainActivity): ATTACHED OK
+       setTheme(0x7f11023e): OK
+     [webview] loadUrl(view=1): https://appassets.androidplatform.net/assets/web/index.html?platform=android&tv=false
+     I/MediaController: Init 43ee72e6 [AndroidXMedia3/1.5.1] [droiduin, Droiduin, Droiduin, 35]
+       onCreate(null): RETURNED OK
+     ```
+2. **Layer 4 (`OP_DRAW_IMAGE_RECT` blit `WinBitmap` — `graphics_jni.rs` & `bitmap_jni.rs`):**
+   - Tambah `bitmap_jni::copy_rgba(handle)` dan `DrawCmd::BlitImage` nearest-neighbor
+     alpha-blended RGBA→BGRA ke framebuffer `HostWindow::present_bgra`.
+3. **Layer 5 (`winmm` live PCM test — `crates/platform`):**
+   - Test `winmm_audio_opens_and_writes_silence_when_device_present` membuka
+     `waveOutOpen` 48 kHz stereo S16 dan menulis 20 ms silence (`3840` byte)
+     langsung ke audio device Windows.
+4. **Layer 6 (`AppContainer + JobObject` — `crates/platform`):**
+   - `AppContainerProfile::spawn_in_job(&self, command_line, &job)` membuat
+     proses `CREATE_SUSPENDED` di dalam `AppContainer`, mengaitkan ke `JobObject`,
+     memanggil `ResumeThread`, lalu menunggu exit code `0`.
+5. **Layer 7 (`SHT_RELA` + live Bionic C thunks — `elf_loader.rs`):**
+   - Tambah `parse_elf64_relas()` dan fungsi thunk C-ABI asli
+     (`bionic_android_log_write`, `bionic_usleep`, `bionic_getpid`) via
+     `bionic_thunk_addr()`.
+   - Batas jujur: eksekusi instruksi mesin ARM64 mentah dari `.so` tetap
+     membutuhkan translator/emulator ARM64.
+
+## Tahap 5m — selesai di branch ini (`NinePatchDrawable` + `setTheme(0x7f11023e)` → lolos ke `WebViewHost.nVersion()`)
 
 1. **`crates/droiduin-win/src/resources.rs`**:
    - Clamp `write_value_row()` ke panjang array Java (`env.get_array_length(out)`).

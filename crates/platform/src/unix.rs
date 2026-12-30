@@ -93,6 +93,17 @@ pub fn appcontainer_spawn_and_wait(_profile_name: &str, _command_line: &str) -> 
     ))
 }
 
+pub fn appcontainer_spawn_in_job(
+    _profile_name: &str,
+    _command_line: &str,
+    _job: &JobObject,
+) -> io::Result<u32> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "AppContainer is Windows-only",
+    ))
+}
+
 pub fn appcontainer_delete(_name: &str) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

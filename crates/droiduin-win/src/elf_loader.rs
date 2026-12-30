@@ -376,6 +376,120 @@ pub fn parse_elf64_symbols(bytes: &[u8]) -> Result<ElfSymbols, ElfError> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElfRela {
+    pub offset: u64,
+    pub sym_index: u32,
+    pub rel_type: u32,
+    pub addend: i64,
+}
+
+/// Parses `SHT_RELA` (`4`) relocation tables from an ELF64 LE shared object.
+#[allow(dead_code)]
+pub fn parse_elf64_relas(bytes: &[u8]) -> Result<Vec<ElfRela>, ElfError> {
+    if bytes.len() < 64 {
+        return Err(ElfError::TooShort);
+    }
+    if &bytes[0..4] != b"\x7fELF" {
+        return Err(ElfError::BadMagic);
+    }
+    if bytes[4] != 2 {
+        return Err(ElfError::NotElf64);
+    }
+    if bytes[5] != 1 {
+        return Err(ElfError::NotLittleEndian);
+    }
+    const SHT_RELA: u32 = 4;
+    let shoff = read_u64(bytes, 40).ok_or(ElfError::TooShort)? as usize;
+    let shentsize = read_u16(bytes, 58).ok_or(ElfError::TooShort)? as usize;
+    let shnum = read_u16(bytes, 60).ok_or(ElfError::TooShort)? as usize;
+    let mut relas = Vec::new();
+    if shoff == 0 || shentsize < 64 || shnum == 0 {
+        return Ok(relas);
+    }
+    for i in 0..shnum {
+        let base = match shoff.checked_add(i.saturating_mul(shentsize)) {
+            Some(b) if b + 64 <= bytes.len() => b,
+            _ => break,
+        };
+        if read_u32(bytes, base + 4).unwrap_or(0) != SHT_RELA {
+            continue;
+        }
+        let sh_offset = read_u64(bytes, base + 24).unwrap_or(0) as usize;
+        let sh_size = read_u64(bytes, base + 32).unwrap_or(0) as usize;
+        let sh_entsize = read_u64(bytes, base + 56).unwrap_or(24) as usize;
+        if sh_entsize < 24 {
+            continue;
+        }
+        let mut cur = sh_offset;
+        let end = sh_offset.saturating_add(sh_size).min(bytes.len());
+        while cur + 24 <= end {
+            let offset = read_u64(bytes, cur).unwrap_or(0);
+            let info = read_u64(bytes, cur + 8).unwrap_or(0);
+            let addend = read_u64(bytes, cur + 16).unwrap_or(0) as i64;
+            relas.push(ElfRela {
+                offset,
+                sym_index: (info >> 32) as u32,
+                rel_type: (info & 0xFFFF_FFFF) as u32,
+                addend,
+            });
+            cur += sh_entsize;
+        }
+    }
+    Ok(relas)
+}
+
+extern "C" fn bionic_android_log_write(
+    prio: i32,
+    tag: *const std::ffi::c_char,
+    text: *const std::ffi::c_char,
+) -> i32 {
+    let t = if tag.is_null() {
+        "Bionic".to_owned()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(tag) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let m = if text.is_null() {
+        String::new()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(text) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let level = match prio {
+        2 => 'V',
+        3 => 'D',
+        4 => 'I',
+        5 => 'W',
+        6 => 'E',
+        _ => '?',
+    };
+    println!("{level}/{t}: {m}");
+    0
+}
+
+extern "C" fn bionic_usleep(usec: u32) -> i32 {
+    std::thread::sleep(std::time::Duration::from_micros(usec as u64));
+    0
+}
+
+extern "C" fn bionic_getpid() -> i32 {
+    std::process::id() as i32
+}
+
+/// Returns a live C-ABI thunk function pointer for core Bionic runtime symbols.
+#[allow(dead_code)]
+pub fn bionic_thunk_addr(symbol: &str) -> Option<usize> {
+    Some(match symbol {
+        "__android_log_write" => bionic_android_log_write as *const () as usize,
+        "usleep" => bionic_usleep as *const () as usize,
+        "getpid" => bionic_getpid as *const () as usize,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +582,8 @@ mod tests {
         assert_eq!(missing, vec!["custom_vendor_fn".to_owned()]);
         assert_eq!(bionic_ucrt_shim("dlopen"), Some("kernel32!LoadLibraryW"));
         assert_eq!(bionic_ucrt_shim("nonexistent"), None);
+        assert!(bionic_thunk_addr("__android_log_write").is_some());
+        assert!(bionic_thunk_addr("usleep").is_some());
+        assert_eq!(bionic_getpid(), std::process::id() as i32);
     }
 }
