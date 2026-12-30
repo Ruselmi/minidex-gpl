@@ -1,0 +1,667 @@
+//! Minimal Windows-native `android.content.res.AssetManager` JNI backend (stage 5e).
+//!
+//! Uses `apk::ResourceTable`, `apk::Config`, and `zip::ZipArchive` directly with zero
+//! Linux/mmap dependencies so `ContextImpl$SharedResources` and `Activity.attach(...)`
+//! can load `framework-res.apk` and the app APK on Windows.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::Read;
+use std::ptr;
+use std::sync::{Arc, Mutex};
+
+use apk::{Config, EntryData, ResourceTable};
+use jni::objects::{JByteArray, JClass, JIntArray, JLongArray, JObject, JObjectArray, JString};
+use jni::sys::{jboolean, jint, jintArray, jlong, jobjectArray, jstring};
+use jni::{JNIEnv, NativeMethod};
+use zip::ZipArchive;
+
+const ASSET_MANAGER: &str = "android/content/res/AssetManager";
+
+struct WinAssets {
+    /// Raw `resources.arsc` bytes for each APK (index matches `cookie - 1`).
+    arscs: Vec<Box<[u8]>>,
+    config: Mutex<Config>,
+}
+
+struct WinTheme {
+    _assets: Arc<WinAssets>,
+    styles: Mutex<Vec<(u32, bool)>>,
+}
+
+struct WinAssetStream {
+    bytes: Box<[u8]>,
+    pos: usize,
+}
+
+fn with_table<R>(
+    assets: &WinAssets,
+    f: impl FnOnce(&mut ResourceTable<'_>) -> R,
+) -> Option<R> {
+    let slices: Vec<&[u8]> = assets.arscs.iter().map(|b| b.as_ref()).collect();
+    let mut table = ResourceTable::new(&slices).ok()?;
+    if let Ok(cfg) = assets.config.lock() {
+        table.set_config(&cfg);
+    }
+    Some(f(&mut table))
+}
+
+fn write_value_row(env: &JNIEnv<'_>, out: &JIntArray<'_>, row: &[jint; 6]) {
+    let _ = env.set_int_array_region(out, 0, row);
+}
+
+fn empty_string_array(env: &mut JNIEnv<'_>) -> jobjectArray {
+    env.new_object_array(0, "java/lang/String", JObject::null())
+        .map(|a| a.into_raw())
+        .unwrap_or(ptr::null_mut())
+}
+
+fn empty_int_array(env: &JNIEnv<'_>) -> jintArray {
+    env.new_int_array(0)
+        .map(|a| a.into_raw())
+        .unwrap_or(ptr::null_mut())
+}
+
+extern "system" fn native_create(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    apk_paths: JObjectArray<'_>,
+) -> jlong {
+    let len = env.get_array_length(&apk_paths).unwrap_or(0);
+    let mut arscs: Vec<Box<[u8]>> = Vec::with_capacity(len.max(0) as usize);
+    for i in 0..len {
+        let Ok(obj) = env.get_object_array_element(&apk_paths, i) else {
+            continue;
+        };
+        if obj.is_null() {
+            arscs.push(Box::new([]));
+            continue;
+        }
+        let jstr = JString::from(obj);
+        let path: String = match env.get_string(&jstr) {
+            Ok(s) => s.into(),
+            Err(_) => {
+                arscs.push(Box::new([]));
+                continue;
+            }
+        };
+        let mut data = Vec::new();
+        if let Ok(file) = File::open(&path)
+            && let Ok(mut zip) = ZipArchive::new(file)
+            && let Ok(mut entry) = zip.by_name("resources.arsc")
+        {
+            let _ = entry.read_to_end(&mut data);
+        }
+        arscs.push(data.into_boxed_slice());
+    }
+    let assets = Arc::new(WinAssets {
+        arscs,
+        config: Mutex::new(Config::default()),
+    });
+    Arc::into_raw(assets) as usize as jlong
+}
+
+extern "system" fn native_destroy(_env: JNIEnv<'_>, _cls: JClass<'_>, ptr: jlong) {
+    if ptr != 0 {
+        unsafe {
+            drop(Arc::from_raw(ptr as usize as *const WinAssets));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+extern "system" fn native_set_configuration(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    ptr: jlong,
+    mcc: jint,
+    mnc: jint,
+    _locale: JString<'_>,
+    orientation: jint,
+    _touchscreen: jint,
+    density: jint,
+    _keyboard: jint,
+    _keyboard_hidden: jint,
+    _navigation: jint,
+    screen_width: jint,
+    screen_height: jint,
+    smallest_screen_width_dp: jint,
+    screen_width_dp: jint,
+    screen_height_dp: jint,
+    _screen_layout: jint,
+    ui_mode: jint,
+    _color_mode: jint,
+    _major_version: jint,
+) {
+    if ptr == 0 {
+        return;
+    }
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    if let Ok(mut cfg) = assets.config.lock() {
+        cfg.mcc = mcc.max(0) as u16;
+        cfg.mnc = mnc.max(0) as u16;
+        cfg.orientation = orientation.max(0) as u8;
+        cfg.density = density.max(0) as u16;
+        cfg.screen_width = screen_width.max(0) as u16;
+        cfg.screen_height = screen_height.max(0) as u16;
+        cfg.smallest_screen_width_dp = smallest_screen_width_dp.max(0) as u16;
+        cfg.screen_width_dp = screen_width_dp.max(0) as u16;
+        cfg.screen_height_dp = screen_height_dp.max(0) as u16;
+        cfg.ui_mode = ui_mode.max(0) as u8;
+    }
+}
+
+extern "system" fn native_set_loader_tables(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _tables: JObjectArray<'_>,
+) {
+}
+
+extern "system" fn native_get_resource_value(
+    env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    ptr: jlong,
+    res_id: jint,
+    density: jint,
+    _resolve_refs: jboolean,
+    out_value: JIntArray<'_>,
+) -> jboolean {
+    if ptr == 0 || out_value.is_null() {
+        return 0;
+    }
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    let id = res_id as u32;
+    let found = with_table(assets, |table| {
+        let entry = if density > 0 {
+            table.entry_for_density(id, density as u16).ok().flatten()
+        } else {
+            table.entry(id).ok().flatten()
+        }?;
+        match entry.data() {
+            EntryData::Value(val) => Some([
+                val.data_type as jint,
+                val.data as jint,
+                (entry.table_index() as jint) + 1,
+                id as jint,
+                0,
+                entry.config().density as jint,
+            ]),
+            EntryData::Bag(_) => None,
+        }
+    })
+    .flatten();
+    if let Some(row) = found {
+        write_value_row(&env, &out_value, &row);
+        1
+    } else {
+        0
+    }
+}
+
+extern "system" fn native_get_pooled_string(
+    env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    ptr: jlong,
+    cookie: jint,
+    index: jint,
+) -> jstring {
+    if ptr == 0 || cookie <= 0 || index < 0 {
+        return ptr::null_mut();
+    }
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    let text = with_table(assets, |table| {
+        let pool = table.string_pool((cookie - 1) as u16)?;
+        pool.get(index as u32).ok().map(|s| s.to_string())
+    })
+    .flatten();
+    match text {
+        Some(s) => env
+            .new_string(s)
+            .map(|j| j.into_raw())
+            .unwrap_or(ptr::null_mut()),
+        None => ptr::null_mut(),
+    }
+}
+
+extern "system" fn native_get_pooled_string_style(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _cookie: jint,
+    _index: jint,
+) -> jintArray {
+    ptr::null_mut()
+}
+
+extern "system" fn native_get_resource_name(
+    env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    ptr: jlong,
+    res_id: jint,
+    part: jint,
+) -> jstring {
+    if ptr == 0 {
+        return ptr::null_mut();
+    }
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    let name = with_table(assets, |table| {
+        let rn = table.resource_name(res_id as u32).ok().flatten()?;
+        Some(match part {
+            1 => rn.package.to_owned(),
+            2 => rn.type_name.to_string(),
+            3 => rn.entry.to_string(),
+            _ => format!("{}:{}/{}", rn.package, rn.type_name, rn.entry),
+        })
+    })
+    .flatten();
+    match name {
+        Some(s) => env
+            .new_string(s)
+            .map(|j| j.into_raw())
+            .unwrap_or(ptr::null_mut()),
+        None => ptr::null_mut(),
+    }
+}
+
+extern "system" fn native_get_identifier(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    ptr: jlong,
+    full_name: JString<'_>,
+) -> jint {
+    if ptr == 0 || full_name.is_null() {
+        return 0;
+    }
+    let Ok(name) = env.get_string(&full_name) else {
+        return 0;
+    };
+    let name: String = name.into();
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    with_table(assets, |table| table.find(&name).ok().flatten())
+        .flatten()
+        .unwrap_or(0) as jint
+}
+
+extern "system" fn native_get_resource_array(
+    env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _res_id: jint,
+) -> jintArray {
+    empty_int_array(&env)
+}
+
+extern "system" fn native_get_resource_bag_value(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _res_id: jint,
+    _key: jint,
+    _out_value: JIntArray<'_>,
+) -> jboolean {
+    0
+}
+
+extern "system" fn native_open_xml(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _cookie: jint,
+    _file_name: JString<'_>,
+    _res_id: jint,
+) -> jlong {
+    0
+}
+
+extern "system" fn native_open_fd(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _cookie: jint,
+    _path: JString<'_>,
+    _out_range: JLongArray<'_>,
+) -> jstring {
+    ptr::null_mut()
+}
+
+extern "system" fn native_list(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _dir: JString<'_>,
+) -> jobjectArray {
+    empty_string_array(&mut env)
+}
+
+extern "system" fn native_get_locales(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _exclude_system: jboolean,
+) -> jobjectArray {
+    empty_string_array(&mut env)
+}
+
+extern "system" fn native_get_size_configurations(
+    env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+) -> jintArray {
+    empty_int_array(&env)
+}
+
+extern "system" fn native_decode_image(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _cookie: jint,
+    _file_name: JString<'_>,
+    _req_w: jint,
+    _req_h: jint,
+    _out_size: JIntArray<'_>,
+) -> jlong {
+    0
+}
+
+extern "system" fn native_theme_create(_env: JNIEnv<'_>, _cls: JClass<'_>, ptr: jlong) -> jlong {
+    if ptr == 0 {
+        return 0;
+    }
+    let assets = unsafe {
+        Arc::increment_strong_count(ptr as usize as *const WinAssets);
+        Arc::from_raw(ptr as usize as *const WinAssets)
+    };
+    Box::into_raw(Box::new(WinTheme {
+        _assets: assets,
+        styles: Mutex::new(Vec::new()),
+    })) as usize as jlong
+}
+
+extern "system" fn native_theme_destroy(_env: JNIEnv<'_>, _cls: JClass<'_>, theme: jlong) {
+    if theme != 0 {
+        unsafe {
+            drop(Box::from_raw(theme as usize as *mut WinTheme));
+        }
+    }
+}
+
+extern "system" fn native_theme_apply_style(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    theme: jlong,
+    res_id: jint,
+    force: jboolean,
+) -> jboolean {
+    if theme == 0 {
+        return 0;
+    }
+    let th = unsafe { &*(theme as usize as *const WinTheme) };
+    if let Ok(mut styles) = th.styles.lock() {
+        styles.push((res_id as u32, force != 0));
+    }
+    1
+}
+
+extern "system" fn native_theme_copy(_env: JNIEnv<'_>, _cls: JClass<'_>, dst: jlong, src: jlong) {
+    if dst == 0 || src == 0 {
+        return;
+    }
+    let dst_th = unsafe { &*(dst as usize as *const WinTheme) };
+    let src_th = unsafe { &*(src as usize as *const WinTheme) };
+    if let (Ok(mut d), Ok(s)) = (dst_th.styles.lock(), src_th.styles.lock()) {
+        *d = s.clone();
+    }
+}
+
+extern "system" fn native_theme_get_attr(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _theme: jlong,
+    _res_id: jint,
+    _resolve_refs: jboolean,
+    _out_value: JIntArray<'_>,
+) -> jboolean {
+    0
+}
+
+extern "system" fn native_theme_changing_configs(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _theme: jlong,
+) -> jint {
+    0
+}
+
+extern "system" fn native_apply_style(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _theme: jlong,
+    _xml: jlong,
+    _def_style_attr: jint,
+    _def_style_res: jint,
+    _attrs: JIntArray<'_>,
+    _out_values: JIntArray<'_>,
+    _out_indices: JIntArray<'_>,
+) {
+}
+
+extern "system" fn native_retrieve_attributes(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _xml: jlong,
+    _attrs: JIntArray<'_>,
+    _out_values: JIntArray<'_>,
+    _out_indices: JIntArray<'_>,
+) {
+}
+
+extern "system" fn native_open_asset(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _ptr: jlong,
+    _cookie: jint,
+    _path: JString<'_>,
+) -> jlong {
+    let stream = Box::new(WinAssetStream {
+        bytes: Box::new([]),
+        pos: 0,
+    });
+    Box::into_raw(stream) as usize as jlong
+}
+
+extern "system" fn native_asset_destroy(_env: JNIEnv<'_>, _cls: JClass<'_>, asset: jlong) {
+    if asset != 0 {
+        unsafe {
+            drop(Box::from_raw(asset as usize as *mut WinAssetStream));
+        }
+    }
+}
+
+extern "system" fn native_asset_read_char(_env: JNIEnv<'_>, _cls: JClass<'_>, asset: jlong) -> jint {
+    if asset == 0 {
+        return -1;
+    }
+    let st = unsafe { &mut *(asset as usize as *mut WinAssetStream) };
+    if st.pos >= st.bytes.len() {
+        return -1;
+    }
+    let b = st.bytes[st.pos];
+    st.pos += 1;
+    b as jint
+}
+
+extern "system" fn native_asset_read(
+    env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    asset: jlong,
+    buf: JByteArray<'_>,
+    off: jint,
+    len: jint,
+) -> jint {
+    if asset == 0 || buf.is_null() || len <= 0 || off < 0 {
+        return -1;
+    }
+    let st = unsafe { &mut *(asset as usize as *mut WinAssetStream) };
+    if st.pos >= st.bytes.len() {
+        return -1;
+    }
+    let n = (len as usize).min(st.bytes.len() - st.pos);
+    let chunk: Vec<i8> = st.bytes[st.pos..st.pos + n]
+        .iter()
+        .map(|&b| b as i8)
+        .collect();
+    if env.set_byte_array_region(&buf, off, &chunk).is_err() {
+        return -1;
+    }
+    st.pos += n;
+    n as jint
+}
+
+extern "system" fn native_asset_seek(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    asset: jlong,
+    offset: jlong,
+    whence: jint,
+) -> jlong {
+    if asset == 0 {
+        return -1;
+    }
+    let st = unsafe { &mut *(asset as usize as *mut WinAssetStream) };
+    let base = match whence {
+        1 => st.pos as i64,
+        2 => st.bytes.len() as i64,
+        _ => 0,
+    };
+    let next = (base + offset).clamp(0, st.bytes.len() as i64) as usize;
+    st.pos = next;
+    next as jlong
+}
+
+extern "system" fn native_asset_len(_env: JNIEnv<'_>, _cls: JClass<'_>, asset: jlong) -> jlong {
+    if asset == 0 {
+        return 0;
+    }
+    let st = unsafe { &*(asset as usize as *const WinAssetStream) };
+    st.bytes.len() as jlong
+}
+
+extern "system" fn native_asset_remaining(_env: JNIEnv<'_>, _cls: JClass<'_>, asset: jlong) -> jlong {
+    if asset == 0 {
+        return 0;
+    }
+    let st = unsafe { &*(asset as usize as *const WinAssetStream) };
+    st.bytes.len().saturating_sub(st.pos) as jlong
+}
+
+pub fn register(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let cls = env.find_class(ASSET_MANAGER)?;
+    macro_rules! m {
+        ($name:literal, $sig:literal, $f:expr) => {
+            NativeMethod {
+                name: $name.into(),
+                sig: $sig.into(),
+                fn_ptr: $f as *mut c_void,
+            }
+        };
+    }
+    let methods = [
+        m!("nativeCreate", "([Ljava/lang/String;)J", native_create),
+        m!("nativeDestroy", "(J)V", native_destroy),
+        m!(
+            "nativeSetConfiguration",
+            "(JIILjava/lang/String;IIIIIIIIIIIIIIII)V",
+            native_set_configuration
+        ),
+        m!("nativeSetLoaderTables", "(J[[B)V", native_set_loader_tables),
+        m!(
+            "nativeGetResourceValue",
+            "(JIIZ[I)Z",
+            native_get_resource_value
+        ),
+        m!(
+            "nativeGetPooledString",
+            "(JII)Ljava/lang/String;",
+            native_get_pooled_string
+        ),
+        m!(
+            "nativeGetPooledStringStyle",
+            "(JII)[I",
+            native_get_pooled_string_style
+        ),
+        m!(
+            "nativeGetResourceName",
+            "(JII)Ljava/lang/String;",
+            native_get_resource_name
+        ),
+        m!(
+            "nativeGetIdentifier",
+            "(JLjava/lang/String;)I",
+            native_get_identifier
+        ),
+        m!("nativeGetResourceArray", "(JI)[I", native_get_resource_array),
+        m!(
+            "nativeGetResourceBagValue",
+            "(JII[I)Z",
+            native_get_resource_bag_value
+        ),
+        m!("nativeOpenXml", "(JILjava/lang/String;I)J", native_open_xml),
+        m!(
+            "nativeOpenFd",
+            "(JILjava/lang/String;[J)Ljava/lang/String;",
+            native_open_fd
+        ),
+        m!("nativeList", "(JLjava/lang/String;)[Ljava/lang/String;", native_list),
+        m!(
+            "nativeGetLocales",
+            "(JZ)[Ljava/lang/String;",
+            native_get_locales
+        ),
+        m!(
+            "nativeGetSizeConfigurations",
+            "(J)[I",
+            native_get_size_configurations
+        ),
+        m!(
+            "nativeDecodeImage",
+            "(JILjava/lang/String;II[I)J",
+            native_decode_image
+        ),
+        m!("nativeThemeCreate", "(J)J", native_theme_create),
+        m!("nativeThemeDestroy", "(J)V", native_theme_destroy),
+        m!("nativeThemeApplyStyle", "(JIZ)Z", native_theme_apply_style),
+        m!("nativeThemeCopy", "(JJ)V", native_theme_copy),
+        m!(
+            "nativeThemeGetAttributeValue",
+            "(JIZ[I)Z",
+            native_theme_get_attr
+        ),
+        m!(
+            "nativeThemeGetChangingConfigurations",
+            "(J)I",
+            native_theme_changing_configs
+        ),
+        m!("nativeApplyStyle", "(JJII[I[I[I)V", native_apply_style),
+        m!(
+            "nativeRetrieveAttributes",
+            "(JJ[I[I[I)V",
+            native_retrieve_attributes
+        ),
+        m!("nativeOpenAsset", "(JILjava/lang/String;)J", native_open_asset),
+        m!("nativeAssetDestroy", "(J)V", native_asset_destroy),
+        m!("nativeAssetReadChar", "(J)I", native_asset_read_char),
+        m!("nativeAssetRead", "(J[BII)I", native_asset_read),
+        m!("nativeAssetSeek", "(JJI)J", native_asset_seek),
+        m!("nativeAssetGetLength", "(J)J", native_asset_len),
+        m!(
+            "nativeAssetGetRemainingLength",
+            "(J)J",
+            native_asset_remaining
+        ),
+    ];
+    env.register_native_methods(cls, &methods)?;
+    Ok(())
+}

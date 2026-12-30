@@ -261,6 +261,27 @@ jalur Linux:
   ```
 - **Asset berikutnya:** build & release `framework-res.apk` lewat GitHub Actions (`framework/res/build.sh`) ke Release `v0.4.8-droiduin-framework`, lalu unduh ke `%LOCALAPPDATA%\Droiduin\system\framework\framework-res.apk`.
 
+## Tahap 5e — selesai di branch ini (`framework-res.apk` + `AssetManager` JNI + `Environment`)
+
+- **`framework-res.apk` (`34.13 MB`)** dibangun via GitHub Actions Run `52775455732`
+  (commit `20c8df3`, `1m 56s`), dipublish ke Release `v0.4.8-droiduin-framework`,
+  diunduh paralel 8 koneksi, SHA-256 terverifikasi (`f9fa646d...79f78`).
+- **`crates/droiduin-win/src/resources.rs`**: backend JNI Windows untuk
+  `android/content/res/AssetManager` berbasis `apk::ResourceTable` + `apk::Config` +
+  `zip::ZipArchive` (tanpa mmap Linux).
+- **`Environment.setDataDirectory`** dipanggil dengan `%LOCALAPPDATA%\Droiduin\data`.
+- **Hasil uji nyata (`droiduin-win run-jvm ... --lib-dir D:\cargo\target\release`):**
+  ```text
+  [run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, AssetManager)
+  [run-jvm] Looper.prepareMainLooper(): OK (mainLooper=true)
+  [native] loaded DLL: D:\cargo\target\release\rushtify.dll
+  I/RushTune: Native Rust library (librushtify.so) loaded successfully
+    PathClassLoader(com.aster.music.MainActivity): LOADED & INITIALIZED
+    instantiate(com.aster.music.MainActivity): INSTANTIATED (com.aster.music.MainActivity@1bc6a36e)
+    attach(com.aster.music.MainActivity): NEXT HOOK (java.lang.UnsatisfiedLinkError: 'java.lang.String droiduin.app.InstalledPackages.nativeInstaller(java.lang.String)')
+  ```
+- **Hook berikutnya (Tahap 5f):** registrasi JNI `droiduin/app/InstalledPackages` (`prefix::packages`).
+
 ## Tahap berikutnya (urutan kerja)
 
 1. **Lapisan `platform`** di crate utama: pisahkan IPC (named pipe),

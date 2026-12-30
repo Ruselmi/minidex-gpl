@@ -6,6 +6,8 @@
 //! - `inspect <apk>`: parse `AndroidManifest.xml`, verify APK signature, list DEX & `.so` ABIs.
 //! - `translate <apk> [--out <jar>]`: translate all `classes*.dex` into a JVM `.jar`.
 
+mod resources;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::{CString, c_void};
@@ -942,6 +944,7 @@ fn register_native_loader(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error
         },
     ];
     env.register_native_methods(mq, &mq_methods)?;
+    resources::register(env)?;
     Ok(())
 }
 
@@ -1143,7 +1146,25 @@ fn cmd_run_jvm(
     let targets: Vec<String> = manifest.launchers.iter().take(2).cloned().collect();
     if fw_jar.is_some() {
         register_native_loader(&mut env)?;
-        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue)");
+        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, AssetManager)");
+        let prefix_data_dir = pfx.root.join("data");
+        let _ = fs::create_dir_all(&prefix_data_dir);
+        let pfx_data_j = env.new_string(prefix_data_dir.display().to_string())?;
+        let pfx_data_file = env.new_object(
+            "java/io/File",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&JObject::from(pfx_data_j))],
+        )?;
+        let pfx_pkg_j = env.new_string(pkg)?;
+        let _ = env.call_static_method(
+            "android/os/Environment",
+            "setDataDirectory",
+            "(Ljava/io/File;Ljava/lang/String;)V",
+            &[
+                JValue::Object(&pfx_data_file),
+                JValue::Object(&JObject::from(pfx_pkg_j)),
+            ],
+        );
         let main_looper = match env.call_static_method(
             "android/os/Looper",
             "prepareMainLooper",
