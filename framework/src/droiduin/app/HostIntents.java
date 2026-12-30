@@ -89,6 +89,10 @@ public final class HostIntents {
             return activity(Installer.COMPONENT.getPackageName(),
                     Installer.COMPONENT.getClassName());
         }
+        if (android.app.KeyguardManager.isConfirmation(intent)) {
+            return activity(SETTINGS_PACKAGE,
+                    SETTINGS_PACKAGE + ".password.ConfirmDeviceCredentialActivity");
+        }
         Intent target = unwrap(intent);
         // A web link resolves to the browser, as to the default browser on Android.
         ResolveInfo browser = target == intent ? HostBrowser.resolve(intent) : null;
