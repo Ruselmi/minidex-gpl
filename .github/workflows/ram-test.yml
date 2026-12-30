@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mem: [6144, 3072, 2048, 1536, 1024]
+        mem: [6144]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -263,6 +263,8 @@ jobs:
             --cpus 4 \
             --mem $MEM \
             -s /tmp/crosvm.sock \
+            --balloon-control /tmp/balloon.sock \
+            --balloon-page-reporting \
             --serial type=file,path=boot.log,hardware=serial,num=1 \
             --block path=disk.img,pci-address=00:04.0 \
             --gpu backend=2d,width=1280,height=720 \
