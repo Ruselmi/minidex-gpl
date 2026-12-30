@@ -114,7 +114,7 @@ public final class ManifestInfo {
                 "app/" + packageName + "/lib").getPath();
         // Other apps' libraries are the device's first ABI's (the host's); this process's own
         // app's are arm64-v8a when the arm64 bridge runs all its native code (Build.CPU_ABI).
-        info.primaryCpuAbi = android.os.Build.SUPPORTED_ABIS[0];
+        info.primaryCpuAbi = android.os.SystemProperties.get("ro.product.cpu.abi", "x86_64");
         info.nativeLibraryDir = new File(info.nativeLibraryRootDir,
                 dalvik.system.VMRuntime.getInstructionSet(info.primaryCpuAbi)).getPath();
         // The launcher sets droiduin.native_lib_dir to this process's own app's.

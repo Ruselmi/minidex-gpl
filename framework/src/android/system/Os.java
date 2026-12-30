@@ -472,8 +472,10 @@ public final class Os {
         return nUmask(p0);
     }
     public static android.system.StructUtsname uname() {
+        String abi = android.os.Build.SUPPORTED_ABIS[0];
+        String machine = "arm64-v8a".equals(abi) ? "aarch64" : abi;
         return new StructUtsname("Linux", "localhost", proc("/proc/sys/kernel/osrelease"),
-                proc("/proc/sys/kernel/version"), android.os.Build.SUPPORTED_ABIS[0]);
+                proc("/proc/sys/kernel/version"), machine);
     }
     public static void unsetenv(String p0) throws android.system.ErrnoException {
         if (p0 == null || p0.isEmpty() || p0.indexOf('=') >= 0) {

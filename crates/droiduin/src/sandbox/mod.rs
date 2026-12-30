@@ -753,6 +753,10 @@ impl Sandbox {
                 self.permissions.device(&self.package),
                 crate::arm64_bridge::installed().is_some(),
             )
+            .arm_only(
+                crate::arm64_bridge::for_app(&p.join("data/app").join(&self.package))
+                    .is_some_and(|b| b.whole),
+            )
             .properties(),
             elsewhere: self.elsewhere(setup, sandboxed, &home),
             unlisted: match sandboxed {
