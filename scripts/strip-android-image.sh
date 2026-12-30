@@ -317,6 +317,12 @@ strip_tree() {
   fi
 
   # 5. Whitelist font: simpan Roboto, emoji, simbol, mono, jam.
+  #    Ultralight: NotoColorEmoji (terukur 206 MB!) + flags dibuang,
+  #    emoji jadi tofu — harga ultra light, modul font opsional nanti.
+  if [ "$PROFILE" = "ultralight" ]; then
+    rm -f "$ROOT/fonts/NotoColorEmoji.ttf" "$ROOT/fonts/NotoColorEmojiFlags.ttf" \
+          "$ROOT/system/fonts/NotoColorEmoji.ttf" "$ROOT/system/fonts/NotoColorEmojiFlags.ttf"
+  fi
   #    Membuang NotoColorEmoji membuat emoji jadi tofu di seluruh UI.
   for fdir in "$ROOT/fonts" "$ROOT/system/fonts"; do
     if [ -d "$fdir" ]; then
