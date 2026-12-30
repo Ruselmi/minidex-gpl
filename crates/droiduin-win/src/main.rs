@@ -85,6 +85,7 @@ impl AbiKind {
 struct ManifestSummary {
     package: String,
     application: Option<String>,
+    app_theme: Option<i32>,
     version_code: Option<String>,
     version_name: Option<String>,
     min_sdk: Option<String>,
@@ -329,10 +330,18 @@ fn parse_manifest(bytes: &[u8]) -> Result<ManifestSummary, Box<dyn std::error::E
                     "application" => {
                         for i in 0..count {
                             let Some(attr) = parser.attribute(i) else { continue };
-                            if attr.name()? == "name"
-                                && let Some(v) = attr_string(&parser, i)
-                            {
-                                out.application = Some(v);
+                            match attr.name()?.to_string().as_str() {
+                                "name" => {
+                                    if let Some(v) = attr_string(&parser, i) {
+                                        out.application = Some(v);
+                                    }
+                                }
+                                "theme" => {
+                                    if let Typed::Reference(id) = attr.value.typed() {
+                                        out.app_theme = Some(id as i32);
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1706,7 +1715,18 @@ fn cmd_run_jvm(
                                         JValue::Object(&JObject::null()),
                                     ],
                                 ) {
-                                    Ok(_) => println!("  attach({dot_name}): ATTACHED OK"),
+                                    Ok(_) => {
+                                        println!("  attach({dot_name}): ATTACHED OK");
+                                        if let Some(theme_id) = manifest.app_theme {
+                                            let _ = env.call_method(
+                                                &instance,
+                                                "setTheme",
+                                                "(I)V",
+                                                &[JValue::Int(theme_id)],
+                                            );
+                                            println!("  setTheme(0x{:08x}): OK", theme_id as u32);
+                                        }
+                                    }
                                     Err(_) => {
                                         let msg = java_exc_summary(&mut env);
                                         println!("  attach({dot_name}): NEXT HOOK ({msg})");

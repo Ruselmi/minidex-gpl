@@ -54,7 +54,11 @@ fn with_table<R>(
 }
 
 fn write_value_row(env: &JNIEnv<'_>, out: &JIntArray<'_>, row: &[jint; 6]) {
-    let _ = env.set_int_array_region(out, 0, row);
+    let room = env.get_array_length(out).unwrap_or(0).max(0) as usize;
+    let n = room.min(row.len());
+    if n > 0 {
+        let _ = env.set_int_array_region(out, 0, &row[..n]);
+    }
 }
 
 fn empty_string_array(env: &mut JNIEnv<'_>) -> jobjectArray {

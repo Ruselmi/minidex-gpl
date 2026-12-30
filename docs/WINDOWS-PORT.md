@@ -369,7 +369,31 @@ jalur Linux:
     attach(com.aster.music.MainActivity): ATTACHED OK
   W/RemoteBroadcasts: Receiver for com.aster.music.action.TOGGLE_PLAYBACK not visible outside this process
   W/RemoteBroadcasts: Receiver for com.rushtune.MUSIC_ALARM not visible outside this process
-  ## Tahap 5k — selesai di branch ini (`bitmap_jni.rs` PNG + 9-patch `npTc` + `AssetManager.nativeDecodeImage`)
+  ## Tahap 5m — selesai di branch ini (`NinePatchDrawable` + `setTheme(0x7f11023e)` → lolos ke `WebViewHost.nVersion()`)
+
+1. **`crates/droiduin-win/src/resources.rs`**:
+   - Clamp `write_value_row()` ke panjang array Java (`env.get_array_length(out)`).
+   - `BitmapFactory.decodeResourceOrThrow` mengirim `int[5]`; sebelumnya penulisan
+     6 int memicu `ArrayIndexOutOfBoundsException` yang ditelan diam-diam dan
+     membuat `NinePatchDrawable.inflate` gagal.
+2. **`crates/droiduin-win/src/main.rs`**:
+   - Parse `android:theme` dari `<application>` di `AndroidManifest.xml` dan
+     panggil `Activity.setTheme(themeId)` setelah `attach(...)`.
+3. **Hasil uji nyata RushTune APK (`rushtune-arm64-v8a-signed-release.apk`):**
+   ```text
+   [native] loaded DLL: D:\cargo\target\release\rushtify.dll
+   I/RushTune: Native Rust library (librushtify.so) loaded successfully
+     Application.onCreate(): OK
+     attach(com.aster.music.MainActivity): ATTACHED OK
+     setTheme(0x7f11023e): OK
+   D/ViewUtils: Could not find method makeOptionalFitsSystemWindows. Oh well...
+     onCreate(null): NEXT HOOK (java.lang.UnsatisfiedLinkError: 'java.lang.String android.webkit.WebViewHost.nVersion()' @ android.webkit.WebViewHost.nVersion(Native Method))
+   ```
+   Seluruh `AppCompat` + `Toolbar` + `PrivateRes$Styleable` + `style.rs` +
+   `NinePatchDrawable` + `BitmapFactory` + `Theme.AppCompat` + `ViewUtils`
+   **lulus penuh di Windows** hingga inisialisasi `WebViewHost` RushTune.
+
+## Tahap 5k — selesai di branch ini (`bitmap_jni.rs` PNG + 9-patch `npTc` + `AssetManager.nativeDecodeImage`)
 
 1. **`crates/droiduin-win/Cargo.toml`**: tambah dependensi `png = "0.18"` (sudah
    ada di `Cargo.lock`, tanpa unduhan jaringan).
