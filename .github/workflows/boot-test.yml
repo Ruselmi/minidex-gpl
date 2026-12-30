@@ -270,7 +270,7 @@ jobs:
               t=float(m.group(1))
               if first is None: first=t
               if second is None and 'init second stage started' in line: second=t
-              if zygote is None and re.search(r'zygote64|SystemServer',line): zygote=t
+              if zygote is None and "starting service 'zygote'" in line: zygote=t
               if completed is None and re.search(r'boot_completed|Boot completed',line): completed=t
           print(f'kernel_awal={first} second_stage={second} zygote_systemserver={zygote} boot_completed={completed}')
           if completed is not None and first is not None:
@@ -280,8 +280,8 @@ jobs:
           grep -nE 'init:|zygote|boot_completed|Boot completed|SystemServer|surfaceflinger|avc: denied|Kernel panic|reboot: Restarting' boot.log | head -60 || true
           if grep -qE 'boot_completed|Boot completed' boot.log; then
             echo "HASIL: BOOT_COMPLETED tercapai"
-          elif grep -qiE 'zygote64|SystemServer' boot.log; then
-            echo "HASIL: zygote/system_server jalan, boot_completed belum"
+          elif grep -q "starting service 'zygote'" boot.log; then
+            echo "HASIL: service zygote distart init, boot_completed belum (cek apakah zygote exit loop)"
             exit 1
           else
             echo "HASIL: Android belum mencapai zygote"
