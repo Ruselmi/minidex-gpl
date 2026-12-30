@@ -116,6 +116,40 @@ jobs:
           # keduanya, gabung cpio-nya, kirim tanpa kompresi.
           lz4 -dc init_out/ramdisk > ./initrd.img
           lz4 -dc vendor_out/vendor_ramdisk00 >> ./initrd.img
+          # Fstab tidak ada di ramdisk Cuttlefish (aslinya dari DT
+          # firmware/android yang dibuat bootloader Cuttlefish; crosvm
+          # polos tidak punya DT itu) -> FirstStageMount gagal. Suntik
+          # fstab.cutf_cvm sendiri sebagai entri cpio newc tambahan.
+          python3 - <<'PY'
+          fstab = '''system /system erofs ro,barrier=1 wait,slotselect,avb=vbmeta_system,logical,first_stage_mount
+          system_ext /system_ext erofs ro,barrier=1 wait,slotselect,avb=vbmeta_system,logical,first_stage_mount
+          product /product erofs ro,barrier=1 wait,slotselect,avb=vbmeta_system,logical,first_stage_mount
+          vendor /vendor erofs ro,barrier=1 wait,slotselect,avb,logical,first_stage_mount
+          odm /odm erofs ro,barrier=1 wait,slotselect,avb,logical,first_stage_mount
+          vendor_dlkm /vendor_dlkm erofs ro,barrier=1 wait,slotselect,avb=vbmeta_vendor_dlkm,logical,first_stage_mount
+          system_dlkm /system_dlkm erofs ro,barrier=1 wait,slotselect,avb=vbmeta_system_dlkm,logical,first_stage_mount
+          odm_dlkm /odm_dlkm erofs ro,barrier=1 wait,slotselect,avb,logical,first_stage_mount
+          /dev/block/by-name/metadata /metadata ext4 noatime,nosuid,nodev,discard wait,formattable,first_stage_mount
+          /dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,barrier=1,data=ordered,discard wait,check,formattable,quota,reservedsize=128M,checkpoint=fs
+          /dev/block/by-name/misc /misc emmc defaults defaults
+          '''
+          def newc(name, data, mode=0o100644):
+              name_b = name.encode() + b'\0'
+              hdr = b'070701' + b''.join(b'%08x' % v for v in
+                  (1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name_b), 0))
+              out = hdr + name_b
+              out += b'\0' * ((4 - len(out) % 4) % 4)
+              out += data
+              out += b'\0' * ((4 - len(data) % 4) % 4)
+              return out
+          with open('initrd.img','ab') as f:
+              for path in ('first_stage_ramdisk/fstab.cutf_cvm',
+                           'fstab.cutf_cvm',
+                           'first_stage_ramdisk/system/etc/fstab.cutf_cvm'):
+                  f.write(newc(path, fstab.encode()))
+              f.write(newc('TRAILER!!!', b''))
+          print('fstab.cutf_cvm disuntik ke initrd')
+          PY
           ls -lh initrd.img
           echo "== isi vendor ramdisk (fstab/init) =="
           lz4 -dc vendor_out/vendor_ramdisk00 | cpio -t 2>/dev/null | grep -iE 'fstab|init.*rc|first_stage' | head -30 || true
