@@ -7,6 +7,10 @@ on:
         description: "Build ID Cuttlefish di ci.android.com"
         required: false
         default: "17174557"
+      strip_webview:
+        description: "Hapus product/app/webview (204 MB) untuk target ~500 MB"
+        required: false
+        default: "true"
 
 jobs:
   strip:
@@ -56,7 +60,11 @@ jobs:
       - name: Run strip-android-image.sh
         run: |
           chmod +x scripts/strip-android-image.sh
-          sudo env "PATH=$PWD/otatools/bin:$PATH" "LD_LIBRARY_PATH=$PWD/otatools/lib64" ./scripts/strip-android-image.sh ./in/super.raw.img ./out
+          STRIP_WV=1
+          if [ "${{ inputs.strip_webview || 'true' }}" = "false" ]; then
+            STRIP_WV=0
+          fi
+          sudo env "PATH=$PWD/otatools/bin:$PATH" "LD_LIBRARY_PATH=$PWD/otatools/lib64" "STRIP_WEBVIEW=$STRIP_WV" ./scripts/strip-android-image.sh ./in/super.raw.img ./out
 
       - name: Upload super-slim.img artifact
         uses: actions/upload-artifact@v4

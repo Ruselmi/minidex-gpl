@@ -5,6 +5,7 @@ set -eu
 
 SUPER_IMG="${1:-super.img}"
 OUT_DIR="${2:-./out}"
+STRIP_WEBVIEW="${STRIP_WEBVIEW:-1}"
 WORK="$OUT_DIR/work"
 
 if [ ! -f "$SUPER_IMG" ]; then
@@ -112,6 +113,66 @@ strip_tree() {
   do
     find "$ROOT" -type f -path "*etc/init/*" -iname "*${pat}*.rc" -delete 2>/dev/null || true
   done
+
+  # 4. Tahap 2: Hapus WebView penuh (204 MB) bila STRIP_WEBVIEW=1
+  if [ "$STRIP_WEBVIEW" = "1" ]; then
+    rm -rf "$ROOT/app/webview" "$ROOT/product/app/webview" "$ROOT/system/app/webview"
+  fi
+
+  # 5. Tahap 2: Hapus font CJK & non-Latin berat (sisakan Roboto, DroidSans, NotoSans Latin, Emoji, Clock, fonts.xml)
+  for fdir in "$ROOT/fonts" "$ROOT/system/fonts"; do
+    if [ -d "$fdir" ]; then
+      find "$fdir" -maxdepth 1 -type f \( \
+        -name "NotoSansCJK*" -o \
+        -name "NotoSerifCJK*" -o \
+        -name "NotoSerif*" -o \
+        -name "NotoSansMyanmar*" -o \
+        -name "NotoSansDevanagari*" -o \
+        -name "NotoSansBengali*" -o \
+        -name "NotoSansTamil*" -o \
+        -name "NotoSansTelugu*" -o \
+        -name "NotoSansKannada*" -o \
+        -name "NotoSansMalayalam*" -o \
+        -name "NotoSansGujarati*" -o \
+        -name "NotoSansGurmukhi*" -o \
+        -name "NotoSansOriya*" -o \
+        -name "NotoSansSinhala*" -o \
+        -name "NotoSansThai*" -o \
+        -name "NotoSansKhmer*" -o \
+        -name "NotoSansLao*" -o \
+        -name "NotoSansTibetan*" -o \
+        -name "NotoSansEthiopic*" -o \
+        -name "NotoSansGeorgian*" -o \
+        -name "NotoSansArmenian*" -o \
+        -name "NotoSansHebrew*" -o \
+        -name "NotoSansArabic*" -o \
+        -name "NotoNaskhArabic*" -o \
+        -name "NotoSansSymbols*" \
+      \) -delete 2>/dev/null || true
+    fi
+  done
+
+  # 6. Tahap 2: Hapus /system/apex non-inti (AdServices, Personalization, BT, UWB, Virt, CellBroadcast, dll.)
+  for adir in "$ROOT/apex" "$ROOT/system/apex" "$ROOT/system_ext/apex"; do
+    if [ -d "$adir" ]; then
+      for sapex in \
+        com.android.adservices* \
+        com.android.ondevicepersonalization* \
+        com.android.healthfitness* \
+        com.android.cellbroadcast* \
+        com.android.btservices* \
+        com.android.bt* \
+        com.android.uwb* \
+        com.android.virt* \
+        com.android.rkpd* \
+        com.android.devicelock* \
+        com.android.nfcservices* \
+        com.android.profiling*
+      do
+        rm -rf "$adir/$sapex"
+      done
+    fi
+  done
 }
 
 echo "[2/4] Copy, strip, dan repack tiap partisi ke EROFS (lz4hc,12)..."
@@ -160,6 +221,7 @@ lpmake \
   --metadata-slots 2 \
   --device super:"$DEV_SIZE" \
   --group main:"$DEV_SIZE" \
+  --sparse \
   $LP_ARGS \
   --output "$OUT_DIR/super-slim.img"
 
