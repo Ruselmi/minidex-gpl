@@ -302,6 +302,9 @@ jobs:
             kill $CROSVM_PID 2>/dev/null; sleep 2; kill -9 $CROSVM_PID 2>/dev/null
             echo "== boot 2 (data persisten, terukur) =="
             BOOTED=0
+            rm -f boot.log /tmp/minidex-swipe
+            python3 scripts/input_server.py >> input-server.log 2>&1 &
+            sleep 1
             run_crosvm
             for i in $(seq 1 55); do
               sleep 5
