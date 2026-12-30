@@ -121,6 +121,7 @@ mod imp {
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const WM_CHAR: u32 = 0x0102;
+    const WM_IME_CHAR: u32 = 0x0286;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
@@ -135,6 +136,8 @@ mod imp {
     const IDC_ARROW: *const u16 = 32512 as *const u16;
     const SRCCOPY: u32 = 0x00CC_0020;
     const DIB_RGB_COLORS: u32 = 0;
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
 
     #[repr(C)]
     struct WndClassW {
@@ -213,11 +216,20 @@ mod imp {
         fn LoadCursorW(instance: Hinstance, name: *const u16) -> *mut c_void;
         fn EnableMouseInPointer(enable: i32) -> i32;
         fn GetDpiForWindow(hwnd: Hwnd) -> u32;
+        fn OpenClipboard(hwnd_new_owner: Hwnd) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
     }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Hinstance;
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
     }
 
     #[link(name = "gdi32")]
@@ -277,7 +289,7 @@ mod imp {
                 });
                 0
             }
-            WM_CHAR => {
+            WM_CHAR | WM_IME_CHAR => {
                 if let Some(ch) = char::from_u32(w as u32) {
                     push_event(HostEvent::Char { ch });
                 }
@@ -477,6 +489,72 @@ mod imp {
             }
         }
     }
+
+    pub fn clipboard_get_text() -> Option<String> {
+        unsafe {
+            if OpenClipboard(null_mut()) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            let result = if handle.is_null() {
+                None
+            } else {
+                let ptr = GlobalLock(handle) as *const u16;
+                if ptr.is_null() {
+                    None
+                } else {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let text = super::decode_utf16_nul(slice);
+                    GlobalUnlock(handle);
+                    Some(text)
+                }
+            };
+            CloseClipboard();
+            result
+        }
+    }
+
+    pub fn clipboard_set_text(text: &str) -> io::Result<()> {
+        let utf16 = super::encode_utf16_nul(text);
+        let bytes = utf16.len() * std::mem::size_of::<u16>();
+        unsafe {
+            if OpenClipboard(null_mut()) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if EmptyClipboard() == 0 {
+                let err = io::Error::last_os_error();
+                CloseClipboard();
+                return Err(err);
+            }
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if hmem.is_null() {
+                let err = io::Error::last_os_error();
+                CloseClipboard();
+                return Err(err);
+            }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                let err = io::Error::last_os_error();
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err(err);
+            }
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+            GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                let err = io::Error::last_os_error();
+                GlobalFree(hmem);
+                CloseClipboard();
+                return Err(err);
+            }
+            CloseClipboard();
+            Ok(())
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -518,9 +596,31 @@ mod imp {
             (0, 0)
         }
     }
+
+    pub fn clipboard_get_text() -> Option<String> {
+        None
+    }
+
+    pub fn clipboard_set_text(_text: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "win32-host clipboard requires Windows",
+        ))
+    }
 }
 
-pub use imp::HostWindow;
+pub use imp::{HostWindow, clipboard_get_text, clipboard_set_text};
+
+/// Encodes UTF-8 text as a NUL-terminated UTF-16 buffer for Win32 `CF_UNICODETEXT`.
+pub fn encode_utf16_nul(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// Decodes a UTF-16 slice (stopping at the first NUL unit if present) into a `String`.
+pub fn decode_utf16_nul(units: &[u16]) -> String {
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
 
 #[cfg(test)]
 mod tests {
@@ -552,5 +652,13 @@ mod tests {
         };
         assert_eq!(ev.clone(), ev);
         assert_ne!(ev, HostEvent::Close);
+    }
+
+    #[test]
+    fn encodes_and_decodes_utf16_clipboard_text() {
+        let encoded = encode_utf16_nul("Droiduin 🎵 Halo");
+        assert_eq!(encoded.last(), Some(&0));
+        assert_eq!(decode_utf16_nul(&encoded), "Droiduin 🎵 Halo");
+        assert_eq!(decode_utf16_nul(&[65, 66, 0, 67]), "AB");
     }
 }

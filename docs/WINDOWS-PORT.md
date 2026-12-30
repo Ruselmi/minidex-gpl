@@ -210,6 +210,27 @@ jalur Linux:
   ```
 - **Hook berikutnya (Tahap 5c):** panggil `Activity.attach(context, application, ...)` + `ContextImpl` + `Resources` dari `framework-res.apk`/APK sebelum `onCreate(null)`.
 
+## Tahap 6 — selesai di branch ini (Clipboard/IME + WASAPI scaffold + Packaging `jlink`)
+
+1. **`crates/win32-host/src/lib.rs`**:
+   - Tambah dukungan `WM_IME_CHAR` (`0x0286`) → `HostEvent::Char`.
+   - Tambah API clipboard Win32 `clipboard_get_text()` & `clipboard_set_text()`
+     (`CF_UNICODETEXT`, FFI `user32`/`kernel32`) + helper UTF-16 teruji.
+2. **`crates/droiduin/src/audio/`**:
+   - `pipewire.rs` & `Backend::PipeWire` di-gate ke `cfg(target_os = "linux")`.
+   - Tambah `audio/wasapi.rs` (`cfg(target_os = "windows")`) mengikuti kontrak
+     `Output` yang sama (fallback bersih ke `Backend::Null` sampai render loop
+     COM WASAPI selesai di Tahap 6b).
+   - `monotonic_nanos()` non-Unix memakai `std::time::Instant`.
+3. **`scripts/package-windows.ps1`**:
+   - Membentuk JRE Windows ramping memakai `jlink.exe` + daftar modul
+     `packaging/jre-modules` → **`59.70 MB`**.
+   - Membungkus `bin/` (`droiduin-win.exe`, `droiduin-win32-host.exe`,
+     `apigen.exe`), `jre/`, `system/framework/framework.jar`, marker `packaged`,
+     dan `register-apk-assoc.ps1` (asosiasi `.apk` HKCU + shortcut Start Menu
+     tanpa admin) menjadi `target/dist/droiduin-windows-x86_64.zip` (**`55.38 MB`**).
+- **Verifikasi:** `cargo test -q -p win32-host -p droiduin-win -p platform -p prefix -p gpu-driver -p settings` → **`190 passed; 0 failed`**.
+
 ## Tahap berikutnya (urutan kerja)
 
 1. **Lapisan `platform`** di crate utama: pisahkan IPC (named pipe),

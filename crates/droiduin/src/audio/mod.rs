@@ -24,7 +24,10 @@ pub(crate) mod decode;
 pub(crate) mod fx;
 pub(crate) mod mixer;
 mod null;
+#[cfg(target_os = "linux")]
 mod pipewire;
+#[cfg(target_os = "windows")]
+mod wasapi;
 pub(crate) mod ring;
 pub(crate) mod stream;
 
@@ -37,7 +40,10 @@ use capture::Capture;
 use stream::Stream;
 
 enum Backend {
+    #[cfg(target_os = "linux")]
     PipeWire(pipewire::Output),
+    #[cfg(target_os = "windows")]
+    Wasapi(wasapi::Output),
     Null(null::Output),
 }
 
@@ -48,6 +54,7 @@ fn backend() -> &'static Backend {
         if std::env::var_os("DROIDUIN_AUDIO").is_some_and(|v| v == "null") {
             return Backend::Null(null::Output::spawn());
         }
+        #[cfg(target_os = "linux")]
         match pipewire::Output::connect() {
             Ok(output) => Backend::PipeWire(output),
             Err(e) => {
@@ -55,28 +62,50 @@ fn backend() -> &'static Backend {
                 Backend::Null(null::Output::spawn())
             }
         }
+        #[cfg(target_os = "windows")]
+        match wasapi::Output::connect() {
+            Ok(output) => Backend::Wasapi(output),
+            Err(e) => {
+                eprintln!("W/droiduin: audio: WASAPI unavailable ({e}); using a null sink");
+                Backend::Null(null::Output::spawn())
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            Backend::Null(null::Output::spawn())
+        }
     })
 }
 
 /// Asks the backend to pull from `stream` (after [`Stream::play`] or [`Stream::wake`] said so).
 pub(crate) fn start(stream: &Arc<Stream>) {
     match backend() {
+        #[cfg(target_os = "linux")]
         Backend::PipeWire(output) => output.start(stream.clone()),
+        #[cfg(target_os = "windows")]
+        Backend::Wasapi(output) => output.start(stream.clone()),
         Backend::Null(output) => output.start(stream.clone()),
     }
 }
 
 /// Asks the backend to stop pulling from a paused stream.
 pub(crate) fn pause(stream: &Arc<Stream>) {
-    if let Some(Backend::PipeWire(output)) = BACKEND.get() {
-        output.pause(stream.id);
+    match BACKEND.get() {
+        #[cfg(target_os = "linux")]
+        Some(Backend::PipeWire(output)) => output.pause(stream.id),
+        #[cfg(target_os = "windows")]
+        Some(Backend::Wasapi(output)) => output.pause(stream.id),
+        _ => {}
     }
 }
 
 /// Drops the backend's reference to `stream` (its PipeWire stream, if any).
 pub(crate) fn remove(stream: &Stream) {
     match BACKEND.get() {
+        #[cfg(target_os = "linux")]
         Some(Backend::PipeWire(output)) => output.remove(stream.id),
+        #[cfg(target_os = "windows")]
+        Some(Backend::Wasapi(output)) => output.remove(stream.id),
         Some(Backend::Null(output)) => output.remove(stream.id),
         None => {}
     }
@@ -85,28 +114,44 @@ pub(crate) fn remove(stream: &Stream) {
 /// Whether a capture can record the real microphone: PipeWire is reachable (connects on
 /// first use, so only call this for an app allowed to record).
 pub(crate) fn can_capture() -> bool {
-    matches!(backend(), Backend::PipeWire(_))
+    #[cfg(target_os = "linux")]
+    {
+        matches!(backend(), Backend::PipeWire(_))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 /// Starts or resumes a live capture.
 pub(crate) fn start_capture(capture: &Arc<Capture>) {
+    #[cfg(target_os = "linux")]
     if let Some(Backend::PipeWire(output)) = BACKEND.get() {
         output.start_capture(capture.clone());
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = capture;
 }
 
 /// Deactivates a live capture's PipeWire stream.
 pub(crate) fn stop_capture(capture: &Capture) {
+    #[cfg(target_os = "linux")]
     if let Some(Backend::PipeWire(output)) = BACKEND.get() {
         output.stop_capture(capture.id);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = capture;
 }
 
 /// Drops the backend's reference to a live capture.
 pub(crate) fn remove_capture(capture: &Capture) {
+    #[cfg(target_os = "linux")]
     if let Some(Backend::PipeWire(output)) = BACKEND.get() {
         output.remove(capture.id);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = capture;
 }
 
 /// Whether the backend lost a stream's or capture's device, and who to tell, once.
@@ -166,6 +211,7 @@ pub(crate) fn next_id() -> u32 {
 }
 
 /// `CLOCK_MONOTONIC` in nanoseconds (the base of `System.nanoTime` and PipeWire times).
+#[cfg(unix)]
 pub(crate) fn monotonic_nanos() -> i64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -174,6 +220,14 @@ pub(crate) fn monotonic_nanos() -> i64 {
     // SAFETY: `ts` is a valid out-pointer.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec * 1_000_000_000 + ts.tv_nsec
+}
+
+#[cfg(not(unix))]
+pub(crate) fn monotonic_nanos() -> i64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as i64
 }
 
 #[cfg(test)]
