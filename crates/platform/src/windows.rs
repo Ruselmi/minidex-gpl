@@ -158,3 +158,203 @@ impl Drop for JobObject {
         }
     }
 }
+
+// --- WinMM audio output ---
+
+const WAVE_MAPPER: u32 = u32::MAX;
+const MMSYSERR_NOERROR: u32 = 0;
+
+#[repr(C)]
+struct WaveHdr {
+    lp_data: *mut u8,
+    dw_buffer_length: u32,
+    dw_bytes_recorded: u32,
+    dw_user: usize,
+    dw_flags: u32,
+    dw_loops: u32,
+    lp_next: *mut WaveHdr,
+    reserved: usize,
+}
+
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn waveOutGetNumDevs() -> u32;
+    fn waveOutOpen(
+        phwo: *mut Handle,
+        u_device_id: u32,
+        pwfx: *const crate::audio::WaveFormatEx,
+        dw_callback: usize,
+        dw_instance: usize,
+        fdw_open: u32,
+    ) -> u32;
+    fn waveOutPrepareHeader(hwo: Handle, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutUnprepareHeader(hwo: Handle, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutWrite(hwo: Handle, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+    fn waveOutReset(hwo: Handle) -> u32;
+    fn waveOutClose(hwo: Handle) -> u32;
+}
+
+pub fn audio_output_device_count() -> u32 {
+    unsafe { waveOutGetNumDevs() }
+}
+
+pub struct AudioOut {
+    handle: Handle,
+}
+
+impl AudioOut {
+    pub fn open(fmt: crate::audio::AudioFormat) -> io::Result<Self> {
+        let wfx = crate::audio::make_wave_format(fmt);
+        let mut handle: Handle = null_mut();
+        let rc = unsafe { waveOutOpen(&mut handle, WAVE_MAPPER, &wfx, 0, 0, 0) };
+        if rc != MMSYSERR_NOERROR || handle.is_null() {
+            return Err(io::Error::other(format!("waveOutOpen failed ({rc})")));
+        }
+        Ok(Self { handle })
+    }
+
+    pub fn write_pcm(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut buf = bytes.to_vec().into_boxed_slice();
+        let mut hdr = Box::new(WaveHdr {
+            lp_data: buf.as_mut_ptr(),
+            dw_buffer_length: buf.len() as u32,
+            dw_bytes_recorded: 0,
+            dw_user: 0,
+            dw_flags: 0,
+            dw_loops: 0,
+            lp_next: null_mut(),
+            reserved: 0,
+        });
+        let prep =
+            unsafe { waveOutPrepareHeader(self.handle, &mut *hdr, size_of::<WaveHdr>() as u32) };
+        if prep != MMSYSERR_NOERROR {
+            return Err(io::Error::other(format!(
+                "waveOutPrepareHeader failed ({prep})"
+            )));
+        }
+        let wr = unsafe { waveOutWrite(self.handle, &mut *hdr, size_of::<WaveHdr>() as u32) };
+        let _ = unsafe { waveOutReset(self.handle) };
+        let _ = unsafe { waveOutUnprepareHeader(self.handle, &mut *hdr, size_of::<WaveHdr>() as u32) };
+        if wr == MMSYSERR_NOERROR {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("waveOutWrite failed ({wr})")))
+        }
+    }
+}
+
+impl Drop for AudioOut {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                waveOutReset(self.handle);
+                waveOutClose(self.handle);
+            }
+            self.handle = null_mut();
+        }
+    }
+}
+
+// --- Win32 AppContainer sandbox ---
+
+const HRESULT_ALREADY_EXISTS: i32 = 0x8007_00B7_u32 as i32;
+
+#[link(name = "userenv")]
+unsafe extern "system" {
+    fn CreateAppContainerProfile(
+        psz_app_container_name: *const u16,
+        psz_display_name: *const u16,
+        psz_description: *const u16,
+        p_capabilities: *const c_void,
+        dw_capability_count: u32,
+        pp_sid_app_container_sid: *mut Handle,
+    ) -> i32;
+    fn DeleteAppContainerProfile(psz_app_container_name: *const u16) -> i32;
+    fn DeriveAppContainerSidFromAppContainerName(
+        psz_app_container_name: *const u16,
+        pp_sid_app_container_sid: *mut Handle,
+    ) -> i32;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertSidToStringSidW(sid: Handle, string_sid: *mut *mut u16) -> i32;
+    fn FreeSid(p_sid: Handle) -> Handle;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LocalFree(h_mem: Handle) -> Handle;
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+pub fn appcontainer_create_or_open(
+    name: &str,
+    display_name: &str,
+    description: &str,
+) -> io::Result<crate::sandbox::AppContainerProfile> {
+    let w_name = to_wide(name);
+    let w_disp = to_wide(display_name);
+    let w_desc = to_wide(description);
+    let mut sid: Handle = null_mut();
+    let hr = unsafe {
+        CreateAppContainerProfile(
+            w_name.as_ptr(),
+            w_disp.as_ptr(),
+            w_desc.as_ptr(),
+            null(),
+            0,
+            &mut sid,
+        )
+    };
+    if hr == HRESULT_ALREADY_EXISTS {
+        let hr2 = unsafe { DeriveAppContainerSidFromAppContainerName(w_name.as_ptr(), &mut sid) };
+        if hr2 != 0 || sid.is_null() {
+            return Err(io::Error::other(format!(
+                "DeriveAppContainerSidFromAppContainerName failed: 0x{:08x}",
+                hr2 as u32
+            )));
+        }
+    } else if hr != 0 || sid.is_null() {
+        return Err(io::Error::other(format!(
+            "CreateAppContainerProfile failed: 0x{:08x}",
+            hr as u32
+        )));
+    }
+    let mut sid_str_ptr: *mut u16 = null_mut();
+    let ok = unsafe { ConvertSidToStringSidW(sid, &mut sid_str_ptr) };
+    let sid_string = if ok != 0 && !sid_str_ptr.is_null() {
+        let mut len = 0usize;
+        while unsafe { *sid_str_ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(sid_str_ptr, len) };
+        let s = String::from_utf16_lossy(slice);
+        unsafe { LocalFree(sid_str_ptr.cast()) };
+        s
+    } else {
+        unsafe { FreeSid(sid) };
+        return Err(io::Error::last_os_error());
+    };
+    unsafe { FreeSid(sid) };
+    Ok(crate::sandbox::AppContainerProfile {
+        name: name.to_owned(),
+        sid: sid_string,
+    })
+}
+
+pub fn appcontainer_delete(name: &str) -> io::Result<()> {
+    let w_name = to_wide(name);
+    let hr = unsafe { DeleteAppContainerProfile(w_name.as_ptr()) };
+    if hr == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "DeleteAppContainerProfile failed: 0x{:08x}",
+            hr as u32
+        )))
+    }
+}

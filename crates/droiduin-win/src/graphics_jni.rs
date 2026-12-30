@@ -1,8 +1,8 @@
-//! Pure-Rust software `DisplayList` picture recorder & rasterizer for Windows.
+//! Software `DisplayList` opcode decoder & rasterizer for Windows.
 //!
 //! Registers `droiduin/graphics/DisplayList` (`nRecordPicture`, `nFreePicture`,
-//! `nReplayInto`) so frames recorded by Android's Java view hierarchy can be
-//! rasterized directly into a `BGRA8888` pixel buffer and presented via
+//! `nReplayInto`) and decodes the 4-byte-aligned little-endian `Op.java` stream
+//! into alpha-blended `BGRA8888` draw commands presented to Win32 `HWND` via
 //! `win32_host::HostWindow::present_bgra` inside `display_jni::nSubmit`.
 
 use std::ffi::c_void;
@@ -12,12 +12,275 @@ use jni::sys::{jint, jlong};
 use jni::{JNIEnv, NativeMethod};
 
 const DISPLAY_LIST_CLASS: &str = "droiduin/graphics/DisplayList";
+const PAINT_SLOTS: usize = 16;
+
+// Op codes matching framework/src/droiduin/graphics/Op.java.
+const OP_SAVE: u8 = 1;
+const OP_RESTORE: u8 = 4;
+const OP_RESTORE_TO_COUNT: u8 = 5;
+const OP_TRANSLATE: u8 = 6;
+const OP_CLIP_RECT: u8 = 12;
+const OP_DRAW_COLOR: u8 = 14;
+const OP_DRAW_PAINT: u8 = 15;
+const OP_DRAW_RECT: u8 = 16;
+const OP_DRAW_RRECT: u8 = 17;
+const OP_DRAW_CIRCLE: u8 = 19;
+const OP_DRAW_LINE: u8 = 21;
+const OP_PAINT: u8 = 25;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CanvasState {
+    tx: f32,
+    ty: f32,
+    clip: Option<[f32; 4]>,
+}
 
 /// A recorded command inside a software `RecordedPicture`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DrawCmd {
-    ClearBgra { b: u8, g: u8, r: u8, a: u8 },
-    FillRect { x: i32, y: i32, w: i32, h: i32, bgra: [u8; 4] },
+    ClearBgra {
+        b: u8,
+        g: u8,
+        r: u8,
+        a: u8,
+    },
+    FillRect {
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        bgra: [u8; 4],
+    },
+    FillCircle {
+        cx: i32,
+        cy: i32,
+        radius: i32,
+        bgra: [u8; 4],
+    },
+    DrawLine {
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        bgra: [u8; 4],
+    },
+}
+
+fn argb_to_bgra(argb: u32) -> [u8; 4] {
+    let a = ((argb >> 24) & 0xFF) as u8;
+    let r = ((argb >> 16) & 0xFF) as u8;
+    let g = ((argb >> 8) & 0xFF) as u8;
+    let b = (argb & 0xFF) as u8;
+    [b, g, r, a]
+}
+
+fn blend_pixel(dst: &mut [u8], src: [u8; 4]) {
+    let sa = src[3] as u32;
+    if sa == 0 {
+        return;
+    }
+    if sa == 255 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    let inv = 255 - sa;
+    dst[0] = ((src[0] as u32 * sa + dst[0] as u32 * inv) / 255) as u8;
+    dst[1] = ((src[1] as u32 * sa + dst[1] as u32 * inv) / 255) as u8;
+    dst[2] = ((src[2] as u32 * sa + dst[2] as u32 * inv) / 255) as u8;
+    dst[3] = (sa + (dst[3] as u32 * inv) / 255).min(255) as u8;
+}
+
+fn read_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+}
+
+fn read_f32(bytes: &[u8], off: usize) -> Option<f32> {
+    Some(f32::from_bits(read_u32(bytes, off)?))
+}
+
+/// Decodes a `DisplayList` (`Op.java`) binary stream into software draw commands.
+pub fn decode_display_list(bytes: &[u8]) -> Vec<DrawCmd> {
+    let mut cmds = Vec::new();
+    let mut paints = [[0x00, 0x00, 0x00, 0xFF]; PAINT_SLOTS];
+    let mut stack = vec![CanvasState {
+        tx: 0.0,
+        ty: 0.0,
+        clip: None,
+    }];
+    let mut off = 0usize;
+
+    while let Some(header) = read_u32(bytes, off) {
+        let op = (header & 0xFF) as u8;
+        let arg = ((header >> 8) as usize) % PAINT_SLOTS;
+        off += 4;
+        let cur = *stack.last().unwrap();
+
+        match op {
+            OP_SAVE => stack.push(cur),
+            OP_RESTORE => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+            }
+            OP_RESTORE_TO_COUNT => {
+                let Some(count) = read_u32(bytes, off) else {
+                    break;
+                };
+                off += 4;
+                let keep = (count as usize).max(1);
+                if stack.len() > keep {
+                    stack.truncate(keep);
+                }
+            }
+            OP_TRANSLATE => {
+                let (Some(dx), Some(dy)) = (read_f32(bytes, off), read_f32(bytes, off + 4)) else {
+                    break;
+                };
+                off += 8;
+                if let Some(top) = stack.last_mut() {
+                    top.tx += dx;
+                    top.ty += dy;
+                }
+            }
+            OP_CLIP_RECT => {
+                let (Some(l), Some(t), Some(r), Some(b), Some(_clip_op)) = (
+                    read_f32(bytes, off),
+                    read_f32(bytes, off + 4),
+                    read_f32(bytes, off + 8),
+                    read_f32(bytes, off + 12),
+                    read_u32(bytes, off + 16),
+                ) else {
+                    break;
+                };
+                off += 20;
+                let nl = l + cur.tx;
+                let nt = t + cur.ty;
+                let nr = r + cur.tx;
+                let nb = b + cur.ty;
+                if let Some(top) = stack.last_mut() {
+                    top.clip = Some(match top.clip {
+                        Some([cl, ct, cr, cb]) => [cl.max(nl), ct.max(nt), cr.min(nr), cb.min(nb)],
+                        None => [nl, nt, nr, nb],
+                    });
+                }
+            }
+            OP_DRAW_COLOR => {
+                let (Some(argb), Some(_mode)) = (read_u32(bytes, off), read_u32(bytes, off + 4))
+                else {
+                    break;
+                };
+                off += 8;
+                let [b, g, r, a] = argb_to_bgra(argb);
+                cmds.push(DrawCmd::ClearBgra { b, g, r, a });
+            }
+            OP_DRAW_PAINT => {
+                let bgra = paints[arg];
+                if let Some([l, t, r, b]) = cur.clip {
+                    cmds.push(DrawCmd::FillRect {
+                        x: l.round() as i32,
+                        y: t.round() as i32,
+                        w: (r - l).round() as i32,
+                        h: (b - t).round() as i32,
+                        bgra,
+                    });
+                } else {
+                    cmds.push(DrawCmd::ClearBgra {
+                        b: bgra[0],
+                        g: bgra[1],
+                        r: bgra[2],
+                        a: bgra[3],
+                    });
+                }
+            }
+            OP_DRAW_RECT => {
+                let (Some(l), Some(t), Some(r), Some(b)) = (
+                    read_f32(bytes, off),
+                    read_f32(bytes, off + 4),
+                    read_f32(bytes, off + 8),
+                    read_f32(bytes, off + 12),
+                ) else {
+                    break;
+                };
+                off += 16;
+                let x = (l + cur.tx).round() as i32;
+                let y = (t + cur.ty).round() as i32;
+                cmds.push(DrawCmd::FillRect {
+                    x,
+                    y,
+                    w: (r - l).round() as i32,
+                    h: (b - t).round() as i32,
+                    bgra: paints[arg],
+                });
+            }
+            OP_DRAW_RRECT => {
+                let (Some(l), Some(t), Some(r), Some(b)) = (
+                    read_f32(bytes, off),
+                    read_f32(bytes, off + 4),
+                    read_f32(bytes, off + 8),
+                    read_f32(bytes, off + 12),
+                ) else {
+                    break;
+                };
+                off += 24; // l,t,r,b,rx,ry
+                cmds.push(DrawCmd::FillRect {
+                    x: (l + cur.tx).round() as i32,
+                    y: (t + cur.ty).round() as i32,
+                    w: (r - l).round() as i32,
+                    h: (b - t).round() as i32,
+                    bgra: paints[arg],
+                });
+            }
+            OP_DRAW_CIRCLE => {
+                let (Some(cx), Some(cy), Some(rad)) = (
+                    read_f32(bytes, off),
+                    read_f32(bytes, off + 4),
+                    read_f32(bytes, off + 8),
+                ) else {
+                    break;
+                };
+                off += 12;
+                cmds.push(DrawCmd::FillCircle {
+                    cx: (cx + cur.tx).round() as i32,
+                    cy: (cy + cur.ty).round() as i32,
+                    radius: rad.round().max(0.0) as i32,
+                    bgra: paints[arg],
+                });
+            }
+            OP_DRAW_LINE => {
+                let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                    read_f32(bytes, off),
+                    read_f32(bytes, off + 4),
+                    read_f32(bytes, off + 8),
+                    read_f32(bytes, off + 12),
+                ) else {
+                    break;
+                };
+                off += 16;
+                cmds.push(DrawCmd::DrawLine {
+                    x0: (x0 + cur.tx).round() as i32,
+                    y0: (y0 + cur.ty).round() as i32,
+                    x1: (x1 + cur.tx).round() as i32,
+                    y1: (y1 + cur.ty).round() as i32,
+                    bgra: paints[arg],
+                });
+            }
+            OP_PAINT => {
+                let Some(argb) = read_u32(bytes, off) else {
+                    break;
+                };
+                paints[arg] = argb_to_bgra(argb);
+                // Fixed paint header: 11 words + shader kind + colorFilter kind + shadowRadius +
+                // pathEffect + maskFilter. Advance cleanly only for the simple zero-tail form.
+                if off + 15 * 4 <= bytes.len() {
+                    off += 15 * 4;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    cmds
 }
 
 /// CPU-rasterizable picture stored behind the `jlong` handle passed to `Bridge.nSubmit`.
@@ -85,7 +348,13 @@ impl RecordedPicture {
                         px.copy_from_slice(&[b, g, r, a]);
                     }
                 }
-                DrawCmd::FillRect { x, y, w: rw, h: rh, bgra } => {
+                DrawCmd::FillRect {
+                    x,
+                    y,
+                    w: rw,
+                    h: rh,
+                    bgra,
+                } => {
                     let x0 = x.max(0) as u32;
                     let y0 = y.max(0) as u32;
                     let x1 = x.saturating_add(rw).max(0).min(w as i32) as u32;
@@ -94,7 +363,62 @@ impl RecordedPicture {
                         let row_off = (py as usize) * (w as usize) * 4;
                         for px in x0..x1 {
                             let idx = row_off + (px as usize) * 4;
-                            dst[idx..idx + 4].copy_from_slice(&bgra);
+                            blend_pixel(&mut dst[idx..idx + 4], bgra);
+                        }
+                    }
+                }
+                DrawCmd::FillCircle {
+                    cx,
+                    cy,
+                    radius,
+                    bgra,
+                } => {
+                    let r2 = (radius as i64) * (radius as i64);
+                    let x0 = cx.saturating_sub(radius).max(0);
+                    let y0 = cy.saturating_sub(radius).max(0);
+                    let x1 = cx.saturating_add(radius).min(w as i32 - 1);
+                    let y1 = cy.saturating_add(radius).min(h as i32 - 1);
+                    for py in y0..=y1 {
+                        let dy = (py - cy) as i64;
+                        let row_off = (py as usize) * (w as usize) * 4;
+                        for px in x0..=x1 {
+                            let dx = (px - cx) as i64;
+                            if dx * dx + dy * dy <= r2 {
+                                let idx = row_off + (px as usize) * 4;
+                                blend_pixel(&mut dst[idx..idx + 4], bgra);
+                            }
+                        }
+                    }
+                }
+                DrawCmd::DrawLine {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    bgra,
+                } => {
+                    let (mut x, mut y) = (x0, y0);
+                    let dx = (x1 - x0).abs();
+                    let sx = if x0 < x1 { 1 } else { -1 };
+                    let dy = -(y1 - y0).abs();
+                    let sy = if y0 < y1 { 1 } else { -1 };
+                    let mut err = dx + dy;
+                    loop {
+                        if x >= 0 && y >= 0 && x < w as i32 && y < h as i32 {
+                            let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                            blend_pixel(&mut dst[idx..idx + 4], bgra);
+                        }
+                        if x == x1 && y == y1 {
+                            break;
+                        }
+                        let e2 = 2 * err;
+                        if e2 >= dy {
+                            err += dy;
+                            x += sx;
+                        }
+                        if e2 <= dx {
+                            err += dx;
+                            y += sy;
                         }
                     }
                 }
@@ -113,9 +437,9 @@ pub(crate) unsafe fn picture_ref<'a>(picture: jlong) -> Option<&'a RecordedPictu
 }
 
 extern "system" fn n_record_picture(
-    _env: JNIEnv<'_>,
+    mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    _buffers: JObjectArray<'_>,
+    buffers: JObjectArray<'_>,
     _lists: JIntArray<'_>,
     list_count: jint,
     _refs: JIntArray<'_>,
@@ -127,11 +451,36 @@ extern "system" fn n_record_picture(
     width: jint,
     height: jint,
 ) -> jlong {
-    let pic = RecordedPicture::from_scene(
-        width.max(1) as u32,
-        height.max(1) as u32,
-        list_count.max(0) as usize,
-    );
+    let w = width.max(1) as u32;
+    let h = height.max(1) as u32;
+    let mut decoded = Vec::new();
+    if !buffers.is_null()
+        && let Ok(len) = env.get_array_length(&buffers)
+        && len > 0
+        && let Ok(obj) = env.get_object_array_element(&buffers, 0)
+        && !obj.is_null()
+    {
+        let bb = JByteBuffer::from(obj);
+        if let (Ok(ptr), Ok(cap)) = (
+            env.get_direct_buffer_address(&bb),
+            env.get_direct_buffer_capacity(&bb),
+        ) && !ptr.is_null()
+            && cap > 0
+        {
+            let slice = unsafe { std::slice::from_raw_parts(ptr, cap) };
+            decoded = decode_display_list(slice);
+        }
+    }
+    let pic = if !decoded.is_empty() {
+        RecordedPicture {
+            width: w,
+            height: h,
+            list_count: list_count.max(0) as usize,
+            commands: decoded,
+        }
+    } else {
+        RecordedPicture::from_scene(w, h, list_count.max(0) as usize)
+    };
     Box::into_raw(Box::new(pic)) as usize as jlong
 }
 
@@ -186,16 +535,63 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error::Error>> 
 mod tests {
     use super::*;
 
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_f32(buf: &mut Vec<u8>, v: f32) {
+        push_u32(buf, v.to_bits());
+    }
+
     #[test]
     fn rasterizes_recorded_picture_to_bgra() {
         let pic = RecordedPicture::from_scene(64, 64, 2);
         let mut buf = Vec::new();
         pic.rasterize_bgra(&mut buf, 64, 64);
         assert_eq!(buf.len(), 64 * 64 * 4);
-        // Header pixel at (0, 0) uses accent color [0xA4, 0x50, 0x67, 0xFF].
         assert_eq!(&buf[0..4], &[0xA4, 0x50, 0x67, 0xFF]);
-        // Bottom-right corner stays cleared background [0x2B, 0x1B, 0x1B, 0xFF].
         let end = buf.len() - 4;
         assert_eq!(&buf[end..end + 4], &[0x2B, 0x1B, 0x1B, 0xFF]);
+    }
+
+    #[test]
+    fn decodes_op_stream_and_rasterizes_pixels() {
+        let mut stream = Vec::new();
+        // DRAW_COLOR #FF102030
+        push_u32(&mut stream, OP_DRAW_COLOR as u32);
+        push_u32(&mut stream, 0xFF10_2030);
+        push_u32(&mut stream, 0);
+        // PAINT slot 1 = #FFFF0000 (red), simple 15-word header
+        push_u32(&mut stream, (OP_PAINT as u32) | (1 << 8));
+        push_u32(&mut stream, 0xFFFF_0000);
+        for _ in 0..14 {
+            push_u32(&mut stream, 0);
+        }
+        // SAVE, TRANSLATE(10, 10), DRAW_RECT(0, 0, 8, 8) slot 1, RESTORE
+        push_u32(&mut stream, OP_SAVE as u32);
+        push_u32(&mut stream, OP_TRANSLATE as u32);
+        push_f32(&mut stream, 10.0);
+        push_f32(&mut stream, 10.0);
+        push_u32(&mut stream, (OP_DRAW_RECT as u32) | (1 << 8));
+        push_f32(&mut stream, 0.0);
+        push_f32(&mut stream, 0.0);
+        push_f32(&mut stream, 8.0);
+        push_f32(&mut stream, 8.0);
+        push_u32(&mut stream, OP_RESTORE as u32);
+
+        let cmds = decode_display_list(&stream);
+        assert_eq!(cmds.len(), 2);
+        let pic = RecordedPicture {
+            width: 32,
+            height: 32,
+            list_count: 1,
+            commands: cmds,
+        };
+        let mut buf = Vec::new();
+        pic.rasterize_bgra(&mut buf, 32, 32);
+        // (0,0) = clear color #FF102030 -> BGRA [0x30, 0x20, 0x10, 0xFF]
+        assert_eq!(&buf[0..4], &[0x30, 0x20, 0x10, 0xFF]);
+        // (12,12) = red rect #FFFF0000 -> BGRA [0x00, 0x00, 0xFF, 0xFF]
+        let idx = (12 * 32 + 12) * 4;
+        assert_eq!(&buf[idx..idx + 4], &[0x00, 0x00, 0xFF, 0xFF]);
     }
 }

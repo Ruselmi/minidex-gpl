@@ -255,6 +255,127 @@ pub fn windows_dll_name(so_name: &str) -> String {
     format!("{stem}.dll")
 }
 
+/// Maps core Android Bionic/POSIX symbols to their Windows UCRT/Win32/Droiduin shim targets.
+pub fn bionic_ucrt_shim(symbol: &str) -> Option<&'static str> {
+    Some(match symbol {
+        "malloc" => "ucrtbase!malloc",
+        "free" => "ucrtbase!free",
+        "calloc" => "ucrtbase!calloc",
+        "realloc" => "ucrtbase!realloc",
+        "memcpy" => "ucrtbase!memcpy",
+        "memmove" => "ucrtbase!memmove",
+        "memset" => "ucrtbase!memset",
+        "memcmp" => "ucrtbase!memcmp",
+        "strlen" => "ucrtbase!strlen",
+        "strcmp" => "ucrtbase!strcmp",
+        "strncmp" => "ucrtbase!strncmp",
+        "strcpy" => "ucrtbase!strcpy",
+        "snprintf" => "ucrtbase!_snprintf",
+        "abort" => "ucrtbase!abort",
+        "dlopen" => "kernel32!LoadLibraryW",
+        "dlsym" => "kernel32!GetProcAddress",
+        "dlclose" => "kernel32!FreeLibrary",
+        "pthread_mutex_lock" => "kernel32!AcquireSRWLockExclusive",
+        "pthread_mutex_unlock" => "kernel32!ReleaseSRWLockExclusive",
+        "clock_gettime" => "kernel32!QueryPerformanceCounter",
+        "usleep" => "kernel32!Sleep",
+        "__android_log_print" => "droiduin!android_log_print",
+        "__android_log_write" => "droiduin!android_log_write",
+        _ => return None,
+    })
+}
+
+/// Splits imported symbol names into `(shimmed_pairs, unshimmed_names)`.
+pub fn classify_imports(imports: &[String]) -> (Vec<(String, &'static str)>, Vec<String>) {
+    let mut shimmed = Vec::new();
+    let mut missing = Vec::new();
+    for sym in imports {
+        match bionic_ucrt_shim(sym) {
+            Some(target) => shimmed.push((sym.clone(), target)),
+            None => missing.push(sym.clone()),
+        }
+    }
+    (shimmed, missing)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ElfSymbols {
+    pub exported_jni: Vec<String>,
+    pub undefined_imports: Vec<String>,
+}
+
+/// Parses `.dynsym` (`SHT_DYNSYM = 11`) section headers from an ELF64 LE shared object.
+pub fn parse_elf64_symbols(bytes: &[u8]) -> Result<ElfSymbols, ElfError> {
+    if bytes.len() < 64 {
+        return Err(ElfError::TooShort);
+    }
+    if &bytes[0..4] != b"\x7fELF" {
+        return Err(ElfError::BadMagic);
+    }
+    if bytes[4] != 2 {
+        return Err(ElfError::NotElf64);
+    }
+    if bytes[5] != 1 {
+        return Err(ElfError::NotLittleEndian);
+    }
+    const SHT_DYNSYM: u32 = 11;
+    const SHN_UNDEF: u16 = 0;
+
+    let shoff = read_u64(bytes, 40).ok_or(ElfError::TooShort)? as usize;
+    let shentsize = read_u16(bytes, 58).ok_or(ElfError::TooShort)? as usize;
+    let shnum = read_u16(bytes, 60).ok_or(ElfError::TooShort)? as usize;
+    let mut out = ElfSymbols::default();
+    if shoff == 0 || shentsize < 64 || shnum == 0 {
+        return Ok(out);
+    }
+
+    for i in 0..shnum {
+        let base = match shoff.checked_add(i.saturating_mul(shentsize)) {
+            Some(b) if b + 64 <= bytes.len() => b,
+            _ => break,
+        };
+        let sh_type = read_u32(bytes, base + 4).unwrap_or(0);
+        if sh_type != SHT_DYNSYM {
+            continue;
+        }
+        let sh_offset = read_u64(bytes, base + 24).unwrap_or(0) as usize;
+        let sh_size = read_u64(bytes, base + 32).unwrap_or(0) as usize;
+        let sh_link = read_u32(bytes, base + 40).unwrap_or(0) as usize;
+        let sh_entsize = read_u64(bytes, base + 56).unwrap_or(24) as usize;
+        if sh_entsize < 24 || sh_link >= shnum {
+            continue;
+        }
+        let str_sh = match shoff.checked_add(sh_link.saturating_mul(shentsize)) {
+            Some(b) if b + 64 <= bytes.len() => b,
+            _ => continue,
+        };
+        let str_off = read_u64(bytes, str_sh + 24).unwrap_or(0) as usize;
+        let str_sz = read_u64(bytes, str_sh + 32).unwrap_or(0) as usize;
+        let Some(strtab) = bytes.get(str_off..str_off.saturating_add(str_sz).min(bytes.len()))
+        else {
+            continue;
+        };
+        let mut cur = sh_offset;
+        let end = sh_offset.saturating_add(sh_size).min(bytes.len());
+        while cur + 24 <= end {
+            let st_name = read_u32(bytes, cur).unwrap_or(0) as usize;
+            let st_shndx = read_u16(bytes, cur + 6).unwrap_or(0);
+            if st_name > 0
+                && let Some(name) = read_cstr(strtab, st_name)
+                && !name.is_empty()
+            {
+                if st_shndx == SHN_UNDEF {
+                    out.undefined_imports.push(name);
+                } else if name == "JNI_OnLoad" || name.starts_with("Java_") {
+                    out.exported_jni.push(name);
+                }
+            }
+            cur += sh_entsize;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +448,25 @@ mod tests {
     #[test]
     fn rejects_invalid_magic() {
         assert_eq!(parse_elf64(&[0u8; 64]), Err(ElfError::BadMagic));
+    }
+
+    #[test]
+    fn classifies_bionic_ucrt_shims() {
+        let imports = vec![
+            "malloc".to_owned(),
+            "__android_log_print".to_owned(),
+            "custom_vendor_fn".to_owned(),
+        ];
+        let (shimmed, missing) = classify_imports(&imports);
+        assert_eq!(
+            shimmed,
+            vec![
+                ("malloc".to_owned(), "ucrtbase!malloc"),
+                ("__android_log_print".to_owned(), "droiduin!android_log_print"),
+            ]
+        );
+        assert_eq!(missing, vec!["custom_vendor_fn".to_owned()]);
+        assert_eq!(bionic_ucrt_shim("dlopen"), Some("kernel32!LoadLibraryW"));
+        assert_eq!(bionic_ucrt_shim("nonexistent"), None);
     }
 }

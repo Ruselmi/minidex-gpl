@@ -99,6 +99,86 @@ pub mod process {
     }
 }
 
+/// Windows `winmm` PCM/F32 audio output helpers (no-op on Unix).
+pub mod audio {
+    use std::io;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AudioFormat {
+        pub sample_rate: u32,
+        pub channels: u16,
+        pub float32: bool,
+    }
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct WaveFormatEx {
+        pub w_format_tag: u16,
+        pub n_channels: u16,
+        pub n_samples_per_sec: u32,
+        pub n_avg_bytes_per_sec: u32,
+        pub n_block_align: u16,
+        pub w_bits_per_sample: u16,
+        pub cb_size: u16,
+    }
+
+    pub fn make_wave_format(fmt: AudioFormat) -> WaveFormatEx {
+        let (tag, bits) = if fmt.float32 { (3u16, 32u16) } else { (1u16, 16u16) };
+        let channels = fmt.channels.max(1);
+        let block_align = channels * (bits / 8);
+        WaveFormatEx {
+            w_format_tag: tag,
+            n_channels: channels,
+            n_samples_per_sec: fmt.sample_rate,
+            n_avg_bytes_per_sec: fmt.sample_rate.saturating_mul(block_align as u32),
+            n_block_align: block_align,
+            w_bits_per_sample: bits,
+            cb_size: 0,
+        }
+    }
+
+    pub fn output_device_count() -> u32 {
+        super::imp::audio_output_device_count()
+    }
+
+    pub struct AudioOut(super::imp::AudioOut);
+
+    impl AudioOut {
+        pub fn open(fmt: AudioFormat) -> io::Result<Self> {
+            super::imp::AudioOut::open(fmt).map(Self)
+        }
+
+        pub fn write_pcm(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.0.write_pcm(bytes)
+        }
+    }
+}
+
+/// Windows AppContainer profile lifecycle (no-op placeholder on Unix).
+pub mod sandbox {
+    use std::io;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AppContainerProfile {
+        pub name: String,
+        pub sid: String,
+    }
+
+    impl AppContainerProfile {
+        pub fn create_or_open(
+            name: &str,
+            display_name: &str,
+            description: &str,
+        ) -> io::Result<Self> {
+            super::imp::appcontainer_create_or_open(name, display_name, description)
+        }
+
+        pub fn delete(name: &str) -> io::Result<()> {
+            super::imp::appcontainer_delete(name)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +224,42 @@ mod tests {
         if let Ok(dir) = default_data_dir() {
             assert!(!dir.as_os_str().is_empty());
         }
+    }
+
+    #[test]
+    fn wave_format_matches_pcm_and_float() {
+        let s16 = audio::make_wave_format(audio::AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            float32: false,
+        });
+        assert_eq!(s16.w_format_tag, 1);
+        assert_eq!(s16.n_block_align, 4);
+        assert_eq!(s16.n_avg_bytes_per_sec, 192_000);
+
+        let f32_fmt = audio::make_wave_format(audio::AudioFormat {
+            sample_rate: 44_100,
+            channels: 2,
+            float32: true,
+        });
+        assert_eq!(f32_fmt.w_format_tag, 3);
+        assert_eq!(f32_fmt.n_block_align, 8);
+        assert_eq!(f32_fmt.n_avg_bytes_per_sec, 352_800);
+        let _ = audio::output_device_count();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn appcontainer_profile_lifecycle() {
+        let name = format!("droiduin.test.{}", std::process::id());
+        let profile = sandbox::AppContainerProfile::create_or_open(
+            &name,
+            "Droiduin Test",
+            "Temporary sandbox test profile",
+        )
+        .expect("CreateAppContainerProfile should succeed on Windows");
+        assert!(profile.sid.starts_with("S-1-15-2-"), "sid={}", profile.sid);
+        sandbox::AppContainerProfile::delete(&name)
+            .expect("DeleteAppContainerProfile should succeed");
     }
 }

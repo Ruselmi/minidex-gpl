@@ -225,6 +225,11 @@ fn cmd_doctor() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("  jvm_lib_rel:    {}", platform::jvm_library_relpath());
     println!("  java_exe_rel:   {}", platform::java_exe_relpath());
+    println!(
+        "  audio_devices:  {} (winmm waveOut)",
+        platform::audio::output_device_count()
+    );
+    println!("  sandbox:        JobObject + AppContainer (Win32)");
     if let Some(home) = find_java_home() {
         let lib = home.join(platform::jvm_library_relpath());
         println!(
@@ -760,8 +765,29 @@ extern "system" fn native_loader_nload(
     let lib = match unsafe { libloading::Library::new(&path_str) } {
         Ok(l) => Box::leak(Box::new(l)),
         Err(e) => {
-            let msg = format!("loading {path_str}: {e}");
-            let _ = env.throw_new("java/lang/UnsatisfiedLinkError", msg);
+            let mut detail = format!("loading {path_str}: {e}");
+            if path_str.ends_with(".so")
+                && let Ok(bytes) = fs::read(&path_str)
+                && let Ok(info) = elf_loader::parse_elf64(&bytes)
+            {
+                let (shimmed, missing) = elf_loader::parse_elf64_symbols(&bytes)
+                    .map(|s| elf_loader::classify_imports(&s.undefined_imports))
+                    .unwrap_or_default();
+                let arm = if info.needs_arm_translation() {
+                    "ARM-bridge"
+                } else {
+                    "native"
+                };
+                detail = format!(
+                    "loading {path_str}: ELF {} ({arm}), bionic_deps={}, shimmed_imports={}, unshimmed={}, dll_target={}",
+                    info.arch_label(),
+                    info.bionic_deps.len(),
+                    shimmed.len(),
+                    missing.len(),
+                    elf_loader::windows_dll_name(&path_str)
+                );
+            }
+            let _ = env.throw_new("java/lang/UnsatisfiedLinkError", detail);
             return 0;
         }
     };

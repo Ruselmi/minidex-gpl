@@ -55,3 +55,40 @@ impl JobObject {
         Ok(())
     }
 }
+
+pub fn audio_output_device_count() -> u32 {
+    0
+}
+
+pub struct AudioOut;
+
+impl AudioOut {
+    pub fn open(_fmt: crate::audio::AudioFormat) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "winmm audio is Windows-only",
+        ))
+    }
+
+    pub fn write_pcm(&mut self, _bytes: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn appcontainer_create_or_open(
+    _name: &str,
+    _display_name: &str,
+    _description: &str,
+) -> io::Result<crate::sandbox::AppContainerProfile> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "AppContainer is Windows-only",
+    ))
+}
+
+pub fn appcontainer_delete(_name: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "AppContainer is Windows-only",
+    ))
+}

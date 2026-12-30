@@ -760,6 +760,70 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error::Error>> 
         },
     ];
     env.register_native_methods(cls, &methods)?;
+    register_clipboard(env)?;
+    Ok(())
+}
+
+extern "system" fn clip_n_state(_env: JNIEnv<'_>, _cls: JClass<'_>) -> jint {
+    match win32_host::clipboard_get_text() {
+        Some(s) if !s.is_empty() => 1,
+        _ => 0,
+    }
+}
+
+extern "system" fn clip_n_read_text(
+    env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _timeout_ms: jint,
+) -> jstring {
+    match win32_host::clipboard_get_text() {
+        Some(text) => env
+            .new_string(text)
+            .map(|s| s.into_raw())
+            .unwrap_or(ptr::null_mut()),
+        None => ptr::null_mut(),
+    }
+}
+
+extern "system" fn clip_n_set(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    text: JString<'_>,
+    _html: JString<'_>,
+) -> jboolean {
+    let s = get_string(&mut env, &text);
+    win32_host::clipboard_set_text(&s).is_ok() as jboolean
+}
+
+extern "system" fn clip_n_clear(_env: JNIEnv<'_>, _cls: JClass<'_>) {
+    let _ = win32_host::clipboard_set_text("");
+}
+
+fn register_clipboard(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let cls = env.find_class("droiduin/display/Clipboard")?;
+    let methods = [
+        NativeMethod {
+            name: "nState".into(),
+            sig: "()I".into(),
+            fn_ptr: clip_n_state as *mut c_void,
+        },
+        NativeMethod {
+            name: "nReadText".into(),
+            sig: "(I)Ljava/lang/String;".into(),
+            fn_ptr: clip_n_read_text as *mut c_void,
+        },
+        NativeMethod {
+            name: "nSet".into(),
+            sig: "(Ljava/lang/String;Ljava/lang/String;)Z".into(),
+            fn_ptr: clip_n_set as *mut c_void,
+        },
+        NativeMethod {
+            name: "nClear".into(),
+            sig: "()V".into(),
+            fn_ptr: clip_n_clear as *mut c_void,
+        },
+    ];
+    env.register_native_methods(cls, &methods)?;
     Ok(())
 }
 

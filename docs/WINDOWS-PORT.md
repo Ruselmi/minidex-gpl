@@ -369,7 +369,35 @@ jalur Linux:
     attach(com.aster.music.MainActivity): ATTACHED OK
   W/RemoteBroadcasts: Receiver for com.aster.music.action.TOGGLE_PLAYBACK not visible outside this process
   W/RemoteBroadcasts: Receiver for com.rushtune.MUSIC_ALARM not visible outside this process
-  ## Tahap 5h — selesai di branch ini (`style.rs` + `DisplayList` software rasterizer + `elf_loader.rs`)
+  ## Tahap 5i — selesai di branch ini (Clipboard JNI + Op.java decoder + `winmm` + `AppContainer` + Bionic→UCRT shim)
+
+1. **Layer 4 — Display (`Clipboard` JNI + `Op.java` binary decoder):**
+   - `crates/droiduin-win/src/display_jni.rs`: registrasi 4 native method
+     `droiduin/display/Clipboard` (`nState`, `nReadText`, `nSet`, `nClear`) langsung
+     ke `win32_host::clipboard_get_text` / `clipboard_set_text`.
+   - `crates/droiduin-win/src/graphics_jni.rs`: decoder stream biner `Op.java`
+     (`SAVE`, `RESTORE`, `RESTORE_TO_COUNT`, `TRANSLATE`, `CLIP_RECT`,
+     `DRAW_COLOR`, `DRAW_PAINT`, `DRAW_RECT`, `DRAW_RRECT`, `DRAW_CIRCLE`,
+     `DRAW_LINE`, `PAINT`) dengan alpha-blending BGRA langsung ke
+     `HostWindow::present_bgra` via `nSubmit`.
+2. **Layer 5 — Audio (`platform::audio` `winmm` terverifikasi di Windows):**
+   - `crates/platform/src/lib.rs` & `windows.rs`: `AudioFormat`, `WaveFormatEx`,
+     `output_device_count()` (`waveOutGetNumDevs`), `AudioOut::open/write_pcm`.
+   - `droiduin-win doctor` melaporkan **`audio_devices: 1 (winmm waveOut)`**.
+3. **Layer 6 — Sandbox (`platform::sandbox::AppContainerProfile`):**
+   - `crates/platform/src/windows.rs`: `CreateAppContainerProfile`,
+     `DeriveAppContainerSidFromAppContainerName`, `ConvertSidToStringSidW`,
+     `DeleteAppContainerProfile` (`userenv.dll` + `advapi32.dll`).
+   - Teruji langsung di Windows: SID **`S-1-15-2-...`** dibuat dan dihapus bersih.
+   - `droiduin-win doctor` melaporkan **`sandbox: JobObject + AppContainer (Win32)`**.
+4. **Layer 7 — Native loader Bionic ELF→UCRT:**
+   - `crates/droiduin-win/src/elf_loader.rs`: parser section `.dynsym`
+     (`parse_elf64_symbols`), tabel shim `bionic_ucrt_shim()` (`ucrtbase`,
+     `kernel32`, `droiduin`), dan `classify_imports()`.
+   - Terintegrasi ke `NativeLoader.nLoad` untuk diagnostik `.so` lengkap.
+5. **Verifikasi akhir:**
+   - `cargo test` 8 crate: **`365 passed, 0 failed, 3 ignored`**.
+   - Bundel portabel: `target/dist/droiduin-windows-x86_64.zip` (**`74.65 MB`**).
 
 1. **`crates/droiduin-win/src/style.rs`** (port AOSP `libs/androidfw` murni Rust):
    - Implementasi `WinTables`, `Theme` (`apply_style`, `set_to`, `get_attribute`,
