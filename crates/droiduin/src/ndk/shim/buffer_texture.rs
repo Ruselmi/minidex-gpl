@@ -2,15 +2,17 @@
 //! `eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID)` hands out as an `EGLImage`.
 //!
 //! Each display that buffers are imported into gets a helper GLES 3 context (surfaceless, in
-//! its own share group). It owns one texture per imported buffer, and images are made from
-//! that texture (`EGL_KHR_gl_texture_2D_image`), so any app context on the display can sample
-//! it or render into it. The CPU memory `AHardwareBuffer_lock` returns stays the buffer's own;
-//! the two copies meet on the helper context: a CPU-read lock of a GPU-writable buffer reads
-//! the texture back (`glReadPixels`), and unlocking a CPU-write lock uploads the memory
-//! (`glTexSubImage2D`, then `glFinish` so other contexts see it). Before a read back, the
-//! calling thread's own context, if any, is finished: a lock without a fence (-1) promises the
-//! producer is done, and on the producing thread this makes it so. The helper is made current
-//! on the calling thread for each transfer, and the thread's own context restored after.
+//! its own share group). It owns one texture per imported buffer and one image of that texture
+//! (`EGL_KHR_gl_texture_2D_image`), so any app context on the display can sample it or render
+//! into it. Every import and dmabuf export of the buffer shares the image: a second one may be
+//! refused while the first lives (`EGL_BAD_ACCESS`, as NVIDIA does and the spec allows). The
+//! CPU memory `AHardwareBuffer_lock` returns stays the buffer's own; the two copies meet on the
+//! helper context: a CPU-read lock of a GPU-writable buffer reads the texture back
+//! (`glReadPixels`), and unlocking a CPU-write lock uploads the memory (`glTexSubImage2D`,
+//! then `glFinish` so other contexts see it). Before a read back, the calling thread's own
+//! context, if any, is finished: a lock without a fence (-1) promises the producer is done, and
+//! on the producing thread this makes it so. The helper is made current on the calling thread
+//! for each transfer, and the thread's own context restored after.
 //!
 //! Formats map to their sized GL twins. `RGBX_8888` uploads with opaque alpha;
 //! `YCBCR_420_888` is converted to RGBA (BT.601, limited range) on upload and never read
@@ -73,6 +75,7 @@ struct Fns {
     choose_config: unsafe extern "C" fn(Dpy, *const i32, *mut usize, i32, *mut i32) -> u32,
     create_context: unsafe extern "C" fn(Dpy, usize, usize, *const i32) -> usize,
     create_image: unsafe extern "C" fn(Dpy, usize, u32, usize, *const i32) -> usize,
+    destroy_image: unsafe extern "C" fn(Dpy, usize) -> u32,
     finish: unsafe extern "C" fn(),
     gen_textures: unsafe extern "C" fn(i32, *mut u32),
     delete_textures: unsafe extern "C" fn(i32, *const u32),
@@ -98,6 +101,7 @@ static FNS: LazyLock<Option<Fns>> = LazyLock::new(|| {
         choose_config: host(c"eglChooseConfig")?,
         create_context: host(c"eglCreateContext")?,
         create_image: host(c"eglCreateImageKHR")?,
+        destroy_image: host(c"eglDestroyImageKHR")?,
         finish: host(c"glFinish")?,
         gen_textures: host(c"glGenTextures")?,
         delete_textures: host(c"glDeleteTextures")?,
@@ -199,17 +203,19 @@ fn gl_format(format: u32) -> Option<(i32, u32, u32)> {
     })
 }
 
-/// A buffer's texture on its display's helper context, deleted on drop.
+/// A buffer's texture on its display's helper context and its `EGLImage`, deleted on drop.
 pub(super) struct Mirror {
     dpy: Dpy,
     tex: u32,
+    image: usize,
     size: (i32, i32),
     format: u32,
     pixels: (u32, u32),
 }
 
 impl Mirror {
-    /// A texture of a `w`x`h` `format` buffer on `dpy`, holding `data` (its first layer).
+    /// A texture of a `w`x`h` `format` buffer on `dpy`, holding `data` (its first layer), and
+    /// its image; `None` if the driver makes none.
     pub(super) fn new(dpy: Dpy, (w, h): (u32, u32), format: u32, data: &mut [u8]) -> Option<Self> {
         let (internal, fmt, ty) = gl_format(format)?;
         let size = (w as i32, h as i32);
@@ -230,37 +236,29 @@ impl Mirror {
             (gl.tex_image_2d)(TEXTURE_2D, 0, internal, size.0, size.1, 0, fmt, ty, null);
             tex
         })?;
-        let m = Self {
+        let mut m = Self {
             dpy,
             tex,
+            image: 0,
             size,
             format,
             pixels: (fmt, ty),
         };
         m.upload(data);
-        Some(m)
-    }
-
-    /// A new `EGLImage` of the texture on `dpy` (the texture's own display), 0 if none.
-    pub(super) fn image(&self, dpy: Dpy) -> usize {
-        if dpy != self.dpy {
-            return 0;
-        }
         // Preserve the texture's pixels: without EGL_IMAGE_PRESERVED_KHR, NVIDIA is allowed to
         // discard pixels uploaded before eglCreateImageKHR (such as AImageReader frames).
         let attrs = [IMAGE_PRESERVED_KHR, 1, NONE];
         // SAFETY: a texture of the helper context, a NONE-terminated list.
         // NVIDIA makes no image of a texture whose context isn't current.
-        with_helper(dpy, false, |gl, h| unsafe {
-            (gl.create_image)(
-                dpy,
-                h.ctx,
-                GL_TEXTURE_2D_KHR,
-                self.tex as usize,
-                attrs.as_ptr(),
-            )
-        })
-        .unwrap_or(0)
+        m.image = with_helper(dpy, false, |gl, h| unsafe {
+            (gl.create_image)(dpy, h.ctx, GL_TEXTURE_2D_KHR, tex as usize, attrs.as_ptr())
+        })?;
+        (m.image != 0).then_some(m)
+    }
+
+    /// The texture's display and its `EGLImage` there, which live as long as the mirror.
+    pub(super) fn image(&self) -> (Dpy, usize) {
+        (self.dpy, self.image)
     }
 
     /// Copies the texture into `data` (the buffer's first layer). YUV stays as the CPU wrote it.
@@ -306,8 +304,12 @@ impl Mirror {
 
 impl Drop for Mirror {
     fn drop(&mut self) {
-        // SAFETY: the helper's own texture; images made from it keep their storage.
+        // SAFETY: the helper's own texture and image; textures apps bound to the image keep
+        // their storage.
         with_helper(self.dpy, false, |gl, _| unsafe {
+            if self.image != 0 {
+                (gl.destroy_image)(self.dpy, self.image);
+            }
             (gl.delete_textures)(1, &self.tex)
         });
     }
