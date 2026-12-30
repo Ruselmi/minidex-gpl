@@ -83,7 +83,7 @@ Droiduin needs Linux on **x86_64** (64-bit Intel or AMD) with a **Wayland** desk
 
   The tarball can't install the AppArmor profile the `.deb` brings. Where AppArmor restricts user namespaces (Ubuntu 24.04 and newer), the app sandbox needs it (without it, only apps you give Full access start), so use the `.deb` there.
 
-Each release has a `SHA256SUMS` file. To check your download, run `sha256sum --check --ignore-missing SHA256SUMS` in the folder you downloaded to. To also verify its signed build provenance, run `gh attestation verify <file> --repo allenguarnes/droiduin` with the [GitHub CLI](https://cli.github.com).
+Each release has a `SHA256SUMS` file. To check your download, run `sha256sum --check --ignore-missing SHA256SUMS` in the folder you downloaded to. To also verify its signed build provenance, run `gh attestation verify <file> --repo allenguarnes/droiduin` with the [GitHub CLI](https://cli.github.com). [What these checks prove](docs/security.md#verifying-a-droiduin-release).
 
 To build it yourself instead, see [Building from source](#building-from-source).
 
@@ -186,7 +186,7 @@ The full command and Hub reference, where Droiduin keeps things, and its logs: *
 
 Logs and crash reports never leave your computer unless you attach them yourself. Passwords, tokens and email names are blanked out of logs, but the crash report isn't filtered: read both before you share them. More in [Logs](docs/usage.md#logs).
 
-Found a security problem? Please report it privately: see [SECURITY.md](SECURITY.md).
+What the sandbox does and doesn't isolate, and where secrets are kept: **[docs/security.md](docs/security.md)**. Found a security problem? Please report it privately: see [SECURITY.md](SECURITY.md).
 
 ## How it works
 
