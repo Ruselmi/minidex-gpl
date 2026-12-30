@@ -1,0 +1,29 @@
+app-id: io.github.Ruselmi.MiniDeX
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: minidex
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=x11
+  - --socket=wayland
+  - --device=all
+  - --filesystem=home
+modules:
+  - name: minidex
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 minidex-launcher.sh /app/bin/minidex
+      - install -Dm755 crosvm-linux-x86_64 /app/lib/minidex/crosvm-linux-x86_64
+      - install -Dm644 minidex.desktop /app/share/applications/io.github.Ruselmi.MiniDeX.desktop
+      - install -Dm644 minidex.svg /app/share/icons/hicolor/scalable/apps/io.github.Ruselmi.MiniDeX.svg
+    sources:
+      - type: file
+        path: ../minidex-launcher.sh
+      - type: file
+        path: ../dist/crosvm-linux-x86_64
+      - type: file
+        path: ../minidex.desktop
+      - type: file
+        path: ../minidex.svg

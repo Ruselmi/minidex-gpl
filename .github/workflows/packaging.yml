@@ -1,0 +1,194 @@
+name: Packaging MiniDeX (EXE/APK/Flatpak/AppImage/.deb)
+
+# Membangun lima paket MiniDeX dari artifact yang ada:
+# crosvm release Linux/Windows + image ultralight artifact strip,
+# lalu menerbitkan ke GitHub Releases dengan SHA256SUMS.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Versi paket"
+        default: "0.2.0"
+      tag:
+        description: "Tag release"
+        default: "v0.2.0-packaging"
+      strip_run_id:
+        description: "Run id strip penghasil image ultralight"
+        default: "52787288884"
+
+permissions:
+  contents: write
+  actions: read
+
+env:
+  MINIDEX_VERSION: ${{ inputs.version || '0.2.0' }}
+
+jobs:
+  linux:
+    name: Linux .deb + AppImage + Flatpak
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unduh crosvm Linux dari release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p packaging/dist packaging/out
+          gh release download v0.1.0-crosvm-linux64 \
+            --pattern 'crosvm-minidex-linux-x86_64.tar.gz' --dir packaging/dist
+          tar -xzf packaging/dist/crosvm-minidex-linux-x86_64.tar.gz -C packaging/dist
+          chmod +x packaging/dist/crosvm-linux-x86_64
+          ./packaging/dist/crosvm-linux-x86_64 --version || true
+      - name: Manifest image ultralight (artifact strip)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "${{ inputs.strip_run_id }}" \
+            --name super-slim-android17-ultralight --dir packaging/dist/image
+          ls -lh packaging/dist/image
+          python3 - <<'PY'
+          import hashlib, json, os
+          files = []
+          for root, _, names in os.walk("packaging/dist/image"):
+              for n in sorted(names):
+                  p = os.path.join(root, n)
+                  h = hashlib.sha256()
+                  with open(p, "rb") as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b""):
+                          h.update(chunk)
+                  files.append({"name": n, "size": os.path.getsize(p), "sha256": h.hexdigest()})
+          manifest = {"version": os.environ["MINIDEX_VERSION"],
+                      "strip_run_id": "${{ inputs.strip_run_id }}",
+                      "image_files": files}
+          with open("packaging/dist/manifest.json", "w") as f:
+              json.dump(manifest, f, indent=2)
+          print(json.dumps(manifest, indent=2))
+          PY
+      - name: Pasang flatpak-builder + runtime
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq flatpak flatpak-builder zstd
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08
+      - name: Bangun .deb + AppImage + Flatpak
+        run: bash packaging/build-linux.sh
+      - name: Smoke check paket Linux
+        run: |
+          dpkg-deb --info packaging/out/*.deb
+          dpkg-deb --contents packaging/out/*.deb
+          ls -lh packaging/out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-linux
+          path: packaging/out/*
+
+  windows:
+    name: Windows EXE (NSIS + crosvm WHPX)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unduh crosvm Windows WHPX dari release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force packaging/dist-win, packaging/out | Out-Null
+          gh release download v0.1.0-crosvm-win64 --pattern 'crosvm-minidex-win64.zip' --dir packaging/dist-win
+          Expand-Archive packaging/dist-win/crosvm-minidex-win64.zip -DestinationPath packaging/dist-win -Force
+          Remove-Item packaging/dist-win/crosvm-minidex-win64.zip
+          Get-ChildItem -Recurse packaging/dist-win | Select-Object FullName, Length
+      - name: Pasang NSIS dan bangun EXE
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          & "C:\Program Files (x86)\NSIS\makensis.exe" packaging/windows/minidex.nsi
+          Get-ChildItem packaging/out
+      - name: Smoke install senyap
+        shell: pwsh
+        run: |
+          Start-Process -Wait packaging/out/MiniDeX-Setup.exe -ArgumentList '/S','/D=C:\MiniDeX-smoke'
+          Get-ChildItem -Recurse C:\MiniDeX-smoke | Select-Object FullName, Length
+          if (-not (Test-Path C:\MiniDeX-smoke\minidex-launcher.ps1)) { throw "launcher tidak terinstall" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-windows
+          path: packaging/out/*
+
+  android:
+    name: APK launcher
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Pasang Android SDK platform/build-tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+      - name: Bangun APK
+        run: bash packaging/android/build-apk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-android
+          path: packaging/out/*
+
+  release:
+    name: Terbit ke GitHub Releases
+    needs: [linux, windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-packages
+          merge-multiple: true
+      - name: Unduh image ultralight untuk aset release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "${{ inputs.strip_run_id }}" \
+            --name super-slim-android17-ultralight --dir dist-packages
+          ls -lh dist-packages
+      - name: SHA256SUMS + catatan release jujur
+        run: |
+          cd dist-packages
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          {
+            echo "MiniDeX packaging $MINIDEX_VERSION — Android 17 ultralight + crosvm."
+            echo
+            echo "| Aset | Ukuran | Status |"
+            echo "|---|---|---|"
+            for f in *; do
+              [ "$f" = "SHA256SUMS.txt" ] && continue
+              size=$(stat -c%s "$f")
+              case "$f" in
+                *.exe) status="terbangun + smoke install senyap di runner Windows; boot di laptop pengguna belum terverifikasi" ;;
+                *.apk) status="launcher/info debug-signed, apksigner verify lolos; bukan image" ;;
+                *.flatpak|*.AppImage|*.deb) status="terbangun di CI; jalan di host pengguna belum terverifikasi" ;;
+                *.zst) status="image Android 17 ultralight; boot terbukti run 52790270040 (boot_completed 46,7 dtk, lock screen)" ;;
+                *) status="aset pendukung" ;;
+              esac
+              echo "| $f | $size byte | $status |"
+            done
+            echo
+            echo "Image diterbitkan sekali dan diunduh launcher saat pertama jalan."
+            echo "Disk boot rakitan (disk.img+kernel+initrd.img) belum dibundel; dibuat workflow boot-test."
+          } > ../release-notes.md
+          cat ../release-notes.md
+      - name: Buat/update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || 'v0.2.0-packaging' }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-packages/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
+          else
+            gh release create "$TAG" dist-packages/* \
+              --title "MiniDeX packaging $MINIDEX_VERSION (EXE/APK/Flatpak/AppImage/.deb)" \
+              --notes-file release-notes.md
+          fi
+          gh release view "$TAG" --json url --jq .url

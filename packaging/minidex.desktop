@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=MiniDeX
+Comment=Android 17 ultralight via crosvm
+Exec=minidex
+Icon=minidex
+Terminal=true
+Categories=System;Emulator;
