@@ -243,25 +243,59 @@ jobs:
           PY
           ls -lh disk.img
 
-      - name: Boot crosvm (serial log)
+      - name: Boot crosvm + adb vsock diagnostik
         run: |
           set +e
           sudo ip tuntap add dev cvd-mtap-01 mode tap user "$(id -un)" || true
           sudo ip link set cvd-mtap-01 up || true
           sudo chmod 666 /dev/vhost-vsock /dev/vhost-net 2>/dev/null || true
+          # crosvm di background agar adb vsock bisa poll selama boot
           timeout "${{ inputs.timeout_seconds || '300' }}" ./crosvm-linux-x86_64 run \
             --disable-sandbox \
             --cpus 4 \
             --mem 6144 \
-            --serial type=stdout,hardware=serial,num=1 \
+            --serial type=file,path=boot.log,hardware=serial,num=1 \
             --block path=disk.img,pci-address=00:04.0 \
             --gpu backend=2d,width=1280,height=720 \
             --vsock cid=3 \
             --net tap-name=cvd-mtap-01,mac=00:1a:11:00:00:01 \
             --params "console=ttyS0 loglevel=8 ignore_loglevel printk.devkmsg=on earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 androidboot.lcd_density=320 androidboot.serialno=MINIDEX0001 androidboot.ddr_size=6144MB androidboot.setupwizard_mode=DISABLED androidboot.enable_bootanimation=0 androidboot.enable_confirmationui=0 androidboot.serialconsole=0 androidboot.fstab_suffix=cf.ext4.none androidboot.wifi_impl=virt_wifi androidboot.hw_timeout_multiplier=3 androidboot.hypervisor.version=cf-crosvm androidboot.hypervisor.vm.supported=1 androidboot.hypervisor.protected_vm.supported=0 androidboot.cuttlefish_service_bluetooth_checker=false androidboot.audio.tinyalsa.ignore_output=true androidboot.audio.tinyalsa.simulate_input=true androidboot.cpuvulkan.version=4206592 androidboot.hardware.gralloc=minigbm androidboot.hardware.hwcomposer=ranchu androidboot.hardware.hwcomposer.display_finder_mode=drm androidboot.hardware.hwcomposer.display_framebuffer_format=rgba androidboot.hardware.egl=angle androidboot.hardware.vulkan=pastel androidboot.opengles.version=196609 androidboot.hardware.guest_disable_renderer_preload=true androidboot.vendor.apex.com.android.hardware.keymint=com.android.hardware.keymint.rust_nonsecure androidboot.vendor.apex.com.android.hardware.gatekeeper=com.android.hardware.gatekeeper.nonsecure androidboot.vendor.apex.com.android.hardware.weaver=none androidboot.vendor.apex.com.android.hardware.strongbox=none androidboot.vendor.apex.com.android.hardware.graphics.composer=com.android.hardware.graphics.composer.ranchu androidboot.vendor.apex.com.google.emulated.camera.provider.hal=com.google.emulated.camera.provider.hal.v4l2 androidboot.vendor.apex.com.android.wifi.hal=com.android.hardware.wifi androidboot.boot_devices=pci0000:00/0000:00:04.0 reboot=t panic=-1" \
-            kernel --initrd initrd.img > boot.log 2>&1
-          echo "crosvm exit: $?" | tee -a boot.log
-          tail -100 boot.log
+            kernel --initrd initrd.img > crosvm.log 2>&1 &
+          CROSVM_PID=$!
+          echo "crosvm pid=$CROSVM_PID"
+          adb start-server || true
+          BOOTED=0
+          for i in $(seq 1 55); do
+            sleep 5
+            if ! kill -0 $CROSVM_PID 2>/dev/null; then echo "crosvm mati di poll $i"; break; fi
+            adb connect vsock:3:5555 >/dev/null 2>&1
+            STATE=$(adb -s vsock:3:5555 get-state 2>/dev/null)
+            BC=$(adb -s vsock:3:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+            echo "poll $i state=$STATE boot_completed=$BC"
+            if [ "$BC" = "1" ]; then BOOTED=1; break; fi
+          done
+          echo "BOOTED=$BOOTED" | tee boot-result.txt
+          # diagnostik adb (selalu, boot atau tidak)
+          {
+            echo "== adb devices =="; adb devices
+            echo "== getprop =="; adb -s vsock:3:5555 shell getprop
+            echo "== service list =="; adb -s vsock:3:5555 shell service list
+            echo "== ps =="; adb -s vsock:3:5555 shell ps -A
+            echo "== logcat crash =="; adb -s vsock:3:5555 logcat -d -b crash
+            echo "== logcat AndroidRuntime/zygote =="; adb -s vsock:3:5555 logcat -d -b main,system | grep -iE 'zygote|AndroidRuntime|system_server|FATAL|abort|tombstone' | head -200
+            echo "== tombstones =="; adb -s vsock:3:5555 shell 'ls -la /data/tombstones/ 2>/dev/null; cat /data/tombstones/tombstone_* 2>/dev/null | head -300'
+            echo "== dmesg tail =="; adb -s vsock:3:5555 shell dmesg | tail -100
+          } > adb-diag.txt 2>&1
+          head -c 12000 adb-diag.txt
+          if [ "$BOOTED" = "1" ]; then
+            sleep 5
+            adb -s vsock:3:5555 shell screencap -p /data/local/tmp/home.png
+            adb -s vsock:3:5555 pull /data/local/tmp/home.png home.png
+            ls -lh home.png; file home.png
+          fi
+          kill $CROSVM_PID 2>/dev/null; sleep 2; kill -9 $CROSVM_PID 2>/dev/null
+          echo "== crosvm.log =="; cat crosvm.log
+          echo "== boot.log tail =="; tail -100 boot.log
 
       - name: Nilai hasil boot
         run: |
@@ -283,7 +317,7 @@ jobs:
           PY
           echo "== penanda boot =="
           grep -nE 'init:|zygote|boot_completed|Boot completed|SystemServer|surfaceflinger|avc: denied|Kernel panic|reboot: Restarting' boot.log | head -60 || true
-          if grep -qE 'Boot completed|boot_progress_enable_screen' boot.log; then
+          if grep -qx 'BOOTED=1' boot-result.txt 2>/dev/null || grep -qE 'Boot completed|boot_progress_enable_screen' boot.log; then
             echo "HASIL: BOOT_COMPLETED tercapai"
           elif grep -q "starting service 'zygote'" boot.log; then
             echo "HASIL: service zygote distart init, boot_completed belum (cek apakah zygote exit loop)"
@@ -298,5 +332,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: boot-log
-          path: boot.log
+          path: |
+            boot.log
+            adb-diag.txt
+            crosvm.log
+            boot-result.txt
+            home.png
           if-no-files-found: warn
