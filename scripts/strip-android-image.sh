@@ -679,7 +679,7 @@ service minidex_logcat /system/bin/logcat -v brief
     class core
     user root
     group log readproc
-    console
+    stdio_to_kmsg
     seclabel u:r:su:s0
 EOF
 fi
