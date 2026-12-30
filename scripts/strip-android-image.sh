@@ -671,6 +671,18 @@ EOF
   done
 }
 write_fstab
+# Debug boot: logcat ke console serial (hanya bila MINIDEX_LOGCAT=1
+# saat strip; default mati agar boot bersih/cepat).
+if [ "${MINIDEX_LOGCAT:-0}" = "1" ]; then
+  cat > "$WORK/stage/vendor_a/etc/init/minidex-logcat.rc" <<'EOF'
+service minidex_logcat /system/bin/logcat -v brief
+    class core
+    user root
+    group log readproc
+    console
+    seclabel u:r:su:s0
+EOF
+fi
 
 # --- Pass 2: strip + repack ----------------------------------------------
 echo "[3/5] Strip dan repack tiap partisi ke EROFS ($EROFS_COMPRESS)..."

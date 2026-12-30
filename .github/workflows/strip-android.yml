@@ -41,6 +41,12 @@ on:
         description: "SHA-256 berkas GSI (wajib bila source=gsi)"
         required: false
         default: ""
+      logcat:
+        description: "Suntik service logcat ke console serial (debug boot)"
+        required: false
+        type: choice
+        options: ["false", "true"]
+        default: "false"
       native_bridge_url:
         description: "URL bundle native bridge ARM (.tar.gz/.zip, layout system/). Kosong = tanpa translasi."
         required: false
@@ -174,6 +180,7 @@ jobs:
             "SYSTEM_IMG_OVERRIDE=$GSI_SYS" \
             "LD_LIBRARY_PATH=$PWD/otatools/lib64" \
             "PROFILE=${{ inputs.profile || 'ultralight' }}" \
+            "MINIDEX_LOGCAT=${{ inputs.logcat == 'true' && '1' || '0' }}" \
             "STRIP_WEBVIEW=$STRIP_WV" \
             "NATIVE_BRIDGE_BUNDLE=$BUNDLE" \
             "NATIVE_BRIDGE_SHA256=${{ inputs.native_bridge_sha256 }}" \
