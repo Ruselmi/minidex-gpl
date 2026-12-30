@@ -65,7 +65,7 @@ impl std::fmt::Display for Selection {
 /// Sets environment variables: no other thread may run (and read the environment) meanwhile.
 pub unsafe fn select() -> Option<Selection> {
     let host = Host {
-        env: &|name| env::var_os(name).is_some_and(|v| !v.is_empty()),
+        env: &is_set,
         gpus: render_node_drivers(Path::new("/sys/class/drm")),
         icds: icd_files(),
         egl_vendors: egl_vendor_files(),
@@ -82,6 +82,57 @@ pub unsafe fn select() -> Option<Selection> {
         }
     }
     Some(selection)
+}
+
+/// A GPU present, and the drivers installed for it.
+#[derive(Debug, PartialEq)]
+pub struct Gpu {
+    pub kernel_driver: String,
+    /// `None`: which drivers are its is unknown.
+    pub installed: Option<Installed>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Installed {
+    /// File names of its Vulkan ICD manifests.
+    pub vulkan: Vec<String>,
+    /// Whether glvnd has its EGL vendor library.
+    pub egl: bool,
+}
+
+/// The GPUs present and the drivers installed for each. Only reads: no driver is loaded, no
+/// environment variable set and no compositor asked.
+pub fn installed() -> Vec<Gpu> {
+    let gpus = render_node_drivers(Path::new("/sys/class/drm"));
+    installed_for(gpus, &icd_files(), &egl_vendor_files())
+}
+
+fn installed_for(gpus: Vec<String>, icds: &[String], egl: &[(PathBuf, String)]) -> Vec<Gpu> {
+    gpus.into_iter()
+        .map(|kernel_driver| Gpu {
+            installed: drivers_of(&kernel_driver).map(|(prefixes, vendor)| Installed {
+                vulkan: icds
+                    .iter()
+                    .filter(|f| prefixes.iter().any(|p| f.starts_with(p)))
+                    .cloned()
+                    .collect(),
+                egl: egl
+                    .iter()
+                    .any(|(_, lib)| egl_vendor_of(lib) == Some(vendor)),
+            }),
+            kernel_driver,
+        })
+        .collect()
+}
+
+/// The environment variable with which the user steers the drivers themselves, if any:
+/// [`select`] then changes nothing.
+pub fn user_choice() -> Option<&'static str> {
+    USER_CHOICE.iter().copied().find(|v| is_set(v))
+}
+
+fn is_set(name: &str) -> bool {
+    env::var_os(name).is_some_and(|v| !v.is_empty())
 }
 
 const VULKAN_SELECT: &str = "VK_LOADER_DRIVERS_SELECT";
@@ -443,6 +494,20 @@ mod tests {
                 "/etc/glvnd/egl_vendor.d/20_other.json:/usr/share/glvnd/egl_vendor.d/50_mesa.json"
             )
         );
+    }
+
+    #[test]
+    fn installed_drivers_by_gpu() {
+        let gpus = ["amdgpu", "nvidia", "mystery"].map(String::from).to_vec();
+        let icds = ["lvp_icd.x86_64.json", "radeon_icd.x86_64.json"].map(String::from);
+        let egl = [(PathBuf::from(EGL[1].0), EGL[1].1.to_owned())];
+        let found = installed_for(gpus, &icds, &egl);
+        let amd = found[0].installed.as_ref().unwrap();
+        assert_eq!(amd.vulkan, ["radeon_icd.x86_64.json"]);
+        assert!(amd.egl);
+        let nvidia = found[1].installed.as_ref().unwrap();
+        assert!(nvidia.vulkan.is_empty() && !nvidia.egl);
+        assert_eq!(found[2].installed, None);
     }
 
     #[test]

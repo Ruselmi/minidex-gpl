@@ -6,8 +6,10 @@
 //! the user can do, and, when Droiduin can repair it safely, a fix. Checks only read: no
 //! broker, app or JVM is started, and no D-Bus service is activated. The groups:
 //! - `host.rs`: the machine and session (required: platform, Wayland, the JDK; optional:
-//!   FFmpeg, FDK AAC, PipeWire, libpulse, the sandbox, the display's security context, the
-//!   keyring);
+//!   the GPU and its drivers, FFmpeg, FDK AAC, PipeWire, libpulse, user namespaces, the
+//!   sandbox, the display's security context, the keyring, the location service);
+//! - `security.rs`: Polkit and the fingerprint service behind apps' authentication prompts,
+//!   how apps' Android Keystores are kept (optional), and the apps with Full access (apps);
 //! - `installation.rs`: the prefix, its framework and binaries (required), and what setup
 //!   puts on the desktop and in systemd (install);
 //! - `shadowing.rs`: for a system installation, a source install in the prefix that shadows
@@ -33,6 +35,7 @@ mod apps;
 mod components;
 mod host;
 mod installation;
+mod security;
 mod shadowing;
 
 use std::{
@@ -234,9 +237,11 @@ fn all(ctx: &Context) -> Vec<Check> {
     let mut checks = host::required();
     checks.extend(installation::required(ctx));
     checks.extend(host::optional(ctx));
+    checks.extend(security::optional(ctx));
     checks.extend(installation::install(ctx));
     checks.extend(components::checks(ctx));
     checks.extend(apps::checks(ctx));
+    checks.push(security::full_access(ctx));
     checks
 }
 

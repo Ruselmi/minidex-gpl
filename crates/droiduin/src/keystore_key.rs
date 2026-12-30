@@ -52,7 +52,7 @@ use prefix::Prefix;
 
 use crate::tpm::{self, Tpm};
 
-const SERVICE: &str = "org.freedesktop.secrets";
+pub(crate) const SERVICE: &str = "org.freedesktop.secrets";
 const SERVICE_PATH: &str = "/org/freedesktop/secrets";
 const SERVICE_IFACE: &str = "org.freedesktop.Secret.Service";
 const COLLECTION_IFACE: &str = "org.freedesktop.Secret.Collection";
@@ -65,6 +65,7 @@ const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 /// (`droiduin.security.Keystore`).
 const FILE: &str = ".droiduin_keystore";
 const SEALED_MAGIC: &[u8; 4] = b"DKS2";
+const PLAIN_MAGIC: &[u8; 4] = b"DKS1";
 
 /// Directory for per-app TPM-sealed Keystore keys, outside `data/app/<pkg>` (so
 /// `uninstall --keep-data` preserves them) and outside every app's sandbox view.
@@ -277,16 +278,70 @@ fn forget_tpm_file(file: &Path) {
     }
 }
 
-/// Whether the Keystore file at `path` is a sealed one. The app writes that directory: no
-/// symlink is followed and no FIFO waited for.
+/// How an app's Keystore file is kept.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum AtRest {
+    Plain,
+    /// Its key is in the keyring.
+    Keyring,
+    /// Its key is in its TPM file.
+    Tpm,
+}
+
+/// How `package`'s Keystore file is kept; `None` without one. Asks neither keyring nor TPM.
+pub(crate) fn at_rest(prefix: &Prefix, package: &str) -> Option<AtRest> {
+    let magic = magic(&prefix.data_dir(package).join(FILE))?;
+    if magic == *PLAIN_MAGIC {
+        return Some(AtRest::Plain);
+    }
+    // As `obtain`: a TPM file goes before the keyring, also one that can't be read.
+    (magic == *SEALED_MAGIC).then(|| match tpm_file(prefix, package).symlink_metadata() {
+        Ok(_) => AtRest::Tpm,
+        Err(_) => AtRest::Keyring,
+    })
+}
+
+/// Those of `packages` for which the Secret Service on `bus` has no key, locked or not. Never
+/// a prompt, and no key is read.
+pub(crate) fn without_key(
+    bus: Connection,
+    prefix: &Prefix,
+    packages: &[String],
+) -> io::Result<Vec<String>> {
+    let root = prefix.root.canonicalize()?;
+    let mut keyring = Keyring::on(bus, &root.display().to_string(), "")?;
+    let mut without = Vec::new();
+    for package in packages {
+        keyring.package.clone_from(package);
+        let (unlocked, locked) = keyring.search()?;
+        if unlocked.is_empty() && locked.is_empty() {
+            without.push(package.clone());
+        }
+    }
+    Ok(without)
+}
+
+/// Whether the environment lets keys be sealed to the TPM, and opened with it.
+pub(crate) fn may_use_tpm() -> bool {
+    TpmUse::from_env() != TpmUse::Never
+}
+
+/// Whether the Keystore file at `path` is a sealed one.
 fn is_sealed(path: &Path) -> bool {
+    magic(path).is_some_and(|m| m == *SEALED_MAGIC)
+}
+
+/// How the Keystore file at `path` starts. The app writes that directory: no symlink is
+/// followed and no FIFO waited for.
+fn magic(path: &Path) -> Option<[u8; 4]> {
     let mut magic = [0; 4];
     fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
         .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok_and(|()| magic == *SEALED_MAGIC)
+        .ok()?;
+    Some(magic)
 }
 
 /// A Secret Service session, for one app's item.
@@ -473,7 +528,7 @@ impl Keyring {
 
 /// Whether the keyring is turned off by environment (`DROIDUIN_KEYRING=file`, or
 /// `DROIDUIN_HOST=none` with no `DROIDUIN_KEYRING_BUS`).
-fn disabled() -> bool {
+pub(crate) fn disabled() -> bool {
     if env::var_os("DROIDUIN_KEYRING").is_some_and(|k| k == "file") {
         return true;
     }
@@ -484,7 +539,7 @@ fn disabled() -> bool {
 }
 
 /// The bus to look for a Secret Service on (see the module's documentation).
-fn bus() -> io::Result<Connection> {
+pub(crate) fn bus() -> io::Result<Connection> {
     if env::var_os("DROIDUIN_KEYRING").is_some_and(|k| k == "file") {
         return Err(io::Error::other("DROIDUIN_KEYRING=file"));
     }
@@ -601,6 +656,22 @@ mod tests {
         std::os::unix::fs::symlink(&file, dir.join("link")).unwrap();
         assert!(!is_sealed(&dir.join("link")));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn at_rest_tells_where_the_key_is() {
+        let root = test_dir("at-rest");
+        let prefix = Prefix { root: root.clone() };
+        fs::create_dir_all(prefix.data_dir("a.b")).unwrap();
+        assert_eq!(at_rest(&prefix, "a.b"), None);
+        let file = prefix.data_dir("a.b").join(FILE);
+        fs::write(&file, "DKS1....").unwrap();
+        assert_eq!(at_rest(&prefix, "a.b"), Some(AtRest::Plain));
+        fs::write(&file, "DKS2....").unwrap();
+        assert_eq!(at_rest(&prefix, "a.b"), Some(AtRest::Keyring));
+        write_tpm_file(&tpm_file(&prefix, "a.b"), b"blob").unwrap();
+        assert_eq!(at_rest(&prefix, "a.b"), Some(AtRest::Tpm));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     fn test_dir(name: &str) -> PathBuf {
@@ -779,6 +850,18 @@ mod tests {
 
         // Locked: only a sealed file's key is worth a prompt.
         lock(true);
+        let prefix = Prefix {
+            root: bus.dir.clone(),
+        };
+        let packages = ["a.b".to_owned()];
+        let without =
+            || without_key(Connection::open(&bus.address).unwrap(), &prefix, &packages).unwrap();
+        assert_eq!(without(), packages, "another prefix's key");
+        lock(false);
+        let root = bus.dir.canonicalize().unwrap().display().to_string();
+        key(&root, "a.b", false).unwrap();
+        lock(true);
+        assert!(without().is_empty());
         assert!(key("/p", "a.b", false).is_err());
         assert!(open("/p", "a.b").unwrap().delete().is_err());
         assert_eq!(fake.lock().unwrap().prompts, 0);

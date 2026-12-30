@@ -310,14 +310,20 @@ fn userns_refused(e: Error) -> Error {
 }
 
 /// [`unshare_user`] for callers that carry on without the namespaces when it fails: a forked
-/// child tries it first. Where `unshare` succeeds but the ID maps are refused (Ubuntu's
-/// AppArmor restriction), trying it in this process would leave it in an unmapped user
-/// namespace, and a PID namespace it can't start threads in. Must run while the process has
-/// one thread.
+/// child tries it first ([`probe_user`]). Where `unshare` succeeds but the ID maps are refused
+/// (Ubuntu's AppArmor restriction), trying it in this process would leave it in an unmapped
+/// user namespace, and a PID namespace it can't start threads in. Must run while the process
+/// has one thread.
 pub(super) fn try_unshare_user(extra: libc::c_int) -> io::Result<()> {
-    // SAFETY: fork(2) in a single-threaded process; the child only tries the namespaces.
+    probe_user(extra)?;
+    unshare_user(extra)
+}
+
+/// Whether [`unshare_user`] works here, tried in a forked child: this process stays as it is.
+pub(super) fn probe_user(extra: libc::c_int) -> io::Result<()> {
+    // SAFETY: fork(2); the child, which has one thread, only tries the namespaces and exits.
     match unsafe { libc::fork() } {
-        -1 => return Err(Error::last_os_error()),
+        -1 => Err(Error::last_os_error()),
         0 => {
             let mut result = unshare_user(extra);
             if result.is_ok() && (extra & libc::CLONE_NEWNS) != 0 {
@@ -340,11 +346,10 @@ pub(super) fn try_unshare_user(extra: libc::c_int) -> io::Result<()> {
             unsafe { libc::_exit(code) }
         }
         child => match wait(child)? {
-            0 => {}
-            code => return Err(userns_refused(Error::from_raw_os_error(code))),
+            0 => Ok(()),
+            code => Err(userns_refused(Error::from_raw_os_error(code))),
         },
     }
-    unshare_user(extra)
 }
 
 /// Waits for `child` and returns its exit code (128 + the signal's number when killed).
