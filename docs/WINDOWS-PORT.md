@@ -331,10 +331,46 @@ jalur Linux:
 
 | Lapisan | Status | Catatan jujur |
 |---|---|---|
-| 1. Foundation & sub-crates | **100%** | 354 passed, 0 failed across 8 crates; warning Windows bersih |
-| 2. JVM + Framework + JNI Boot | **~85%** | `Activity.attach` **ATTACHED OK**; `onCreate` mulai jalan (tinggal `Context.getResources()` / Skia `Canvas` + Bionic `.so` loader) |
-| 3. Packaging Portabel | **100%** | ZIP `74.60 MB` self-contained (`jre/` + `framework.jar` + `framework-res.apk` + `.apk` assoc) |
-| 4. Display Win32 Bridge | **~70%** | 44/44 JNI `Bridge` terhubung ke `HostWindow`; `demo-window` OK; rasterisasi `Canvas`/`nSubmit` menyusul |
+| 1. Foundation & sub-crates | **100%** | 355 passed, 0 failed across 8 crates; warning Windows bersih |
+| 2. JVM + Framework + JNI Boot | **~90%** | `Application.onCreate()` **OK**, `Activity.attach` **ATTACHED OK**, receiver `TOGGLE_PLAYBACK`/`MUSIC_ALARM` terdaftar, `LayoutInflater` membaca `android:layout/screen_title` line #26 (berikutnya: `AssetManager` `style.rs` resolver + Skia `Canvas` + Bionic `.so` loader) |
+| 3. Packaging Portabel | **100%** | ZIP `74.61 MB` self-contained (`jre/` + `framework.jar` + `framework-res.apk` + `.apk` assoc) |
+| 4. Display Win32 Bridge & Audio | **~75%** | 44/44 JNI `Bridge` terhubung ke `HostWindow` dengan `nSubmit` BGRA buffer & `poll_all()`; backend audio Windows `winmm` (`waveOut*`) di `crates/droiduin/src/audio/wasapi.rs` menggantikan stub `Err(Unsupported)` (menunggu build penuh `crates/droiduin` Windows) |
+
+## Tahap 5g — selesai di branch ini (`Application.onCreate` + `BinderTransport` + `nativeOpenXml` + `winmm` audio)
+
+- **`crates/droiduin-win/src/main.rs`**:
+  - Parse `<application android:name>` dari `AndroidManifest.xml`.
+  - Instansiasi `Application` + `app.attachBaseContext` + `setOuterContext` +
+    `setApplication` (`(Landroid/content/Context;)V`) + `app.onCreate()`.
+  - Registrasi 3 native method `android/os/BinderTransport` (`nativeOpen`,
+    `nativeSend`, `nativeRecv` mengembalikan `-1`/`null` saat broker tidak ada).
+  - Mode `--window` kini memanggil `display_jni::poll_all()` jika APK membuka
+    jendela `Bridge`.
+- **`crates/droiduin-win/src/resources.rs`**:
+  - `AssetManager.nativeOpenXml` kini membuka file XML biner dari APK via
+    `zip::ZipArchive` → `xml_jni::XmlState`.
+- **`crates/droiduin-win/src/display_jni.rs`**:
+  - Buffer BGRA per jendela + `submitted_frames` pada `nSubmit`, plus
+    `active_window_count()` & `poll_all()`.
+- **`crates/droiduin/src/audio/wasapi.rs`**:
+  - Implementasi output audio Windows `winmm` (`waveOutOpen`,
+    `waveOutPrepareHeader`, `waveOutWrite`, `waveOutUnprepareHeader`,
+    `waveOutReset`, `waveOutClose`) dengan fallback ke `Backend::Null` jika
+    tidak ada device audio.
+- **Hasil uji nyata RushTune APK (`rushtune-arm64-v8a-signed-release.apk`):**
+  ```text
+  [run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, BinderTransport, AssetManager, XmlBlock, InstalledPackages, Bridge)
+  [run-jvm] Looper.prepareMainLooper(): OK (mainLooper=true)
+  [native] loaded DLL: D:\cargo\target\release\rushtify.dll
+  I/RushTune: Native Rust library (librushtify.so) loaded successfully
+    PathClassLoader(com.aster.music.MainActivity): LOADED & INITIALIZED
+    instantiate(com.aster.music.MainActivity): INSTANTIATED
+    Application.onCreate(): OK
+    attach(com.aster.music.MainActivity): ATTACHED OK
+  W/RemoteBroadcasts: Receiver for com.aster.music.action.TOGGLE_PLAYBACK not visible outside this process
+  W/RemoteBroadcasts: Receiver for com.rushtune.MUSIC_ALARM not visible outside this process
+    onCreate(null): NEXT HOOK (android.view.InflateException: Binary XML file line #26 in android:layout/screen_title: Binary XML file line #26: You must supply a layout_width attribute.)
+  ```
 
 ## Tahap berikutnya (urutan kerja)
 

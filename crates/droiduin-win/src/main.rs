@@ -80,6 +80,7 @@ impl AbiKind {
 #[derive(Debug, Default)]
 struct ManifestSummary {
     package: String,
+    application: Option<String>,
     version_code: Option<String>,
     version_name: Option<String>,
     min_sdk: Option<String>,
@@ -316,6 +317,16 @@ fn parse_manifest(bytes: &[u8]) -> Result<ManifestSummary, Box<dyn std::error::E
                             }
                         }
                     }
+                    "application" => {
+                        for i in 0..count {
+                            let Some(attr) = parser.attribute(i) else { continue };
+                            if attr.name()? == "name"
+                                && let Some(v) = attr_string(&parser, i)
+                            {
+                                out.application = Some(v);
+                            }
+                        }
+                    }
                     "uses-sdk" => {
                         for i in 0..count {
                             let Some(attr) = parser.attribute(i) else { continue };
@@ -399,6 +410,9 @@ fn parse_manifest(bytes: &[u8]) -> Result<ManifestSummary, Box<dyn std::error::E
             Event::EndDocument => break,
             _ => {}
         }
+    }
+    if let Some(raw_app) = out.application.take() {
+        out.application = Some(expand_class_name(&out.package, &raw_app));
     }
     Ok(out)
 }
@@ -920,6 +934,37 @@ extern "system" fn mq_native_is_polling(
     mq.polling.load(Ordering::Acquire) as jni::sys::jboolean
 }
 
+extern "system" fn binder_native_open(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _pkg: JString<'_>,
+) -> jint {
+    -1
+}
+
+extern "system" fn binder_native_send(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _fd: jint,
+    _head: jni::objects::JByteArray<'_>,
+    _head_len: jint,
+    _data: jni::objects::JByteArray<'_>,
+    _data_len: jint,
+    _fds: jni::objects::JIntArray<'_>,
+    _fd_count: jint,
+) -> jint {
+    -1
+}
+
+extern "system" fn binder_native_recv(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _fd: jint,
+    _fds_out: jni::objects::JIntArray<'_>,
+) -> jni::sys::jbyteArray {
+    ptr::null_mut()
+}
+
 fn register_native_loader(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let cls = env.find_class("droiduin/runtime/NativeLoader")?;
     let methods = [
@@ -995,6 +1040,25 @@ fn register_native_loader(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error
         },
     ];
     env.register_native_methods(mq, &mq_methods)?;
+    let bt = env.find_class("android/os/BinderTransport")?;
+    let bt_methods = [
+        NativeMethod {
+            name: "nativeOpen".into(),
+            sig: "(Ljava/lang/String;)I".into(),
+            fn_ptr: binder_native_open as *mut c_void,
+        },
+        NativeMethod {
+            name: "nativeSend".into(),
+            sig: "(I[BI[BI[II)I".into(),
+            fn_ptr: binder_native_send as *mut c_void,
+        },
+        NativeMethod {
+            name: "nativeRecv".into(),
+            sig: "(I[I)[B".into(),
+            fn_ptr: binder_native_recv as *mut c_void,
+        },
+    ];
+    env.register_native_methods(bt, &bt_methods)?;
     resources::register(env).map_err(|e| format!("resources::register: {e} ({})", java_exc_summary(env)))?;
     xml_jni::register(env).map_err(|e| format!("xml_jni::register: {e} ({})", java_exc_summary(env)))?;
     packages_jni::register(env).map_err(|e| format!("packages_jni::register: {e} ({})", java_exc_summary(env)))?;
@@ -1200,7 +1264,7 @@ fn cmd_run_jvm(
     let targets: Vec<String> = manifest.launchers.iter().take(2).cloned().collect();
     if fw_jar.is_some() {
         register_native_loader(&mut env)?;
-        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, AssetManager, XmlBlock, InstalledPackages, Bridge)");
+        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, BinderTransport, AssetManager, XmlBlock, InstalledPackages, Bridge)");
         let prefix_data_dir = pfx.root.join("data");
         let _ = fs::create_dir_all(&prefix_data_dir);
         let pfx_data_j = env.new_string(prefix_data_dir.display().to_string())?;
@@ -1292,6 +1356,23 @@ fn cmd_run_jvm(
                 return Err(format!("PathClassLoader.<init> failed: {e}").into());
             }
         };
+        // Set context classloader on the main thread (mirrors Launcher.java).
+        if let Ok(cur_thread) = env
+            .call_static_method(
+                "java/lang/Thread",
+                "currentThread",
+                "()Ljava/lang/Thread;",
+                &[],
+            )
+            .and_then(|v| v.l())
+        {
+            let _ = env.call_method(
+                &cur_thread,
+                "setContextClassLoader",
+                "(Ljava/lang/ClassLoader;)V",
+                &[JValue::Object(&app_loader)],
+            );
+        }
         let mut first_launcher: Option<String> = None;
         for dot_name in targets {
             let name_obj = env.new_string(&dot_name)?;
@@ -1389,7 +1470,9 @@ fn cmd_run_jvm(
                             "(Ljava/lang/String;)V",
                             &[JValue::Object(&JObject::from(data_j))],
                         )?;
-                        let ctx_res = env.new_object(
+                        let pkg_j_act = env.new_string(pkg)?;
+                        let apk_j_act = env.new_string(apk_path.display().to_string())?;
+                        let app_ctx_res = env.new_object(
                             "droiduin/app/ContextImpl",
                             "(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;Ljava/lang/ClassLoader;Landroid/os/Looper;Ldroiduin/app/ContextImpl$SharedResources;)V",
                             &[
@@ -1401,14 +1484,111 @@ fn cmd_run_jvm(
                                 JValue::Object(&shared_res),
                             ],
                         );
-                        match ctx_res {
-                            Ok(ctx) => {
-                                let app = env.new_object("android/app/Application", "()V", &[])?;
+                        let act_ctx_res = env.new_object(
+                            "droiduin/app/ContextImpl",
+                            "(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;Ljava/lang/ClassLoader;Landroid/os/Looper;Ldroiduin/app/ContextImpl$SharedResources;)V",
+                            &[
+                                JValue::Object(&JObject::from(pkg_j_act)),
+                                JValue::Object(&JObject::from(apk_j_act)),
+                                JValue::Object(&data_file),
+                                JValue::Object(&app_loader),
+                                JValue::Object(looper),
+                                JValue::Object(&shared_res),
+                            ],
+                        );
+                        match (app_ctx_res, act_ctx_res) {
+                            (Ok(app_ctx), Ok(act_ctx)) => {
+                                let app = if let Some(app_cls_name) = &manifest.application {
+                                    let jname = env.new_string(app_cls_name)?;
+                                    let loaded = env
+                                        .call_static_method(
+                                            "java/lang/Class",
+                                            "forName",
+                                            "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+                                            &[
+                                                JValue::Object(&JObject::from(jname)),
+                                                JValue::Bool(1),
+                                                JValue::Object(&app_loader),
+                                            ],
+                                        )
+                                        .ok()
+                                        .and_then(|v| v.l().ok());
+                                    if let Some(cls) = loaded {
+                                        let empty_c = env.new_object_array(0, "java/lang/Class", JObject::null())?;
+                                        let empty_o = env.new_object_array(0, "java/lang/Object", JObject::null())?;
+                                        let inst = env
+                                            .call_method(
+                                                &cls,
+                                                "getDeclaredConstructor",
+                                                "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;",
+                                                &[JValue::Object(&JObject::from(empty_c))],
+                                            )
+                                            .and_then(|c| c.l())
+                                            .and_then(|ctor| {
+                                                let _ = env.call_method(&ctor, "setAccessible", "(Z)V", &[JValue::Bool(1)]);
+                                                env.call_method(
+                                                    &ctor,
+                                                    "newInstance",
+                                                    "([Ljava/lang/Object;)Ljava/lang/Object;",
+                                                    &[JValue::Object(&JObject::from(empty_o))],
+                                                )
+                                            })
+                                            .and_then(|v| v.l());
+                                        match inst {
+                                            Ok(obj) => {
+                                                println!("  Application({app_cls_name}): INSTANTIATED");
+                                                obj
+                                            }
+                                            Err(_) => {
+                                                let msg = java_exc_summary(&mut env);
+                                                println!("  Application({app_cls_name}): fallback to android.app.Application ({msg})");
+                                                env.new_object("android/app/Application", "()V", &[])?
+                                            }
+                                        }
+                                    } else {
+                                        let msg = java_exc_summary(&mut env);
+                                        println!("  Application({app_cls_name}): fallback to android.app.Application ({msg})");
+                                        env.new_object("android/app/Application", "()V", &[])?
+                                    }
+                                } else {
+                                    env.new_object("android/app/Application", "()V", &[])?
+                                };
                                 let _ = env.call_method(
                                     &app,
                                     "attachBaseContext",
                                     "(Landroid/content/Context;)V",
-                                    &[JValue::Object(&ctx)],
+                                    &[JValue::Object(&app_ctx)],
+                                );
+                                let _ = env.call_method(
+                                    &app_ctx,
+                                    "setOuterContext",
+                                    "(Landroid/content/Context;)V",
+                                    &[JValue::Object(&app)],
+                                );
+                                let _ = env.call_method(
+                                    &app_ctx,
+                                    "setApplication",
+                                    "(Landroid/content/Context;)V",
+                                    &[JValue::Object(&app)],
+                                );
+                                match env.call_method(&app, "onCreate", "()V", &[]) {
+                                    Ok(_) => println!("  Application.onCreate(): OK"),
+                                    Err(_) => {
+                                        let msg = java_exc_summary(&mut env);
+                                        println!("  Application.onCreate(): NEXT HOOK ({msg})");
+                                    }
+                                }
+                                let _ = env.call_method(
+                                    &act_ctx,
+                                    "setApplication",
+                                    "(Landroid/content/Context;)V",
+                                    &[JValue::Object(&app)],
+                                );
+                                let _ = env.call_method(
+                                    &act_ctx,
+                                    "setOuterContext",
+                                    "(Landroid/content/Context;)V",
+                                    &[JValue::Object(&instance)],
                                 );
                                 let action_j = env.new_string("android.intent.action.MAIN")?;
                                 let intent = env.new_object(
@@ -1431,7 +1611,7 @@ fn cmd_run_jvm(
                                     "attach",
                                     "(Landroid/content/Context;Landroid/app/Application;Landroid/content/Intent;Landroid/content/ComponentName;Ljava/lang/Runnable;)V",
                                     &[
-                                        JValue::Object(&ctx),
+                                        JValue::Object(&act_ctx),
                                         JValue::Object(&app),
                                         JValue::Object(&intent),
                                         JValue::Object(&component),
@@ -1445,7 +1625,7 @@ fn cmd_run_jvm(
                                     }
                                 }
                             }
-                            Err(_) => {
+                            _ => {
                                 let msg = java_exc_summary(&mut env);
                                 println!("  ContextImpl.<init>: FAILED ({msg})");
                             }
@@ -1508,9 +1688,24 @@ fn cmd_run_jvm(
             }
         }
         if show_window {
-            let label = first_launcher.unwrap_or_else(|| manifest.package.clone());
-            let title = format!("{} ({label}) — Droiduin Windows", manifest.package);
-            run_win32_window(&title, max_frames)?;
+            if display_jni::active_window_count() > 0 {
+                let mut ticks = 0u32;
+                let frame_time = Duration::from_millis(16);
+                while display_jni::active_window_count() > 0 {
+                    display_jni::poll_all();
+                    ticks += 1;
+                    if let Some(limit) = max_frames
+                        && ticks >= limit
+                    {
+                        break;
+                    }
+                    std::thread::sleep(frame_time);
+                }
+            } else {
+                let label = first_launcher.unwrap_or_else(|| manifest.package.clone());
+                let title = format!("{} ({label}) — Droiduin Windows", manifest.package);
+                run_win32_window(&title, max_frames)?;
+            }
         }
     } else {
         for dot_name in targets {

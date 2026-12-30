@@ -21,6 +21,8 @@ const ASSET_MANAGER: &str = "android/content/res/AssetManager";
 struct WinAssets {
     /// Raw `resources.arsc` bytes for each APK (index matches `cookie - 1`).
     arscs: Vec<Box<[u8]>>,
+    /// Host APK paths matching `arscs` indices (for `nativeOpenXml`).
+    apk_paths: Vec<String>,
     config: Mutex<Config>,
 }
 
@@ -69,12 +71,14 @@ extern "system" fn native_create(
 ) -> jlong {
     let len = env.get_array_length(&apk_paths).unwrap_or(0);
     let mut arscs: Vec<Box<[u8]>> = Vec::with_capacity(len.max(0) as usize);
+    let mut paths: Vec<String> = Vec::with_capacity(len.max(0) as usize);
     for i in 0..len {
         let Ok(obj) = env.get_object_array_element(&apk_paths, i) else {
             continue;
         };
         if obj.is_null() {
             arscs.push(Box::new([]));
+            paths.push(String::new());
             continue;
         }
         let jstr = JString::from(obj);
@@ -82,6 +86,7 @@ extern "system" fn native_create(
             Ok(s) => s.into(),
             Err(_) => {
                 arscs.push(Box::new([]));
+                paths.push(String::new());
                 continue;
             }
         };
@@ -93,9 +98,11 @@ extern "system" fn native_create(
             let _ = entry.read_to_end(&mut data);
         }
         arscs.push(data.into_boxed_slice());
+        paths.push(path);
     }
     let assets = Arc::new(WinAssets {
         arscs,
+        apk_paths: paths,
         config: Mutex::new(Config::default()),
     });
     Arc::into_raw(assets) as usize as jlong
@@ -305,14 +312,41 @@ extern "system" fn native_get_resource_bag_value(
 }
 
 extern "system" fn native_open_xml(
-    _env: JNIEnv<'_>,
+    mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    _ptr: jlong,
-    _cookie: jint,
-    _file_name: JString<'_>,
-    _res_id: jint,
+    ptr: jlong,
+    cookie: jint,
+    file_name: JString<'_>,
+    res_id: jint,
 ) -> jlong {
-    0
+    if ptr == 0 || file_name.is_null() {
+        return 0;
+    }
+    let Ok(name) = env.get_string(&file_name).map(String::from) else {
+        return 0;
+    };
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    let idx = if cookie > 0 { (cookie - 1) as usize } else { 0 };
+    let Some(apk_path) = assets.apk_paths.get(idx).filter(|p| !p.is_empty()) else {
+        return 0;
+    };
+    let Ok(file) = File::open(apk_path) else {
+        return 0;
+    };
+    let Ok(mut zip) = ZipArchive::new(file) else {
+        return 0;
+    };
+    let Ok(mut entry) = zip.by_name(&name) else {
+        return 0;
+    };
+    let mut data = Vec::with_capacity(entry.size() as usize);
+    if entry.read_to_end(&mut data).is_err() {
+        return 0;
+    }
+    match crate::xml_jni::XmlState::new(data.into(), res_id as u32) {
+        Ok(state) => Box::into_raw(Box::new(state)) as jlong,
+        Err(_) => 0,
+    }
 }
 
 extern "system" fn native_open_fd(

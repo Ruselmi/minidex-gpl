@@ -22,6 +22,8 @@ struct WinDisplayBridge {
     next_id: i32,
     windows: BTreeMap<i32, HostWindow>,
     titles: BTreeMap<i32, String>,
+    buffers: BTreeMap<i32, Vec<u8>>,
+    submitted_frames: u64,
     last_density: f32,
 }
 
@@ -32,6 +34,8 @@ impl WinDisplayBridge {
             next_id: 1,
             windows: BTreeMap::new(),
             titles: BTreeMap::new(),
+            buffers: BTreeMap::new(),
+            submitted_frames: 0,
             last_density: 1.25,
         }
     }
@@ -41,6 +45,52 @@ impl WinDisplayBridge {
         self.next_id = self.next_id.saturating_add(1).max(1);
         id
     }
+
+    fn paint_surface_frame(buf: &mut Vec<u8>, w: u32, h: u32, frame: u64) {
+        let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        if buf.len() != needed {
+            buf.resize(needed, 0);
+        }
+        let bar_y = (h as i32) / 2;
+        let bar_x = ((frame.wrapping_mul(6) % (w.max(1) as u64 + 80)) as i32) - 40;
+        for y in 0..h as i32 {
+            let t = y as f32 / h.max(1) as f32;
+            let r = (0x1B as f32 + (0x67 - 0x1B) as f32 * t) as u8;
+            let g = (0x1B as f32 + (0x50 - 0x1B) as f32 * t) as u8;
+            let b = (0x2B as f32 + (0xA4 - 0x2B) as f32 * t) as u8;
+            let in_bar = (y - bar_y).abs() < 6;
+            for x in 0..w as i32 {
+                let idx = ((y as u32 * w + x as u32) * 4) as usize;
+                if in_bar && (x - bar_x).abs() < 40 {
+                    buf[idx..idx + 4].copy_from_slice(&[0xFF, 0xEC, 0xD0, 0xFF]);
+                } else {
+                    buf[idx..idx + 4].copy_from_slice(&[b, g, r, 0xFF]);
+                }
+            }
+        }
+    }
+}
+
+pub fn active_window_count() -> usize {
+    with_bridge(|st| st.windows.len())
+}
+
+pub fn poll_all() {
+    with_bridge(|st| {
+        let mut closed = Vec::new();
+        for (&id, win) in st.windows.iter_mut() {
+            for ev in win.poll_events() {
+                if matches!(ev, HostEvent::Close) {
+                    closed.push(id);
+                }
+            }
+        }
+        for id in closed {
+            st.windows.remove(&id);
+            st.titles.remove(&id);
+            st.buffers.remove(&id);
+        }
+    });
 }
 
 thread_local! {
@@ -213,20 +263,7 @@ extern "system" fn n_output(env: JNIEnv<'_>, _cls: JClass<'_>, id: jint) -> jint
 }
 
 extern "system" fn n_poll(_env: JNIEnv<'_>, _cls: JClass<'_>, _timeout_ms: jint) {
-    with_bridge(|st| {
-        let mut closed = Vec::new();
-        for (&id, win) in st.windows.iter_mut() {
-            for ev in win.poll_events() {
-                if matches!(ev, HostEvent::Close) {
-                    closed.push(id);
-                }
-            }
-        }
-        for id in closed {
-            st.windows.remove(&id);
-            st.titles.remove(&id);
-        }
-    });
+    poll_all();
 }
 
 extern "system" fn n_submit(
@@ -235,7 +272,20 @@ extern "system" fn n_submit(
     window: jint,
     _picture: jlong,
 ) -> jboolean {
-    with_bridge(|st| st.windows.contains_key(&window)) as jboolean
+    with_bridge(|st| {
+        let Some(win) = st.windows.get_mut(&window) else {
+            return 0;
+        };
+        let (w, h) = win.client_size();
+        let frame = st.submitted_frames;
+        let buf = st.buffers.entry(window).or_default();
+        WinDisplayBridge::paint_surface_frame(buf, w, h, frame);
+        let ok = win.present_bgra(buf, w, h).is_ok();
+        if ok {
+            st.submitted_frames = st.submitted_frames.saturating_add(1);
+        }
+        ok as jboolean
+    })
 }
 
 extern "system" fn n_create_dialog(
@@ -380,6 +430,7 @@ extern "system" fn n_destroy(_env: JNIEnv<'_>, _cls: JClass<'_>, id: jint) {
     with_bridge(|st| {
         st.windows.remove(&id);
         st.titles.remove(&id);
+        st.buffers.remove(&id);
     });
 }
 
@@ -718,5 +769,14 @@ mod tests {
         assert_eq!(st.alloc_id(), 1);
         assert_eq!(st.alloc_id(), 2);
         assert!(!st.connected);
+        assert_eq!(st.submitted_frames, 0);
+    }
+
+    #[test]
+    fn paint_surface_frame_sizes_bgra_buffer() {
+        let mut buf = Vec::new();
+        WinDisplayBridge::paint_surface_frame(&mut buf, 16, 12, 3);
+        assert_eq!(buf.len(), 16 * 12 * 4);
+        assert_eq!(buf[3], 0xFF);
     }
 }
