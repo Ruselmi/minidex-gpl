@@ -253,7 +253,7 @@ jobs:
             --serial type=stdout,hardware=serial,num=1 \
             --block path=disk.img,pci-address=00:04.0 \
             --gpu backend=2d,width=1280,height=720 \
-            --params "console=ttyS0 loglevel=8 ignore_loglevel printk.devkmsg=on earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 androidboot.boot_devices=pci0000:00/0000:00:04.0 reboot=t panic=-1" \
+            --params "console=ttyS0 loglevel=8 ignore_loglevel printk.devkmsg=on earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 androidboot.lcd_density=320 androidboot.hardware.egl=emulation androidboot.hardware.gralloc=ranchu androidboot.hardware.hwcomposer=ranchu androidboot.hardware.vulkan=pastel androidboot.opengles.version=196608 androidboot.setupwizard_mode=DISABLED androidboot.cpuvulkan.version=0 androidboot.boot_devices=pci0000:00/0000:00:04.0 reboot=t panic=-1" \
             kernel --initrd initrd.img > boot.log 2>&1
           echo "crosvm exit: $?" | tee -a boot.log
           tail -100 boot.log
