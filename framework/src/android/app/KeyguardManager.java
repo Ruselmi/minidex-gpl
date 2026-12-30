@@ -1,9 +1,9 @@
 package android.app;
 
 /**
- * The lock screen as an app sees it while it runs on the desktop: never locked and not
- * secured by an Android credential (the desktop's own lock screen hides every window; apps
- * don't run behind it). Lock state listeners are accepted and never called, since the state
+ * The lock screen as an app sees it while it runs on the desktop: never locked (the
+ * desktop's own lock screen hides every window; apps don't run behind it), and secure when the
+ * desktop can ask its user for their password ({@code BiometricPrompt}'s device credential). Lock state listeners are accepted and never called, since the state
  * never changes.
  */
 public class KeyguardManager {
@@ -24,7 +24,7 @@ public class KeyguardManager {
         java.util.Objects.requireNonNull(p1);
     }
     @Deprecated public android.content.Intent createConfirmDeviceCredentialIntent(CharSequence p0, CharSequence p1) {
-        return null; // no credential to confirm, as AOSP for an insecure device
+        return null; // no such screen here (BiometricPrompt asks); AOSP's "no credential"
     }
     @Deprecated public void exitKeyguardSecurely(android.app.KeyguardManager.OnKeyguardExitResult p0) {
         throw new droiduin.NotImplemented("android.app.KeyguardManager#exitKeyguardSecurely(android.app.KeyguardManager.OnKeyguardExitResult)");
@@ -36,13 +36,13 @@ public class KeyguardManager {
         return false;
     }
     public boolean isDeviceSecure() {
-        return false;
+        return android.hardware.biometrics.BiometricManager.isDeviceSecure();
     }
     public boolean isKeyguardLocked() {
         return false;
     }
     public boolean isKeyguardSecure() {
-        return false;
+        return isDeviceSecure();
     }
     @Deprecated public android.app.KeyguardManager.KeyguardLock newKeyguardLock(String p0) {
         throw new droiduin.NotImplemented("android.app.KeyguardManager#newKeyguardLock(java.lang.String)");

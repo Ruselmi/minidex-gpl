@@ -44,6 +44,7 @@ mod gamemode;
 mod gamepad;
 mod geoclue;
 mod heap_trim;
+mod host_auth;
 mod icons;
 mod inspect;
 mod install;

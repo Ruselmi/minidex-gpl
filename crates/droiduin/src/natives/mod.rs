@@ -8,6 +8,7 @@ mod audio_fx;
 mod audio_record;
 mod autofill;
 pub(crate) mod binder;
+mod biometrics;
 mod camera;
 mod class_jar;
 mod clipboard;
@@ -117,6 +118,7 @@ fn bind(env: &mut JNIEnv, name: &str) -> jni::errors::Result<bool> {
         "android.media.audiofx.NativeEffects" => audio_fx::register(env)?,
         "android.media.NativeAudioRecord" => audio_record::register(env)?,
         "droiduin.app.AutofillServices" => autofill::register(env)?,
+        "android.hardware.biometrics.BiometricManager$Host" => biometrics::register(env)?,
         "android.hardware.camera2.impl.CameraNative" => camera::register(env)?,
         "droiduin.display.Clipboard" => clipboard::register(env)?,
         "android.media.NativeCodec" => codec::register(env)?,
