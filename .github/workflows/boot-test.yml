@@ -260,6 +260,22 @@ jobs:
 
       - name: Nilai hasil boot
         run: |
+          echo "== waktu boot (kernel timestamp) =="
+          python3 - <<'PY'
+          import re
+          first=second=zygote=completed=None
+          for line in open('boot.log',errors='ignore'):
+              m=re.match(r'\[\s*(\d+\.\d+)\]',line)
+              if not m: continue
+              t=float(m.group(1))
+              if first is None: first=t
+              if second is None and 'init second stage started' in line: second=t
+              if zygote is None and re.search(r'zygote64|SystemServer',line): zygote=t
+              if completed is None and re.search(r'boot_completed|Boot completed',line): completed=t
+          print(f'kernel_awal={first} second_stage={second} zygote_systemserver={zygote} boot_completed={completed}')
+          if completed is not None and first is not None:
+              print(f'WAKTU_BOOT_DETIK={completed-first:.1f}')
+          PY
           echo "== penanda boot =="
           grep -nE 'init:|zygote|boot_completed|Boot completed|SystemServer|surfaceflinger|avc: denied|Kernel panic|reboot: Restarting' boot.log | head -60 || true
           if grep -qE 'boot_completed|Boot completed' boot.log; then
