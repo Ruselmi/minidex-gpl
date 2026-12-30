@@ -263,7 +263,6 @@ jobs:
             --cpus 4 \
             --mem $MEM \
             -s /tmp/crosvm.sock \
-            --balloon-control /tmp/balloon.sock \
             --balloon-page-reporting \
             --serial type=file,path=boot.log,hardware=serial,num=1 \
             --block path=disk.img,pci-address=00:04.0 \
