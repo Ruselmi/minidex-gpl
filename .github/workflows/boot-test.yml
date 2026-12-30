@@ -49,10 +49,10 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd gdisk e2fsprogs unzip curl \
+          sudo apt-get install -y -qq zstd gdisk e2fsprogs unzip curl lz4 \
             libwayland-client0 libx11-6 libcap2 libfdt1 libssl3 \
             libvirglrenderer1 libepoxy0 libdrm2 libgbm1 || \
-          sudo apt-get install -y -qq zstd gdisk e2fsprogs unzip curl
+          sudo apt-get install -y -qq zstd gdisk e2fsprogs unzip curl lz4
 
       - name: Download crosvm Linux release
         env:
@@ -110,8 +110,13 @@ jobs:
           ./otatools/bin/unpack_bootimg --boot_img cf/vendor_boot.img --out vendor_out || true
           ls -lhR boot_out init_out vendor_out
           cp boot_out/kernel ./kernel
-          # initrd = generic ramdisk + vendor ramdisk (frame lz4 berurutan)
-          cat init_out/ramdisk vendor_out/vendor_ramdisk00 > ./initrd.img
+          # initrd = generic + vendor ramdisk. Keduanya LZ4 legacy cpio;
+          # kernel hanya membuka frame pertama bila digabung mentah
+          # (fstab vendor hilang -> FirstStageMount gagal). Dekompresi
+          # keduanya, gabung cpio-nya, kirim tanpa kompresi.
+          lz4 -dc init_out/ramdisk > ./initrd.img
+          lz4 -dc vendor_out/vendor_ramdisk00 >> ./initrd.img
+          ls -lh initrd.img
           ls -lh kernel initrd.img
           file init_out/ramdisk vendor_out/vendor_ramdisk00 || true
           python3 - <<'PY'
