@@ -671,23 +671,39 @@ EOF
   done
 }
 write_fstab
-# Debug boot: logcat ke console serial (hanya bila MINIDEX_LOGCAT=1
-# saat strip; default mati agar boot bersih/cepat).
-if [ "${MINIDEX_LOGCAT:-0}" = "1" ]; then
-  cat > "$WORK/stage/vendor_a/etc/init/minidex-logcat.rc" <<'EOF'
-service minidex_logcat /system/bin/logcat -b main,system,crash -v brief
-    class core
-    user root
-    group log readproc
-    stdio_to_kmsg
-    seclabel u:r:su:s0
+# HAL host Cuttlefish yang butuh device host (vsock/hvc8/hvc9/sensors
+# control/oemlock) tidak ada di crosvm polos: crash-loop SIGABRT tiap
+# ~5 detik (tombstone run 52763060259: sensors "Could not connect to
+# sensors control", threadnetwork node_id=0, uwb /dev/hvc9,
+# confirmationui /dev/hvc8, light permission, oemlock, nfc, bt_hci,
+# seriallogging). Stop agar tidak loop; stub pengganti menyusul.
+# JANGAN suntik stdio_to_kmsg ke zygote: fd /dev/kmsg_debug tidak
+# allowlisted untuk system_server -> JNI FatalError saat
+# forkSystemServer, zygote loop (akar masalah run 52763060259).
+cat > "$WORK/stage/vendor_a/etc/init/minidex-host-hal.rc" <<'EOF'
+on early-init
+    stop vendor.sensors-hal-multihal
+    stop vendor.threadnetwork_hal
+    stop vendor.uwb_hal
+    stop vendor.light-cuttlefish
+    stop vendor.confirmationui_default
+    stop vendor.oemlock_default
+    stop nfc_hal_service
+    stop bt_hci
+    stop seriallogging
+
+on post-fs-data
+    stop vendor.sensors-hal-multihal
+    stop vendor.threadnetwork_hal
+    stop vendor.uwb_hal
+    stop vendor.light-cuttlefish
+    stop vendor.confirmationui_default
+    stop vendor.oemlock_default
+    stop nfc_hal_service
+    stop bt_hci
+    stop seriallogging
 EOF
-  # stderr zygote/surfaceflinger ke kmsg agar exit loop terlihat
-  for rc in "$WORK/stage/system_a/system/etc/init/hw/init.zygote64.rc" \
-            "$WORK/stage/system_a/system/etc/init/surfaceflinger.rc"; do
-    [ -f "$rc" ] && sed -i '/^service /a\    stdio_to_kmsg' "$rc" || true
-  done
-fi
+chmod 0644 "$WORK/stage/vendor_a/etc/init/minidex-host-hal.rc"
 
 # --- Pass 2: strip + repack ----------------------------------------------
 echo "[3/5] Strip dan repack tiap partisi ke EROFS ($EROFS_COMPRESS)..."

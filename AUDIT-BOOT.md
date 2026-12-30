@@ -38,3 +38,16 @@ ConfigureBootDevices), `kernel_args.cpp`; log boot run 52748108726,
   kamera vsock, lights vsock, tombstone vsock, audio server,
   multiport console BT/NFC/UWB, pstore/pmem, bootloader UEFI
   (kita direct kernel). HAL terkait dibuang/stub di ultralight.
+
+## Akar zygote loop (tombstone adb vsock, run 52763060259)
+`JNI FatalError called: (system_server) Not allowlisted (66):
+/dev/kmsg_debug` di app_process64/zygote64 saat forkSystemServer.
+Penyebab: debug commit menyuntik `stdio_to_kmsg` ke init.zygote64.rc
+(bila MINIDEX_LOGCAT=1); fd kmsg_debug warisan fork tidak ada di
+allowlist system_server. Diperbaiki: injeksi stdio_to_kmsg dan
+service minidex_logcat dihapus (diagnostik cukup adb vsock).
+Crash-loop HAL host lain di run yang sama: sensors multihal
+(sensors control tidak ada), threadnetwork (node_id=0), uwb
+(/dev/hvc9), confirmationui (/dev/hvc8), light, oemlock, nfc,
+bt_hci, seriallogging -> di-stop via minidex-host-hal.rc.
+netd/media/audioserver restart mengikuti restart zygote.
