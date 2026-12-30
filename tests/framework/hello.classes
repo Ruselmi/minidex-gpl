@@ -218,6 +218,7 @@ android.os.ServiceManager
 android.os.SystemClock
 android.os.SystemProperties
 android.os.TransactionTooLargeException
+android.security.keystore.UserNotAuthenticatedException
 android.security.net.config.ApplicationConfig
 android.security.net.config.ConfigNetworkSecurityPolicy
 android.security.net.config.ConfigSource
@@ -553,6 +554,7 @@ droiduin.app.Launcher$KillApplicationHandler
 droiduin.app.ManifestInfo
 droiduin.app.ManifestInfo$ActivityEntry
 droiduin.app.ManifestInfo$ComponentEntry
+droiduin.app.ManifestInfo$Source
 droiduin.app.PackageRecord
 droiduin.app.PackageRecord$Kind
 droiduin.app.Permissions
@@ -565,6 +567,7 @@ droiduin.app.Processes$LinePrefix
 droiduin.app.Providers
 droiduin.app.Services
 droiduin.app.SharedPreferencesImpl
+droiduin.app.SplitLoaders
 droiduin.app.SyncManager
 droiduin.app.TaskLayout
 droiduin.app.VmProperties
@@ -605,6 +608,7 @@ droiduin.runtime.NativeLoader
 droiduin.runtime.NativeLoader$1
 droiduin.runtime.NativeStats
 droiduin.runtime.SaxParserFactory
+droiduin.security.BcPbe$Pkcs12Parameters
 droiduin.security.BcProvider
 droiduin.security.BcProvider$1
 droiduin.security.BcProvider$BksSpi
@@ -618,6 +622,8 @@ droiduin.security.CipherProvider$Spi
 droiduin.security.Keystore
 droiduin.security.KeystoreProvider
 droiduin.security.KeystoreProvider$1
+droiduin.security.KeystoreProvider$2
+droiduin.security.KeystoreProvider$Factory
 droiduin.security.KeystoreSpi
 droiduin.security.TrustProvider
 droiduin.security.TrustProvider$1
