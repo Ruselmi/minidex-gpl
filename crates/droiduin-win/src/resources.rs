@@ -8,6 +8,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::Read;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use apk::{Config, EntryData, ResourceTable};
@@ -15,6 +16,9 @@ use jni::objects::{JByteArray, JClass, JIntArray, JLongArray, JObject, JObjectAr
 use jni::sys::{jboolean, jint, jintArray, jlong, jobjectArray, jstring};
 use jni::{JNIEnv, NativeMethod};
 use zip::ZipArchive;
+
+use crate::style::{self, Theme, WinTables};
+use crate::xml_jni;
 
 const ASSET_MANAGER: &str = "android/content/res/AssetManager";
 
@@ -24,11 +28,12 @@ struct WinAssets {
     /// Host APK paths matching `arscs` indices (for `nativeOpenXml`).
     apk_paths: Vec<String>,
     config: Mutex<Config>,
+    generation: AtomicU64,
 }
 
 struct WinTheme {
-    _assets: Arc<WinAssets>,
-    styles: Mutex<Vec<(u32, bool)>>,
+    assets: Arc<WinAssets>,
+    theme: Mutex<Theme>,
 }
 
 struct WinAssetStream {
@@ -104,6 +109,7 @@ extern "system" fn native_create(
         arscs,
         apk_paths: paths,
         config: Mutex::new(Config::default()),
+        generation: AtomicU64::new(0),
     });
     Arc::into_raw(assets) as usize as jlong
 }
@@ -294,21 +300,50 @@ extern "system" fn native_get_identifier(
 extern "system" fn native_get_resource_array(
     env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    _ptr: jlong,
-    _res_id: jint,
+    ptr: jlong,
+    res_id: jint,
 ) -> jintArray {
-    empty_int_array(&env)
+    if ptr == 0 {
+        return empty_int_array(&env);
+    }
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    let mut out = Vec::new();
+    let ok = with_tables(assets, |tables| style::resource_array(tables, res_id as u32, &mut out))
+        .unwrap_or(false);
+    if !ok {
+        return empty_int_array(&env);
+    }
+    match env.new_int_array(out.len() as i32) {
+        Ok(arr) => {
+            let _ = env.set_int_array_region(&arr, 0, &out);
+            arr.into_raw()
+        }
+        Err(_) => empty_int_array(&env),
+    }
 }
 
 extern "system" fn native_get_resource_bag_value(
-    _env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    _ptr: jlong,
-    _res_id: jint,
-    _key: jint,
-    _out_value: JIntArray<'_>,
+    ptr: jlong,
+    res_id: jint,
+    key: jint,
+    out_value: JIntArray<'_>,
 ) -> jboolean {
-    0
+    if ptr == 0 || out_value.is_null() {
+        return 0;
+    }
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    let found = with_tables(assets, |tables| style::bag_value(tables, res_id as u32, key as u32))
+        .flatten();
+    if let Some(sel) = found {
+        let mut row = [0i32; 6];
+        sel.write_value6(&mut row);
+        write_value_row(&env, &out_value, &row);
+        1
+    } else {
+        0
+    }
 }
 
 extern "system" fn native_open_xml(
@@ -399,6 +434,19 @@ extern "system" fn native_decode_image(
     0
 }
 
+fn with_tables<R>(
+    assets: &WinAssets,
+    f: impl FnOnce(&WinTables<'_>) -> R,
+) -> Option<R> {
+    let slices: Vec<&[u8]> = assets.arscs.iter().map(|b| b.as_ref()).collect();
+    let mut table = ResourceTable::new(&slices).ok()?;
+    if let Ok(cfg) = assets.config.lock() {
+        table.set_config(&cfg);
+    }
+    let tables = WinTables::new(table, assets.generation.load(Ordering::Acquire));
+    Some(f(&tables))
+}
+
 extern "system" fn native_theme_create(_env: JNIEnv<'_>, _cls: JClass<'_>, ptr: jlong) -> jlong {
     if ptr == 0 {
         return 0;
@@ -407,9 +455,10 @@ extern "system" fn native_theme_create(_env: JNIEnv<'_>, _cls: JClass<'_>, ptr: 
         Arc::increment_strong_count(ptr as usize as *const WinAssets);
         Arc::from_raw(ptr as usize as *const WinAssets)
     };
+    let generation = assets.generation.load(Ordering::Acquire);
     Box::into_raw(Box::new(WinTheme {
-        _assets: assets,
-        styles: Mutex::new(Vec::new()),
+        assets,
+        theme: Mutex::new(Theme::new(generation)),
     })) as usize as jlong
 }
 
@@ -432,10 +481,14 @@ extern "system" fn native_theme_apply_style(
         return 0;
     }
     let th = unsafe { &*(theme as usize as *const WinTheme) };
-    if let Ok(mut styles) = th.styles.lock() {
-        styles.push((res_id as u32, force != 0));
-    }
-    1
+    let applied = with_tables(&th.assets, |tables| {
+        th.theme
+            .lock()
+            .map(|mut t| t.apply_style(tables, res_id as u32, force != 0))
+            .unwrap_or(false)
+    })
+    .unwrap_or(false);
+    applied as jboolean
 }
 
 extern "system" fn native_theme_copy(_env: JNIEnv<'_>, _cls: JClass<'_>, dst: jlong, src: jlong) {
@@ -444,52 +497,154 @@ extern "system" fn native_theme_copy(_env: JNIEnv<'_>, _cls: JClass<'_>, dst: jl
     }
     let dst_th = unsafe { &*(dst as usize as *const WinTheme) };
     let src_th = unsafe { &*(src as usize as *const WinTheme) };
-    if let (Ok(mut d), Ok(s)) = (dst_th.styles.lock(), src_th.styles.lock()) {
-        *d = s.clone();
+    if let (Ok(mut d), Ok(s)) = (dst_th.theme.lock(), src_th.theme.lock()) {
+        d.set_to(&s);
     }
 }
 
 extern "system" fn native_theme_get_attr(
-    _env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    _theme: jlong,
-    _res_id: jint,
-    _resolve_refs: jboolean,
-    _out_value: JIntArray<'_>,
+    theme: jlong,
+    res_id: jint,
+    resolve_refs: jboolean,
+    out_value: JIntArray<'_>,
 ) -> jboolean {
-    0
+    if theme == 0 {
+        return 0;
+    }
+    let th = unsafe { &*(theme as usize as *const WinTheme) };
+    let found = with_tables(&th.assets, |tables| {
+        let mut t = th.theme.lock().ok()?;
+        t.sync(tables);
+        if resolve_refs != 0 {
+            t.resolved_attribute(tables, res_id as u32)
+        } else {
+            t.get_attribute(res_id as u32)
+        }
+    })
+    .flatten();
+    if let Some(sel) = found {
+        let mut row = [0i32; 6];
+        sel.write_value6(&mut row);
+        write_value_row(&env, &out_value, &row);
+        1
+    } else {
+        0
+    }
 }
 
 extern "system" fn native_theme_changing_configs(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    _theme: jlong,
+    theme: jlong,
 ) -> jint {
-    0
+    if theme == 0 {
+        return 0;
+    }
+    let th = unsafe { &*(theme as usize as *const WinTheme) };
+    th.theme
+        .lock()
+        .map(|t| t.type_spec_flags() as jint)
+        .unwrap_or(0)
 }
 
 extern "system" fn native_apply_style(
-    _env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    _theme: jlong,
-    _xml: jlong,
-    _def_style_attr: jint,
-    _def_style_res: jint,
-    _attrs: JIntArray<'_>,
-    _out_values: JIntArray<'_>,
-    _out_indices: JIntArray<'_>,
+    theme: jlong,
+    xml: jlong,
+    def_style_attr: jint,
+    def_style_res: jint,
+    attrs: JIntArray<'_>,
+    out_values: JIntArray<'_>,
+    out_indices: JIntArray<'_>,
 ) {
+    if theme == 0 || attrs.is_null() || out_values.is_null() || out_indices.is_null() {
+        return;
+    }
+    let n = env.get_array_length(&attrs).unwrap_or(0).max(0) as usize;
+    let mut attr_ids = vec![0i32; n];
+    if n > 0 && env.get_int_array_region(&attrs, 0, &mut attr_ids).is_err() {
+        return;
+    }
+    let attr_u32: Vec<u32> = attr_ids.into_iter().map(|v| v as u32).collect();
+    let val_len = env.get_array_length(&out_values).unwrap_or(0).max(0) as usize;
+    let idx_len = env.get_array_length(&out_indices).unwrap_or(0).max(0) as usize;
+    if val_len < n * style::STYLE_NUM_ENTRIES || idx_len < 1 {
+        return;
+    }
+    let mut values = vec![0i32; val_len];
+    let mut indices = vec![0i32; idx_len];
+    let mut scratch = style::Scratch::default();
+
+    let th = unsafe { &*(theme as usize as *const WinTheme) };
+    let xml_state = unsafe { xml_jni::state(xml) };
+    let xml_attrs = xml_state.as_deref().map(|s| s.attrs());
+
+    let _ = with_tables(&th.assets, |tables| {
+        if let Ok(mut t) = th.theme.lock() {
+            style::apply_style(
+                &mut t,
+                tables,
+                xml_attrs,
+                def_style_attr as u32,
+                def_style_res as u32,
+                &attr_u32,
+                &mut values,
+                &mut indices,
+                &mut scratch,
+            );
+        }
+    });
+    let _ = env.set_int_array_region(&out_values, 0, &values);
+    let _ = env.set_int_array_region(&out_indices, 0, &indices);
 }
 
 extern "system" fn native_retrieve_attributes(
-    _env: JNIEnv<'_>,
+    env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    _ptr: jlong,
-    _xml: jlong,
-    _attrs: JIntArray<'_>,
-    _out_values: JIntArray<'_>,
-    _out_indices: JIntArray<'_>,
+    ptr: jlong,
+    xml: jlong,
+    attrs: JIntArray<'_>,
+    out_values: JIntArray<'_>,
+    out_indices: JIntArray<'_>,
 ) {
+    if ptr == 0 || xml == 0 || attrs.is_null() || out_values.is_null() || out_indices.is_null() {
+        return;
+    }
+    let n = env.get_array_length(&attrs).unwrap_or(0).max(0) as usize;
+    let mut attr_ids = vec![0i32; n];
+    if n > 0 && env.get_int_array_region(&attrs, 0, &mut attr_ids).is_err() {
+        return;
+    }
+    let attr_u32: Vec<u32> = attr_ids.into_iter().map(|v| v as u32).collect();
+    let val_len = env.get_array_length(&out_values).unwrap_or(0).max(0) as usize;
+    let idx_len = env.get_array_length(&out_indices).unwrap_or(0).max(0) as usize;
+    if val_len < n * style::STYLE_NUM_ENTRIES || idx_len < 1 {
+        return;
+    }
+    let mut values = vec![0i32; val_len];
+    let mut indices = vec![0i32; idx_len];
+    let mut scratch = style::Scratch::default();
+
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    let Some(xml_state) = (unsafe { xml_jni::state(xml) }) else {
+        return;
+    };
+    let xml_attrs = xml_state.attrs();
+    let _ = with_tables(assets, |tables| {
+        style::retrieve_attributes(
+            tables,
+            xml_attrs,
+            &attr_u32,
+            &mut values,
+            &mut indices,
+            &mut scratch,
+        );
+    });
+    let _ = env.set_int_array_region(&out_values, 0, &values);
+    let _ = env.set_int_array_region(&out_indices, 0, &indices);
 }
 
 extern "system" fn native_open_asset(

@@ -270,7 +270,7 @@ extern "system" fn n_submit(
     _env: JNIEnv<'_>,
     _cls: JClass<'_>,
     window: jint,
-    _picture: jlong,
+    picture: jlong,
 ) -> jboolean {
     with_bridge(|st| {
         let Some(win) = st.windows.get_mut(&window) else {
@@ -279,7 +279,11 @@ extern "system" fn n_submit(
         let (w, h) = win.client_size();
         let frame = st.submitted_frames;
         let buf = st.buffers.entry(window).or_default();
-        WinDisplayBridge::paint_surface_frame(buf, w, h, frame);
+        if let Some(pic) = unsafe { crate::graphics_jni::picture_ref(picture) } {
+            pic.rasterize_bgra(buf, w, h);
+        } else {
+            WinDisplayBridge::paint_surface_frame(buf, w, h, frame);
+        }
         let ok = win.present_bgra(buf, w, h).is_ok();
         if ok {
             st.submitted_frames = st.submitted_frames.saturating_add(1);

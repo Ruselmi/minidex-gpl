@@ -42,9 +42,16 @@ impl XmlState {
     pub fn next(&mut self) -> apk::Result<Event> {
         self.parser.next()
     }
+
+    pub(crate) fn attrs(&self) -> crate::style::XmlAttrs<'_, '_> {
+        crate::style::XmlAttrs {
+            parser: &self.parser,
+            source_resid: self.source_resid,
+        }
+    }
 }
 
-unsafe fn state<'a>(h: jlong) -> Option<&'a mut XmlState> {
+pub(crate) unsafe fn state<'a>(h: jlong) -> Option<&'a mut XmlState> {
     unsafe { (h as *mut XmlState).as_mut() }
 }
 

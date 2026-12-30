@@ -7,8 +7,11 @@
 //! - `translate <apk> [--out <jar>]`: translate all `classes*.dex` into a JVM `.jar`.
 
 mod display_jni;
+mod elf_loader;
+mod graphics_jni;
 mod packages_jni;
 mod resources;
+mod style;
 mod xml_jni;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -500,7 +503,24 @@ fn cmd_inspect(apk_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     for (abi, libs) in &native_libs {
         println!("    - {abi}: {} lib(s)", libs.len());
         for (lib, len) in libs {
-            println!("        * {lib} ({:.1} KB)", *len as f64 / 1024.0);
+            let entry_path = format!("lib/{abi}/{lib}");
+            let mut detail = format!("dll={}", elf_loader::windows_dll_name(lib));
+            if let Ok(mut entry) = archive.by_name(&entry_path) {
+                let mut bytes = Vec::with_capacity(entry.size() as usize);
+                if entry.read_to_end(&mut bytes).is_ok()
+                    && let Ok(info) = elf_loader::parse_elf64(&bytes)
+                {
+                    let arm = if info.needs_arm_translation() { "ARM-bridge" } else { "native" };
+                    detail = format!(
+                        "elf={} ({arm}), bionic={}, app={}, dll={}",
+                        info.arch_label(),
+                        info.bionic_deps.len(),
+                        info.app_deps.len(),
+                        elf_loader::windows_dll_name(lib)
+                    );
+                }
+            }
+            println!("        * {lib} ({:.1} KB) [{detail}]", *len as f64 / 1024.0);
         }
     }
     Ok(())
@@ -1063,6 +1083,7 @@ fn register_native_loader(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error
     xml_jni::register(env).map_err(|e| format!("xml_jni::register: {e} ({})", java_exc_summary(env)))?;
     packages_jni::register(env).map_err(|e| format!("packages_jni::register: {e} ({})", java_exc_summary(env)))?;
     display_jni::register(env).map_err(|e| format!("display_jni::register: {e} ({})", java_exc_summary(env)))?;
+    graphics_jni::register(env).map_err(|e| format!("graphics_jni::register: {e} ({})", java_exc_summary(env)))?;
     Ok(())
 }
 
@@ -1074,18 +1095,38 @@ fn java_exc_summary(env: &mut JNIEnv<'_>) -> String {
     if exc.is_null() {
         return "unknown error".into();
     }
-    // Unwrap InvocationTargetException to expose the real root cause.
-    let target = env
-        .call_method(&exc, "getCause", "()Ljava/lang/Throwable;", &[])
-        .ok()
-        .and_then(|v| v.l().ok())
-        .filter(|o| !o.is_null())
-        .unwrap_or(exc.into());
-    env.call_method(&target, "toString", "()Ljava/lang/String;", &[])
+    let mut cur: JObject<'_> = exc.into();
+    for _ in 0..4 {
+        let next = env
+            .call_method(&cur, "getCause", "()Ljava/lang/Throwable;", &[])
+            .ok()
+            .and_then(|v| v.l().ok())
+            .filter(|o| !o.is_null());
+        match next {
+            Some(c) => cur = c,
+            None => break,
+        }
+    }
+    let msg = env
+        .call_method(&cur, "toString", "()Ljava/lang/String;", &[])
         .ok()
         .and_then(|v| v.l().ok())
         .and_then(|s| env.get_string(&JString::from(s)).ok().map(String::from))
-        .unwrap_or_else(|| "unknown error".into())
+        .unwrap_or_else(|| "unknown error".into());
+    if let Ok(st_arr) = env
+        .call_method(&cur, "getStackTrace", "()[Ljava/lang/StackTraceElement;", &[])
+        .and_then(|v| v.l())
+        && !st_arr.is_null()
+        && let Ok(top) = env.get_object_array_element(jni::objects::JObjectArray::from(st_arr), 0)
+        && !top.is_null()
+        && let Ok(top_s) = env
+            .call_method(&top, "toString", "()Ljava/lang/String;", &[])
+            .and_then(|v| v.l())
+        && let Ok(s) = env.get_string(&JString::from(top_s))
+    {
+        return format!("{msg} @ {}", String::from(s));
+    }
+    msg
 }
 
 fn cmd_demo_window(max_frames: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
@@ -1264,7 +1305,7 @@ fn cmd_run_jvm(
     let targets: Vec<String> = manifest.launchers.iter().take(2).cloned().collect();
     if fw_jar.is_some() {
         register_native_loader(&mut env)?;
-        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, BinderTransport, AssetManager, XmlBlock, InstalledPackages, Bridge)");
+        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, BinderTransport, AssetManager, XmlBlock, InstalledPackages, Bridge, DisplayList)");
         let prefix_data_dir = pfx.root.join("data");
         let _ = fs::create_dir_all(&prefix_data_dir);
         let pfx_data_j = env.new_string(prefix_data_dir.display().to_string())?;
@@ -1463,6 +1504,25 @@ fn cmd_run_jvm(
                                 JValue::Object(&metrics),
                             ],
                         )?;
+                        // Populate Resources.sSystem via SharedResources.loadSystem() (mirrors Launcher.java).
+                        if let Ok(sys_res) = env
+                            .call_method(&shared_res, "loadSystem", "()Landroid/content/res/Resources;", &[])
+                            .and_then(|v| v.l())
+                            && !sys_res.is_null()
+                        {
+                            let res_cls = env.find_class("android/content/res/Resources")?;
+                            if let Ok(fid) = env.get_static_field_id(
+                                &res_cls,
+                                "sSystem",
+                                "Landroid/content/res/Resources;",
+                            ) {
+                                let _ = env.set_static_field(
+                                    res_cls,
+                                    fid,
+                                    JValue::Object(&sys_res),
+                                );
+                            }
+                        }
                         let apk_j2 = env.new_string(apk_path.display().to_string())?;
                         let data_j = env.new_string(data_dir.display().to_string())?;
                         let data_file = env.new_object(

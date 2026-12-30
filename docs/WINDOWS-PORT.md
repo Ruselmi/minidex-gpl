@@ -369,8 +369,40 @@ jalur Linux:
     attach(com.aster.music.MainActivity): ATTACHED OK
   W/RemoteBroadcasts: Receiver for com.aster.music.action.TOGGLE_PLAYBACK not visible outside this process
   W/RemoteBroadcasts: Receiver for com.rushtune.MUSIC_ALARM not visible outside this process
-    onCreate(null): NEXT HOOK (android.view.InflateException: Binary XML file line #26 in android:layout/screen_title: Binary XML file line #26: You must supply a layout_width attribute.)
-  ```
+  ## Tahap 5h — selesai di branch ini (`style.rs` + `DisplayList` software rasterizer + `elf_loader.rs`)
+
+1. **`crates/droiduin-win/src/style.rs`** (port AOSP `libs/androidfw` murni Rust):
+   - Implementasi `WinTables`, `Theme` (`apply_style`, `set_to`, `get_attribute`,
+     `resolved_attribute`, `sync`), `apply_style`, `retrieve_attributes`,
+     `bag_value`, `resource_array`, dan `resolve_reference`.
+   - Disambungkan ke `resources.rs` (`nativeThemeCreate`, `nativeThemeApplyStyle`,
+     `nativeThemeCopy`, `nativeThemeGetAttribute`, `nativeThemeChangingConfigs`,
+     `nativeApplyStyle`, `nativeRetrieveAttributes`, `nativeGetResourceArray`,
+     `nativeGetResourceBagValue`).
+   - `Resources.sSystem` diisi via `SharedResources.loadSystem()`.
+   - Masalah `layout_width` pada `android:layout/screen_title` **100% terpecahkan**.
+2. **`crates/droiduin-win/src/graphics_jni.rs`**:
+   - Registrasi JNI `droiduin/graphics/DisplayList` (`nRecordPicture`,
+     `nFreePicture`, `nReplayInto`).
+   - Software rasterizer `RecordedPicture::rasterize_bgra()` terhubung langsung
+     ke `display_jni::nSubmit(window, picture)` → `win32_host::HostWindow::present_bgra`.
+3. **`crates/droiduin-win/src/elf_loader.rs`**:
+   - Parser ELF64 murni Rust (`ET_DYN`, `EM_X86_64`, `EM_AARCH64`, `PT_LOAD`,
+     `PT_DYNAMIC`, `DT_NEEDED`, `DT_SONAME`) memisahkan dependensi Bionic vs app
+     dan memetakan `.so` → `.dll`.
+   - Terintegrasi ke `droiduin-win inspect <apk>`:
+     - `libandroidx.graphics.path.so` `[elf=arm64-v8a (ARM-bridge), bionic=3, app=0, dll=androidx.graphics.path.dll]`
+     - `librushtify.so` `[elf=arm64-v8a (ARM-bridge), bionic=3, app=0, dll=rushtify.dll]`
+4. **Status build penuh `crates/droiduin` di Windows:**
+   - `cargo check -p droiduin` berhenti di `wayland-sys` (`crates/system` menarik
+     `wayland-client`/`wayland-protocols` tanpa `cfg(target_os = "linux")`).
+   - Untuk build penuh `crates/droiduin` (termasuk unit test `audio/wasapi.rs`),
+     `crates/system` perlu memisahkan/gate dependensi Wayland ke Linux.
+5. **Batas berikutnya (jujur):**
+   - `MainActivity.onCreate(null)` berhenti di `PrivateRes$Styleable.index("navigationButtonStyle")`
+     (atribut belum ada di `framework-res.apk` minimal), bukan error JNI Windows.
+   - `RecordedPicture` saat ini merasterisasi scene/layer software BGRA; replay
+     opcode Skia penuh menunggu build `crates/droiduin` / `skia-safe` Windows.
 
 ## Tahap berikutnya (urutan kerja)
 
