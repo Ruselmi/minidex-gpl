@@ -19,19 +19,26 @@ const OP_SAVE: u8 = 1;
 const OP_RESTORE: u8 = 4;
 const OP_RESTORE_TO_COUNT: u8 = 5;
 const OP_TRANSLATE: u8 = 6;
+const OP_SCALE: u8 = 7;
 const OP_CLIP_RECT: u8 = 12;
 const OP_DRAW_COLOR: u8 = 14;
 const OP_DRAW_PAINT: u8 = 15;
 const OP_DRAW_RECT: u8 = 16;
 const OP_DRAW_RRECT: u8 = 17;
+const OP_DRAW_OVAL: u8 = 18;
 const OP_DRAW_CIRCLE: u8 = 19;
 const OP_DRAW_LINE: u8 = 21;
+const OP_DRAW_POINTS: u8 = 22;
+const OP_DRAW_PATH: u8 = 23;
+const OP_DRAW_TEXT: u8 = 24;
 const OP_PAINT: u8 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CanvasState {
     tx: f32,
     ty: f32,
+    sx: f32,
+    sy: f32,
     clip: Option<[f32; 4]>,
 }
 
@@ -51,6 +58,13 @@ pub enum DrawCmd {
         h: i32,
         bgra: [u8; 4],
     },
+    FillOval {
+        l: i32,
+        t: i32,
+        r: i32,
+        b: i32,
+        bgra: [u8; 4],
+    },
     FillCircle {
         cx: i32,
         cy: i32,
@@ -64,6 +78,59 @@ pub enum DrawCmd {
         y1: i32,
         bgra: [u8; 4],
     },
+    DrawText {
+        x: i32,
+        y: i32,
+        text: String,
+        bgra: [u8; 4],
+    },
+}
+
+/// Minimal 5x7 uppercase/digit/symbol bitmap font rows (MSB = left pixel).
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x11, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
+        ' ' => [0x00; 7],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        _ => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
+    }
 }
 
 fn argb_to_bgra(argb: u32) -> [u8; 4] {
@@ -105,6 +172,8 @@ pub fn decode_display_list(bytes: &[u8]) -> Vec<DrawCmd> {
     let mut stack = vec![CanvasState {
         tx: 0.0,
         ty: 0.0,
+        sx: 1.0,
+        sy: 1.0,
         clip: None,
     }];
     let mut off = 0usize;
@@ -138,8 +207,18 @@ pub fn decode_display_list(bytes: &[u8]) -> Vec<DrawCmd> {
                 };
                 off += 8;
                 if let Some(top) = stack.last_mut() {
-                    top.tx += dx;
-                    top.ty += dy;
+                    top.tx += dx * top.sx;
+                    top.ty += dy * top.sy;
+                }
+            }
+            OP_SCALE => {
+                let (Some(sx), Some(sy)) = (read_f32(bytes, off), read_f32(bytes, off + 4)) else {
+                    break;
+                };
+                off += 8;
+                if let Some(top) = stack.last_mut() {
+                    top.sx *= sx;
+                    top.sy *= sy;
                 }
             }
             OP_CLIP_RECT => {
@@ -230,6 +309,24 @@ pub fn decode_display_list(bytes: &[u8]) -> Vec<DrawCmd> {
                     bgra: paints[arg],
                 });
             }
+            OP_DRAW_OVAL => {
+                let (Some(l), Some(t), Some(r), Some(b)) = (
+                    read_f32(bytes, off),
+                    read_f32(bytes, off + 4),
+                    read_f32(bytes, off + 8),
+                    read_f32(bytes, off + 12),
+                ) else {
+                    break;
+                };
+                off += 16;
+                cmds.push(DrawCmd::FillOval {
+                    l: (l * cur.sx + cur.tx).round() as i32,
+                    t: (t * cur.sy + cur.ty).round() as i32,
+                    r: (r * cur.sx + cur.tx).round() as i32,
+                    b: (b * cur.sy + cur.ty).round() as i32,
+                    bgra: paints[arg],
+                });
+            }
             OP_DRAW_CIRCLE => {
                 let (Some(cx), Some(cy), Some(rad)) = (
                     read_f32(bytes, off),
@@ -257,10 +354,134 @@ pub fn decode_display_list(bytes: &[u8]) -> Vec<DrawCmd> {
                 };
                 off += 16;
                 cmds.push(DrawCmd::DrawLine {
-                    x0: (x0 + cur.tx).round() as i32,
-                    y0: (y0 + cur.ty).round() as i32,
-                    x1: (x1 + cur.tx).round() as i32,
-                    y1: (y1 + cur.ty).round() as i32,
+                    x0: (x0 * cur.sx + cur.tx).round() as i32,
+                    y0: (y0 * cur.sy + cur.ty).round() as i32,
+                    x1: (x1 * cur.sx + cur.tx).round() as i32,
+                    y1: (y1 * cur.sy + cur.ty).round() as i32,
+                    bgra: paints[arg],
+                });
+            }
+            OP_DRAW_POINTS => {
+                let (Some(mode), Some(n)) = (read_u32(bytes, off), read_u32(bytes, off + 4)) else {
+                    break;
+                };
+                off += 8;
+                let n = n as usize;
+                let needed = n.saturating_mul(4);
+                if off + needed > bytes.len() {
+                    break;
+                }
+                let coords: Vec<f32> = (0..n).filter_map(|i| read_f32(bytes, off + i * 4)).collect();
+                off += needed;
+                if mode == 1 {
+                    for seg in coords.chunks_exact(4) {
+                        cmds.push(DrawCmd::DrawLine {
+                            x0: (seg[0] * cur.sx + cur.tx).round() as i32,
+                            y0: (seg[1] * cur.sy + cur.ty).round() as i32,
+                            x1: (seg[2] * cur.sx + cur.tx).round() as i32,
+                            y1: (seg[3] * cur.sy + cur.ty).round() as i32,
+                            bgra: paints[arg],
+                        });
+                    }
+                } else {
+                    for pt in coords.chunks_exact(2) {
+                        cmds.push(DrawCmd::FillRect {
+                            x: (pt[0] * cur.sx + cur.tx).round() as i32,
+                            y: (pt[1] * cur.sy + cur.ty).round() as i32,
+                            w: 1,
+                            h: 1,
+                            bgra: paints[arg],
+                        });
+                    }
+                }
+            }
+            OP_DRAW_PATH => {
+                let (Some(_fill), Some(n_verbs), Some(n_coords)) = (
+                    read_u32(bytes, off),
+                    read_u32(bytes, off + 4),
+                    read_u32(bytes, off + 8),
+                ) else {
+                    break;
+                };
+                off += 12;
+                let nv = n_verbs as usize;
+                let verbs_padded = (nv + 3) & !3;
+                let nc = n_coords as usize;
+                if off + verbs_padded + nc * 4 > bytes.len() {
+                    break;
+                }
+                let verbs = &bytes[off..off + nv];
+                off += verbs_padded;
+                let coords: Vec<f32> = (0..nc)
+                    .filter_map(|i| read_f32(bytes, off + i * 4))
+                    .collect();
+                off += nc * 4;
+                let mut ci = 0usize;
+                let mut start = (0.0f32, 0.0f32);
+                let mut pos = (0.0f32, 0.0f32);
+                for &v in verbs {
+                    match v {
+                        0 if ci + 2 <= coords.len() => {
+                            start = (coords[ci], coords[ci + 1]);
+                            pos = start;
+                            ci += 2;
+                        }
+                        1 if ci + 2 <= coords.len() => {
+                            let next = (coords[ci], coords[ci + 1]);
+                            cmds.push(DrawCmd::DrawLine {
+                                x0: (pos.0 * cur.sx + cur.tx).round() as i32,
+                                y0: (pos.1 * cur.sy + cur.ty).round() as i32,
+                                x1: (next.0 * cur.sx + cur.tx).round() as i32,
+                                y1: (next.1 * cur.sy + cur.ty).round() as i32,
+                                bgra: paints[arg],
+                            });
+                            pos = next;
+                            ci += 2;
+                        }
+                        2 => ci += 4,
+                        3 => ci += 5,
+                        4 => ci += 6,
+                        5 => {
+                            cmds.push(DrawCmd::DrawLine {
+                                x0: (pos.0 * cur.sx + cur.tx).round() as i32,
+                                y0: (pos.1 * cur.sy + cur.ty).round() as i32,
+                                x1: (start.0 * cur.sx + cur.tx).round() as i32,
+                                y1: (start.1 * cur.sy + cur.ty).round() as i32,
+                                bgra: paints[arg],
+                            });
+                            pos = start;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            OP_DRAW_TEXT => {
+                let (Some(x), Some(y), Some(_bidi), Some(n)) = (
+                    read_f32(bytes, off),
+                    read_f32(bytes, off + 4),
+                    read_u32(bytes, off + 8),
+                    read_u32(bytes, off + 12),
+                ) else {
+                    break;
+                };
+                off += 16;
+                let n = n as usize;
+                let padded = (n.saturating_mul(2) + 3) & !3;
+                if off + padded > bytes.len() {
+                    break;
+                }
+                let units: Vec<u16> = (0..n)
+                    .filter_map(|i| {
+                        let base = off + i * 2;
+                        Some(u16::from_le_bytes([bytes[base], bytes[base + 1]]))
+                    })
+                    .collect();
+                off += padded;
+                let text = String::from_utf16_lossy(&units);
+                cmds.push(DrawCmd::DrawText {
+                    x: (x * cur.sx + cur.tx).round() as i32,
+                    y: (y * cur.sy + cur.ty).round() as i32,
+                    text,
                     bgra: paints[arg],
                 });
             }
@@ -367,6 +588,27 @@ impl RecordedPicture {
                         }
                     }
                 }
+                DrawCmd::FillOval { l, t, r, b, bgra } => {
+                    let cx = (l + r) as f32 * 0.5;
+                    let cy = (t + b) as f32 * 0.5;
+                    let rx = ((r - l).abs() as f32 * 0.5).max(0.5);
+                    let ry = ((b - t).abs() as f32 * 0.5).max(0.5);
+                    let x0 = l.min(r).max(0);
+                    let y0 = t.min(b).max(0);
+                    let x1 = l.max(r).min(w as i32 - 1);
+                    let y1 = t.max(b).min(h as i32 - 1);
+                    for py in y0..=y1 {
+                        let ny = (py as f32 - cy) / ry;
+                        let row_off = (py as usize) * (w as usize) * 4;
+                        for px in x0..=x1 {
+                            let nx = (px as f32 - cx) / rx;
+                            if nx * nx + ny * ny <= 1.0 {
+                                let idx = row_off + (px as usize) * 4;
+                                blend_pixel(&mut dst[idx..idx + 4], bgra);
+                            }
+                        }
+                    }
+                }
                 DrawCmd::FillCircle {
                     cx,
                     cy,
@@ -420,6 +662,35 @@ impl RecordedPicture {
                             err += dx;
                             y += sy;
                         }
+                    }
+                }
+                DrawCmd::DrawText {
+                    x,
+                    y,
+                    ref text,
+                    bgra,
+                } => {
+                    let mut pen_x = x;
+                    let top_y = y - 6;
+                    for ch in text.chars() {
+                        let rows = glyph_5x7(ch);
+                        for (ry, bits) in rows.iter().enumerate() {
+                            let py = top_y + ry as i32;
+                            if py < 0 || py >= h as i32 {
+                                continue;
+                            }
+                            for rx in 0..5 {
+                                if (bits & (1 << (4 - rx))) != 0 {
+                                    let px = pen_x + rx;
+                                    if px >= 0 && px < w as i32 {
+                                        let idx =
+                                            ((py as usize) * (w as usize) + (px as usize)) * 4;
+                                        blend_pixel(&mut dst[idx..idx + 4], bgra);
+                                    }
+                                }
+                            }
+                        }
+                        pen_x += 6;
                     }
                 }
             }
@@ -593,5 +864,63 @@ mod tests {
         // (12,12) = red rect #FFFF0000 -> BGRA [0x00, 0x00, 0xFF, 0xFF]
         let idx = (12 * 32 + 12) * 4;
         assert_eq!(&buf[idx..idx + 4], &[0x00, 0x00, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn decodes_and_rasterizes_text_oval_and_path() {
+        let mut stream = Vec::new();
+        // Clear black
+        push_u32(&mut stream, OP_DRAW_COLOR as u32);
+        push_u32(&mut stream, 0xFF00_0000);
+        push_u32(&mut stream, 0);
+        // PAINT slot 0 = white
+        push_u32(&mut stream, OP_PAINT as u32);
+        push_u32(&mut stream, 0xFFFF_FFFF);
+        for _ in 0..14 {
+            push_u32(&mut stream, 0);
+        }
+        // DRAW_OVAL (2, 2, 10, 10)
+        push_u32(&mut stream, OP_DRAW_OVAL as u32);
+        for v in [2.0f32, 2.0, 10.0, 10.0] {
+            push_f32(&mut stream, v);
+        }
+        // DRAW_TEXT "HI" at (12, 10)
+        push_u32(&mut stream, OP_DRAW_TEXT as u32);
+        push_f32(&mut stream, 12.0);
+        push_f32(&mut stream, 10.0);
+        push_u32(&mut stream, 2); // bidi
+        push_u32(&mut stream, 2); // len
+        stream.extend_from_slice(&(b'H' as u16).to_le_bytes());
+        stream.extend_from_slice(&(b'I' as u16).to_le_bytes());
+        // DRAW_PATH: MOVE(0, 20), LINE(15, 20), CLOSE
+        push_u32(&mut stream, OP_DRAW_PATH as u32);
+        push_u32(&mut stream, 0); // fillType
+        push_u32(&mut stream, 3); // nVerbs
+        push_u32(&mut stream, 4); // nCoords
+        stream.extend_from_slice(&[0u8, 1u8, 5u8, 0u8]); // padded to 4
+        for v in [0.0f32, 20.0, 15.0, 20.0] {
+            push_f32(&mut stream, v);
+        }
+
+        let cmds = decode_display_list(&stream);
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::FillOval { .. })));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::DrawText { text, .. } if text == "HI")));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::DrawLine { y0: 20, y1: 20, .. })));
+
+        let pic = RecordedPicture {
+            width: 32,
+            height: 32,
+            list_count: 1,
+            commands: cmds,
+        };
+        let mut buf = Vec::new();
+        pic.rasterize_bgra(&mut buf, 32, 32);
+        let oval_center = (6 * 32 + 6) * 4;
+        assert_eq!(&buf[oval_center..oval_center + 4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+        let path_px = (20 * 32 + 8) * 4;
+        assert_eq!(&buf[path_px..path_px + 4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+        // Text 'H' top-left pixel at (12, 4)
+        let text_px = (4 * 32 + 12) * 4;
+        assert_eq!(&buf[text_px..text_px + 4], &[0xFF, 0xFF, 0xFF, 0xFF]);
     }
 }

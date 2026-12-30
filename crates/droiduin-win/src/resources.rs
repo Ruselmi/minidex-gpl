@@ -278,6 +278,12 @@ extern "system" fn native_get_resource_name(
     }
 }
 
+fn private_attr(name: &str) -> Option<String> {
+    let (package, rest) = name.strip_prefix('@').unwrap_or(name).split_once(':')?;
+    let entry = rest.strip_prefix("attr/")?;
+    Some(format!("{package}:^attr-private/{entry}"))
+}
+
 extern "system" fn native_get_identifier(
     mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
@@ -292,9 +298,12 @@ extern "system" fn native_get_identifier(
     };
     let name: String = name.into();
     let assets = unsafe { &*(ptr as usize as *const WinAssets) };
-    with_table(assets, |table| table.find(&name).ok().flatten())
-        .flatten()
-        .unwrap_or(0) as jint
+    with_table(assets, |table| {
+        let find = |n: &str| table.find(n).ok().flatten();
+        find(&name).or_else(|| find(&private_attr(&name)?))
+    })
+    .flatten()
+    .unwrap_or(0) as jint
 }
 
 extern "system" fn native_get_resource_array(

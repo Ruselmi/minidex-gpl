@@ -369,7 +369,30 @@ jalur Linux:
     attach(com.aster.music.MainActivity): ATTACHED OK
   W/RemoteBroadcasts: Receiver for com.aster.music.action.TOGGLE_PLAYBACK not visible outside this process
   W/RemoteBroadcasts: Receiver for com.rushtune.MUSIC_ALARM not visible outside this process
-  ## Tahap 5i — selesai di branch ini (Clipboard JNI + Op.java decoder + `winmm` + `AppContainer` + Bionic→UCRT shim)
+  ## Tahap 5j — selesai di branch ini (`^attr-private` + `AppContainer` spawn + `DisplayList` text/oval/path)
+
+1. **`crates/droiduin-win/src/resources.rs`**:
+   - Tambah fallback `private_attr()` (`package:^attr-private/entry`) pada
+     `nativeGetIdentifier`, persis seperti `natives/resources/mod.rs`.
+   - **`navigationButtonStyle` 100% terpecahkan**; `MainActivity.onCreate(null)`
+     lolos seluruh `PrivateRes$Styleable` / `Toolbar` / `AppCompat` dan maju ke
+     `NinePatchDrawable.inflate` (`nativeDecodeImage` berikutnya).
+2. **`crates/platform/src/windows.rs` & `lib.rs`**:
+   - `AppContainerProfile::spawn_and_wait(&self, command_line)` memakai
+     `STARTUPINFOEXW` + `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` +
+     `CreateProcessW` (`EXTENDED_STARTUPINFO_PRESENT`).
+   - Teruji live di Windows: `cmd.exe /C exit 0` berjalan di dalam
+     `AppContainer` dan mengembalikan exit code **`0`**.
+3. **`crates/droiduin-win/src/graphics_jni.rs`**:
+   - Tambah opcode `OP_SCALE`, `OP_DRAW_OVAL`, `OP_DRAW_POINTS`,
+     `OP_DRAW_PATH` (`MOVE`/`LINE`/`CLOSE`), dan `OP_DRAW_TEXT` dengan font
+     bitmap 5×7 ASCII bawaan teruji ke buffer BGRA.
+4. **Verifikasi akhir:**
+   - `cargo test` 8 crate: **`366 passed, 0 failed, 3 ignored`**.
+   - Bundel portabel: `target/dist/droiduin-windows-x86_64.zip` (**`74.66 MB`**).
+   - `demo-window --frames 10`: `opened hwnd=0x140F36 dpi=1.25x` → `presented 10 frame(s), exiting OK`.
+
+## Tahap 5i — selesai di branch ini (Clipboard JNI + Op.java decoder + `winmm` + `AppContainer` + Bionic→UCRT shim)
 
 1. **Layer 4 — Display (`Clipboard` JNI + `Op.java` binary decoder):**
    - `crates/droiduin-win/src/display_jni.rs`: registrasi 4 native method

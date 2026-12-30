@@ -173,6 +173,10 @@ pub mod sandbox {
             super::imp::appcontainer_create_or_open(name, display_name, description)
         }
 
+        pub fn spawn_and_wait(&self, command_line: &str) -> io::Result<u32> {
+            super::imp::appcontainer_spawn_and_wait(&self.name, command_line)
+        }
+
         pub fn delete(name: &str) -> io::Result<()> {
             super::imp::appcontainer_delete(name)
         }
@@ -259,6 +263,10 @@ mod tests {
         )
         .expect("CreateAppContainerProfile should succeed on Windows");
         assert!(profile.sid.starts_with("S-1-15-2-"), "sid={}", profile.sid);
+        let code = profile
+            .spawn_and_wait("cmd.exe /C exit 0")
+            .expect("AppContainer spawn_and_wait should succeed");
+        assert_eq!(code, 0);
         sandbox::AppContainerProfile::delete(&name)
             .expect("DeleteAppContainerProfile should succeed");
     }

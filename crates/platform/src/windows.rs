@@ -358,3 +358,178 @@ pub fn appcontainer_delete(name: &str) -> io::Result<()> {
         )))
     }
 }
+
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+const WAIT_TIMEOUT_MS: u32 = 10_000;
+
+#[repr(C)]
+struct SecurityCapabilities {
+    app_container_sid: Handle,
+    capabilities: *mut c_void,
+    capability_count: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct StartupInfoW {
+    cb: u32,
+    lp_reserved: *mut u16,
+    lp_desktop: *mut u16,
+    lp_title: *mut u16,
+    dw_x: u32,
+    dw_y: u32,
+    dw_x_size: u32,
+    dw_y_size: u32,
+    dw_x_count_chars: u32,
+    dw_y_count_chars: u32,
+    dw_fill_attribute: u32,
+    dw_flags: u32,
+    w_show_window: u16,
+    cb_reserved2: u16,
+    lp_reserved2: *mut u8,
+    h_std_input: Handle,
+    h_std_output: Handle,
+    h_std_error: Handle,
+}
+
+#[repr(C)]
+struct StartupInfoExW {
+    startup_info: StartupInfoW,
+    lp_attribute_list: *mut c_void,
+}
+
+#[repr(C)]
+struct ProcessInformation {
+    h_process: Handle,
+    h_thread: Handle,
+    dw_process_id: u32,
+    dw_thread_id: u32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn InitializeProcThreadAttributeList(
+        lp_attribute_list: *mut c_void,
+        dw_attribute_count: u32,
+        dw_flags: u32,
+        lp_size: *mut usize,
+    ) -> i32;
+    fn UpdateProcThreadAttribute(
+        lp_attribute_list: *mut c_void,
+        dw_flags: u32,
+        attribute: usize,
+        lp_value: *mut c_void,
+        cb_size: usize,
+        lp_previous_value: *mut c_void,
+        lp_return_size: *mut usize,
+    ) -> i32;
+    fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+    fn CreateProcessW(
+        lp_application_name: *const u16,
+        lp_command_line: *mut u16,
+        lp_process_attributes: *const c_void,
+        lp_thread_attributes: *const c_void,
+        b_inherit_handles: i32,
+        dw_creation_flags: u32,
+        lp_environment: *const c_void,
+        lp_current_directory: *const u16,
+        lp_startup_info: *mut StartupInfoW,
+        lp_process_information: *mut ProcessInformation,
+    ) -> i32;
+    fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+}
+
+pub fn appcontainer_spawn_and_wait(profile_name: &str, command_line: &str) -> io::Result<u32> {
+    let w_name = to_wide(profile_name);
+    let mut sid: Handle = null_mut();
+    let hr = unsafe { DeriveAppContainerSidFromAppContainerName(w_name.as_ptr(), &mut sid) };
+    if hr != 0 || sid.is_null() {
+        return Err(io::Error::other(format!(
+            "DeriveAppContainerSidFromAppContainerName failed: 0x{:08x}",
+            hr as u32
+        )));
+    }
+
+    let mut caps = SecurityCapabilities {
+        app_container_sid: sid,
+        capabilities: null_mut(),
+        capability_count: 0,
+        reserved: 0,
+    };
+
+    let mut attr_size: usize = 0;
+    unsafe {
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_size);
+    }
+    let mut attr_buf = vec![0u8; attr_size.max(8)];
+    let attr_list = attr_buf.as_mut_ptr().cast::<c_void>();
+    if unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) } == 0 {
+        let err = io::Error::last_os_error();
+        unsafe { FreeSid(sid) };
+        return Err(err);
+    }
+
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+            (&mut caps as *mut SecurityCapabilities).cast(),
+            size_of::<SecurityCapabilities>(),
+            null_mut(),
+            null_mut(),
+        )
+    } == 0
+    {
+        let err = io::Error::last_os_error();
+        unsafe {
+            DeleteProcThreadAttributeList(attr_list);
+            FreeSid(sid);
+        }
+        return Err(err);
+    }
+
+    let mut si: StartupInfoExW = unsafe { std::mem::zeroed() };
+    si.startup_info.cb = size_of::<StartupInfoExW>() as u32;
+    si.lp_attribute_list = attr_list;
+    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+    let mut cmd_w = to_wide(command_line);
+
+    let ok = unsafe {
+        CreateProcessW(
+            null(),
+            cmd_w.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            EXTENDED_STARTUPINFO_PRESENT,
+            null(),
+            null(),
+            &mut si.startup_info,
+            &mut pi,
+        )
+    };
+    let create_err = io::Error::last_os_error();
+    unsafe {
+        DeleteProcThreadAttributeList(attr_list);
+        FreeSid(sid);
+    }
+    if ok == 0 {
+        return Err(create_err);
+    }
+
+    unsafe { WaitForSingleObject(pi.h_process, WAIT_TIMEOUT_MS) };
+    let mut exit_code: u32 = u32::MAX;
+    let got_code = unsafe { GetExitCodeProcess(pi.h_process, &mut exit_code) };
+    let code_err = io::Error::last_os_error();
+    unsafe {
+        CloseHandle(pi.h_thread);
+        CloseHandle(pi.h_process);
+    }
+    if got_code != 0 {
+        Ok(exit_code)
+    } else {
+        Err(code_err)
+    }
+}
