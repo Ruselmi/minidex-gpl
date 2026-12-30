@@ -121,6 +121,17 @@ jobs:
           truncate -s 64M metadata.img
           mkfs.ext4 -q -L metadata metadata.img
           truncate -s 1M misc.img
+          # vbmeta Cuttlefish flags=0 menegakkan verity/verification;
+          # hash partisi hasil strip tidak cocok -> init reboot ke
+          # bootloader (log run 52736263488). Set flags=3
+          # (HASHTREE_DISABLED|VERIFICATION_DISABLED) di offset 120 BE.
+          python3 - <<'PY'
+          import struct
+          with open('cf/vbmeta.img','r+b') as f:
+              h=f.read(256); assert h[:4]==b'AVB0'
+              f.seek(120); f.write(struct.pack('>I',3))
+          print('vbmeta flags -> 3')
+          PY
           SUPER_MB=$(( ($(stat -c%s super-slim.img) + 1048575) / 1048576 ))
           # Partisi yang ditunggu first_stage_init (log run 52735190063:
           # boot_a, init_boot_a, vbmeta_system_a, vbmeta_system_dlkm_a,
