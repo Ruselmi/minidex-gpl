@@ -32,7 +32,7 @@ enum Command {
     Doctor,
     Inspect { apk: PathBuf },
     Translate { apk: PathBuf, out: Option<PathBuf> },
-    RunJvm { apk: PathBuf },
+    RunJvm { apk: PathBuf, lib_dir: Option<PathBuf> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,9 +83,14 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         }),
         [cmd, apk] if cmd == "run-jvm" => Ok(Command::RunJvm {
             apk: PathBuf::from(apk),
+            lib_dir: None,
+        }),
+        [cmd, apk, flag, dir] if cmd == "run-jvm" && flag == "--lib-dir" => Ok(Command::RunJvm {
+            apk: PathBuf::from(apk),
+            lib_dir: Some(PathBuf::from(dir)),
         }),
         _ => Err(
-            "usage: droiduin-win <doctor | inspect <apk> | translate <apk> [--out <jar>] | run-jvm <apk>>"
+            "usage: droiduin-win <doctor | inspect <apk> | translate <apk> [--out <jar>] | run-jvm <apk> [--lib-dir <dir>]>"
                 .to_owned(),
         ),
     }
@@ -118,7 +123,7 @@ fn main() {
         Command::Doctor => cmd_doctor(),
         Command::Inspect { apk } => cmd_inspect(&apk),
         Command::Translate { apk, out } => cmd_translate(&apk, out.as_deref()).map(|_| ()),
-        Command::RunJvm { apk } => cmd_run_jvm(&apk),
+        Command::RunJvm { apk, lib_dir } => cmd_run_jvm(&apk, lib_dir.as_deref()),
     };
     if let Err(err) = result {
         eprintln!("error: {err}");
@@ -194,6 +199,7 @@ fn parse_manifest(bytes: &[u8]) -> Result<ManifestSummary, Box<dyn std::error::E
     let mut parser = XmlParser::new(bytes)?;
     let mut out = ManifestSummary::default();
     let mut current_activity: Option<String> = None;
+    let mut current_target: Option<String> = None;
     let mut has_main = false;
     let mut has_launcher = false;
 
@@ -245,11 +251,13 @@ fn parse_manifest(bytes: &[u8]) -> Result<ManifestSummary, Box<dyn std::error::E
                     }
                     "activity" | "activity-alias" => {
                         current_activity = None;
+                        current_target = None;
                         for i in 0..count {
                             let Some(attr) = parser.attribute(i) else { continue };
-                            if attr.name()? == "name" {
-                                current_activity = attr_string(&parser, i);
-                                break;
+                            match attr.name()?.to_string().as_str() {
+                                "name" => current_activity = attr_string(&parser, i),
+                                "targetActivity" => current_target = attr_string(&parser, i),
+                                _ => {}
                             }
                         }
                         has_main = false;
@@ -286,13 +294,16 @@ fn parse_manifest(bytes: &[u8]) -> Result<ManifestSummary, Box<dyn std::error::E
                     .map(|s| s.to_string())
                     .unwrap_or_default();
                 if tag == "activity" || tag == "activity-alias" {
-                    if has_main
-                        && has_launcher
-                        && let Some(act) = current_activity.take()
-                    {
-                        out.launchers.push(act);
+                    if has_main && has_launcher {
+                        if let Some(raw) = current_target.take().or_else(|| current_activity.take()) {
+                            let resolved = expand_class_name(&out.package, &raw);
+                            if !out.launchers.contains(&resolved) {
+                                out.launchers.push(resolved);
+                            }
+                        }
                     }
                     current_activity = None;
+                    current_target = None;
                     has_main = false;
                     has_launcher = false;
                 }
@@ -302,6 +313,16 @@ fn parse_manifest(bytes: &[u8]) -> Result<ManifestSummary, Box<dyn std::error::E
         }
     }
     Ok(out)
+}
+
+fn expand_class_name(package: &str, name: &str) -> String {
+    if name.starts_with('.') {
+        format!("{package}{name}")
+    } else if !name.contains('.') && !package.is_empty() {
+        format!("{package}.{name}")
+    } else {
+        name.to_owned()
+    }
 }
 
 fn read_manifest_from_zip(
@@ -500,12 +521,37 @@ fn cmd_translate(
     Ok(out_path)
 }
 
-fn find_java_home() -> Option<PathBuf> {
-    if let Some(home) = env::var_os("JAVA_HOME").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(home);
-        if p.join(platform::jvm_library_relpath()).is_file() {
+fn resolve_jdk_candidate(candidate: &Path) -> Option<PathBuf> {
+    if candidate.join(platform::jvm_library_relpath()).is_file() {
+        return Some(candidate.to_owned());
+    }
+    let entries = fs::read_dir(candidate).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() && p.join(platform::jvm_library_relpath()).is_file() {
             return Some(p);
         }
+    }
+    None
+}
+
+fn find_java_home() -> Option<PathBuf> {
+    if let Some(home) = env::var_os("DROIDUIN_JAVA_HOME").filter(|v| !v.is_empty())
+        && let Some(found) = resolve_jdk_candidate(Path::new(&home))
+    {
+        return Some(found);
+    }
+    if let Ok(pfx) = prefix::Prefix::from_env() {
+        for sub in ["jdk25", "jdk21"] {
+            if let Some(found) = resolve_jdk_candidate(&pfx.root.join(sub)) {
+                return Some(found);
+            }
+        }
+    }
+    if let Some(home) = env::var_os("JAVA_HOME").filter(|v| !v.is_empty())
+        && let Some(found) = resolve_jdk_candidate(Path::new(&home))
+    {
+        return Some(found);
     }
     let java = find_java_on_path()?;
     let home = java.parent()?.parent()?.to_owned();
@@ -514,8 +560,17 @@ fn find_java_home() -> Option<PathBuf> {
         .then_some(home)
 }
 
+fn find_framework_jar(pfx: &prefix::Prefix) -> Option<PathBuf> {
+    let installed = pfx.system_framework().join("framework.jar");
+    if installed.is_file() {
+        return Some(installed);
+    }
+    let local = PathBuf::from("target/framework/framework.jar");
+    local.is_file().then_some(local)
+}
+
 #[cfg(windows)]
-fn prepare_jvm_dll_search_path(java_home: &Path) {
+fn prepare_jvm_dll_search_path(java_home: &Path, lib_dir: Option<&Path>) {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetDllDirectoryW(path: *const u16) -> i32;
@@ -526,7 +581,12 @@ fn prepare_jvm_dll_search_path(java_home: &Path) {
         SetDllDirectoryW(wide.as_ptr());
     }
     let current = env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![bin.join("server"), bin];
+    let mut paths = Vec::new();
+    if let Some(dir) = lib_dir {
+        paths.push(dir.to_owned());
+    }
+    paths.push(bin.join("server"));
+    paths.push(bin);
     paths.extend(env::split_paths(&current));
     if let Ok(joined) = env::join_paths(paths) {
         unsafe { env::set_var("PATH", joined) };
@@ -534,9 +594,9 @@ fn prepare_jvm_dll_search_path(java_home: &Path) {
 }
 
 #[cfg(not(windows))]
-fn prepare_jvm_dll_search_path(_java_home: &Path) {}
+fn prepare_jvm_dll_search_path(_java_home: &Path, _lib_dir: Option<&Path>) {}
 
-fn cmd_run_jvm(apk_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_run_jvm(apk_path: &Path, lib_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
     let java_home =
         find_java_home().ok_or("no JDK found: set JAVA_HOME or put java on PATH")?;
     let jvm_lib = java_home.join(platform::jvm_library_relpath());
@@ -560,17 +620,29 @@ fn cmd_run_jvm(apk_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("[run-jvm] loading JVM library: {}", jvm_lib.display());
-    prepare_jvm_dll_search_path(&java_home);
+    prepare_jvm_dll_search_path(&java_home, lib_dir);
     let lib: &'static libloading::Library =
         Box::leak(Box::new(unsafe { libloading::Library::new(&jvm_lib) }?));
     let create: libloading::Symbol<CreateJavaVm> =
         unsafe { lib.get(b"JNI_CreateJavaVM\0")? };
 
-    let cp_opt = CString::new(format!("-Djava.class.path={}", jar_path.display()))?;
-    let mut jvm_opts = [JavaVMOption {
-        optionString: cp_opt.as_ptr() as *mut _,
-        extraInfo: ptr::null_mut(),
-    }];
+    let fw_jar = find_framework_jar(&pfx);
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let classpath = match &fw_jar {
+        Some(fw) => format!("{}{sep}{}", fw.display(), jar_path.display()),
+        None => jar_path.display().to_string(),
+    };
+    let mut opt_strings = vec![CString::new(format!("-Djava.class.path={classpath}"))?];
+    if let Some(dir) = lib_dir {
+        opt_strings.push(CString::new(format!("-Djava.library.path={}", dir.display()))?);
+    }
+    let mut jvm_opts: Vec<JavaVMOption> = opt_strings
+        .iter()
+        .map(|s| JavaVMOption {
+            optionString: s.as_ptr() as *mut _,
+            extraInfo: ptr::null_mut(),
+        })
+        .collect();
     let mut vm_args = JavaVMInitArgs {
         version: JNI_VERSION_1_6,
         nOptions: jvm_opts.len() as jint,
@@ -618,7 +690,18 @@ fn cmd_run_jvm(apk_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     println!("  java.version: {}", get_prop(&mut env, "java.version"));
     println!("  java.vm.name: {}", get_prop(&mut env, "java.vm.name"));
     println!("  package:      {}", manifest.package);
-    println!("  classpath:    {}", jar_path.display());
+    println!(
+        "  framework:    {}",
+        fw_jar
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(missing)".into())
+    );
+    println!("  classpath:    {classpath}");
+    println!("  java.lib.path: {}", get_prop(&mut env, "java.library.path"));
+    if let Some(dir) = lib_dir {
+        println!("  lib_dir:      {}", dir.display());
+    }
 
     let targets: Vec<String> = manifest
         .launchers
@@ -681,7 +764,15 @@ mod tests {
         assert_eq!(
             parse_args(&s(&["run-jvm", "a.apk"])).unwrap(),
             Command::RunJvm {
-                apk: PathBuf::from("a.apk")
+                apk: PathBuf::from("a.apk"),
+                lib_dir: None
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["run-jvm", "a.apk", "--lib-dir", "libs"])).unwrap(),
+            Command::RunJvm {
+                apk: PathBuf::from("a.apk"),
+                lib_dir: Some(PathBuf::from("libs"))
             }
         );
         assert!(parse_args(&s(&[])).is_err());
@@ -706,5 +797,21 @@ mod tests {
         assert!(is_dex_entry("classes2.dex"));
         assert!(!is_dex_entry("assets/classes.dex"));
         assert!(!is_dex_entry("AndroidManifest.xml"));
+    }
+
+    #[test]
+    fn expands_relative_class_names() {
+        assert_eq!(
+            expand_class_name("com.rushtune.musik", ".MainActivity"),
+            "com.rushtune.musik.MainActivity"
+        );
+        assert_eq!(
+            expand_class_name("com.rushtune.musik", "MainActivity"),
+            "com.rushtune.musik.MainActivity"
+        );
+        assert_eq!(
+            expand_class_name("com.rushtune.musik", "com.aster.music.MainActivity"),
+            "com.aster.music.MainActivity"
+        );
     }
 }

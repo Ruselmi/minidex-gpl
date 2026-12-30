@@ -143,6 +143,31 @@ jalur Linux:
     - Class launcher alias (`LauncherGold`, `LauncherViolet`) terdeteksi
       membutuhkan `framework.jar` (JDK 25 + stub AOSP API 35) untuk eksekusi UI.
 
+## Tahap 4 — selesai di branch ini (`framework.jar` CI + JDK 21 + Skia Win32)
+
+1. **`.github/workflows/build-framework.yml`**:
+   - Build otomatis `framework.jar` (AOSP `android-15.0.0_r36` API 35 + framework
+     Droiduin, bytecode Java 21) di GitHub Actions (**1m 19s**).
+   - Release: `v0.4.8-droiduin-framework` (`framework.jar` **9.21 MB**, SHA-256
+     terverifikasi `f4704288b6023e90b135ee325980dc8417bec88256765a7701a65e1f6789e630`).
+2. **`scripts/fast-download-jdk21.mjs`**:
+   - Unduhan paralel 8 koneksi `microsoft-jdk-21.0.13.1-windows-x64.zip`
+     (**192.70 MB** dalam `347.6s`, `0.55 MB/s`) ke `%LOCALAPPDATA%\Droiduin\jdk21`.
+3. **`droiduin-win` (`--lib-dir` + resolve `<activity-alias targetActivity>`)**:
+   - Auto-detect `DROIDUIN_JAVA_HOME`, `<prefix>\jdk25`, `<prefix>\jdk21`, `JAVA_HOME`, `PATH`.
+   - Opsi `--lib-dir <dir>` meneruskan `-Djava.library.path=<dir>` dan prepend ke `PATH`.
+   - Terverifikasi pada `rushtune-arm64-v8a-signed-release.apk`:
+     - `launchers: com.aster.music.MainActivity`
+     - `java.version: 21.0.13.1` (`OpenJDK 64-Bit Server VM`)
+     - `java.lib.path: D:\cargo\target\release`
+     - `MainActivity.<clinit>` berjalan, memanggil `android.util.Log.w("RushTune", ...)`
+     - `find_class(com/aster/music/MainActivity): LOADED`
+     - Catatan: `AppClassLoader` masih melaporkan `couldn't find "rushtify.dll"`
+       (perlu hook/loader `System.loadLibrary` Droiduin di tahap berikutnya).
+4. **`crates/droiduin/src/display/win32.rs`**:
+   - Ditambahkan buffer raster `BGRA8888` + `draw_frame()` dan `present_picture()`
+     memakai `skia_safe::surfaces::wrap_pixels` → `win32_host::HostWindow::present_bgra`.
+
 ## Tahap berikutnya (urutan kerja)
 
 1. **Lapisan `platform`** di crate utama: pisahkan IPC (named pipe),

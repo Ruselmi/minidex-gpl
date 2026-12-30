@@ -9,6 +9,7 @@
 use std::io;
 use std::time::Instant;
 
+use skia_safe::{AlphaType, Canvas, Color, ColorType, ImageInfo, Picture, surfaces};
 use win32_host::{HostEvent, HostWindow, PointerButton, WindowConfig};
 
 use super::event::{Event, Modifiers, PointerKind, TouchKind, WindowId};
@@ -23,6 +24,7 @@ const BTN_MIDDLE: u32 = 0x112;
 pub struct Win32Window {
     id: WindowId,
     inner: HostWindow,
+    framebuffer: Vec<u8>,
     started: Instant,
     last_x: f32,
     last_y: f32,
@@ -35,6 +37,7 @@ impl Win32Window {
         Ok(Self {
             id,
             inner,
+            framebuffer: Vec::new(),
             started: Instant::now(),
             last_x: 0.0,
             last_y: 0.0,
@@ -60,6 +63,42 @@ impl Win32Window {
     /// Presents a tightly packed 32-bit BGRA framebuffer to the Win32 window.
     pub fn present_bgra(&self, pixels: &[u8], width: u32, height: u32) -> io::Result<()> {
         self.inner.present_bgra(pixels, width, height)
+    }
+
+    /// Renders a frame into the window's BGRA raster buffer using a Skia [`Canvas`] and
+    /// presents it via `win32_host::HostWindow::present_bgra`.
+    pub fn draw_frame<F>(&mut self, clear: Color, draw: F) -> io::Result<()>
+    where
+        F: FnOnce(&Canvas, u32, u32),
+    {
+        let (w, h) = self.inner.client_size();
+        let w = w.max(1);
+        let h = h.max(1);
+        let row_bytes = (w as usize) * 4;
+        let needed = row_bytes * (h as usize);
+        if self.framebuffer.len() != needed {
+            self.framebuffer.resize(needed, 0);
+        }
+        let info = ImageInfo::new(
+            (w as i32, h as i32),
+            ColorType::BGRA8888,
+            AlphaType::Premul,
+            None,
+        );
+        let mut surface = surfaces::wrap_pixels(&info, &mut self.framebuffer, row_bytes, None)
+            .ok_or_else(|| io::Error::other("failed to wrap Win32 BGRA framebuffer with Skia"))?;
+        let canvas = surface.canvas();
+        canvas.clear(clear);
+        draw(canvas, w, h);
+        drop(surface);
+        self.inner.present_bgra(&self.framebuffer, w, h)
+    }
+
+    /// Replays a recorded Skia [`Picture`] onto the window's raster surface and presents it.
+    pub fn present_picture(&mut self, picture: &Picture, clear: Color) -> io::Result<()> {
+        self.draw_frame(clear, |canvas, _, _| {
+            picture.playback(canvas);
+        })
     }
 
     /// Drains pending Win32 messages and maps them to Droiduin display [`Event`]s.
