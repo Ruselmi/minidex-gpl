@@ -186,7 +186,7 @@ jobs:
           # Partisi yang ditunggu first_stage_init (log run 52735190063:
           # boot_a, init_boot_a, vbmeta_system_a, vbmeta_system_dlkm_a,
           # vbmeta_vendor_dlkm_a tidak ditemukan -> masuk recovery).
-          truncate -s $((SUPER_MB + 4224 + 256))M disk.img
+          truncate -s $((SUPER_MB + 4224 + 260))M disk.img
           sgdisk -Z disk.img
           sgdisk \
             -n 1:0:+${SUPER_MB}M -t 1:8300 -c 1:super \
@@ -207,6 +207,7 @@ jobs:
             -n 16:0:+1M -t 16:8300 -c 16:vbmeta_system_dlkm_b \
             -n 17:0:+1M -t 17:8300 -c 17:vbmeta_vendor_dlkm_a \
             -n 18:0:+1M -t 18:8300 -c 18:vbmeta_vendor_dlkm_b \
+            -n 19:0:+1M -t 19:8300 -c 19:frp \
             disk.img
           sgdisk -p disk.img
           python3 - <<'PY'
