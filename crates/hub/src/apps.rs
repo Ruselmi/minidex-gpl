@@ -12,7 +12,8 @@
 //! An app's page says what its native code runs as (`native_code`, from what its install
 //! recorded, read with the list); an app that runs translated ARM code has an ARM badge in the
 //! list and the grid, and on its page. An app that ships a protection library has a notice on
-//! its page (`protection`).
+//! its page (`protection`). Every page has a Security section: the app's signing certificate
+//! and how its Android Keystore is kept (`trust`).
 //!
 //! Each app shows whether it runs (`running`): its Launch button reads "Launching…" until
 //! its window is up, then "Show" (a launch of a running app brings it forward); a badge on its
@@ -84,6 +85,7 @@ use crate::{
     privacy,
     running::{self, Crash, RunLog, Runs, State},
     sandbox, store_move,
+    trust::Trust,
     ui::{self, AppIcon, Card, Page, Row},
 };
 
@@ -147,6 +149,8 @@ pub struct AppsPage {
     access: settings::AccessLog,
     languages: Vec<String>,
     protection: Vec<String>,
+    /// Who signed it, and how its Android Keystore is kept.
+    trust: Option<Trust>,
     /// Whether the app whose page is open runs outside the sandbox now.
     unsandboxed: bool,
     /// Its domains and the other apps', for its Open by default section.
@@ -267,6 +271,7 @@ impl AppsPage {
             access: settings::AccessLog::default(),
             languages: Vec::new(),
             protection: Vec::new(),
+            trust: None,
             unsandboxed: false,
             links: Default::default(),
             files: Default::default(),
@@ -317,6 +322,7 @@ impl AppsPage {
             .unwrap_or_default();
         self.languages = crate::language::supported(&self.prefix.app_dir(package));
         self.read_protection(package);
+        self.read_trust();
         self.read_unsandboxed();
         self.read_links(package);
         self.files = crate::open_by_default::Files::read(package, None);
@@ -480,6 +486,7 @@ impl AppsPage {
         if let Some(package) = self.selected.clone() {
             self.read_links(&package);
             self.read_protection(&package);
+            self.read_trust();
         }
         self.refresh_runs(cx);
         cx.notify();
@@ -491,6 +498,8 @@ impl AppsPage {
             .refresh(self.packages.iter().map(|p| p.name.as_str()))
         {
             self.read_unsandboxed();
+            // A run may have written its Keystore.
+            self.read_trust();
             cx.notify();
         }
     }
@@ -631,11 +640,12 @@ impl AppsPage {
             };
             _ = this.update(cx, |p, cx| {
                 // A check of links changed the open app's domain states; a Remove its
-                // pinned shortcuts.
+                // pinned shortcuts; clearing its data deleted its Keystore.
                 if let Some(package) = p.selected.clone() {
                     p.read_links(&package);
                     p.pinned = crate::pinned_shortcuts::read(&package);
                     p.read_stores(&package, cx);
+                    p.read_trust();
                 }
                 if let Some(uses) = p.uninstalling.take()
                     && outcome == Outcome::Done
@@ -968,6 +978,11 @@ impl AppsPage {
         if !self.protection.is_empty() {
             eprintln!("hub: {package} protection: {}", self.protection.join(", "));
         }
+    }
+
+    /// Reads the open app's signer and Keystore state, for its Security section.
+    fn read_trust(&mut self) {
+        self.trust = (self.selected.as_deref()).map(|p| Trust::read(&self.prefix, p));
     }
 
     /// Whether the app whose page is open runs outside the sandbox, for its page's badge.
@@ -1495,6 +1510,7 @@ impl AppsPage {
                 .collect();
             crate::pinned_shortcuts::section(rows, cx)
         })
+        .children(self.trust.as_ref().map(|t| t.section(&p.name, cx)))
         .child(
             ui::section(
                 "Storage and data",

@@ -70,6 +70,7 @@ mod store_move;
 mod theme;
 mod title_bar;
 mod toc;
+mod trust;
 mod tts;
 mod ui;
 mod window_presets;
