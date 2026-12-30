@@ -188,6 +188,28 @@ jalur Linux:
   ```
   - `demo-window --frames 15`: `opened hwnd=0xB10BAC dpi=1.25x` → `presented 15 frame(s), exiting OK`.
 
+## Tahap 5b — selesai di branch ini (`MessageQueue` + `Looper` + `MainActivity` instansiasi)
+
+- **`crates/droiduin-win/src/main.rs`**:
+  - Backend JNI `android/os/MessageQueue` (`nativeInit`, `nativeDestroy`,
+    `nativePollOnce`, `nativeWake`, `nativeIsPolling`) berbasis Rust `Mutex` + `Condvar`.
+  - Memanggil `Looper.prepareMainLooper()`, menginstansiasi
+    `com.aster.music.MainActivity`, dan menguji `onCreate(null)` via refleksi.
+  - Opsi `--window [--frames N]` membuka jendela Win32 dengan judul paket/activity.
+- **Hasil uji nyata pada Windows x86_64:**
+  ```text
+  [run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue)
+  [run-jvm] Looper.prepareMainLooper(): OK (mainLooper=true)
+  [native] loaded DLL: D:\cargo\target\release\rushtify.dll
+  I/RushTune: Native Rust library (librushtify.so) loaded successfully
+    PathClassLoader(com.aster.music.MainActivity): LOADED & INITIALIZED
+    instantiate(com.aster.music.MainActivity): INSTANTIATED (com.aster.music.MainActivity@2471cca7)
+    onCreate(null): NEXT HOOK (java.lang.IllegalStateException: Your activity is not yet attached to the Application instance. You can't request ViewModel before onCreate call.)
+  [demo-window] opened hwnd=0x6121E dpi=1.25x
+  [demo-window] presented 20 frame(s), exiting OK
+  ```
+- **Hook berikutnya (Tahap 5c):** panggil `Activity.attach(context, application, ...)` + `ContextImpl` + `Resources` dari `framework-res.apk`/APK sebelum `onCreate(null)`.
+
 ## Tahap berikutnya (urutan kerja)
 
 1. **Lapisan `platform`** di crate utama: pisahkan IPC (named pipe),

@@ -13,7 +13,9 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use apk::{Event, Typed, XmlParser, signing};
 use dex2class::dex::Dex;
@@ -31,10 +33,22 @@ type CreateJavaVm =
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Doctor,
-    Inspect { apk: PathBuf },
-    Translate { apk: PathBuf, out: Option<PathBuf> },
-    RunJvm { apk: PathBuf, lib_dir: Option<PathBuf> },
-    DemoWindow { frames: Option<u32> },
+    Inspect {
+        apk: PathBuf,
+    },
+    Translate {
+        apk: PathBuf,
+        out: Option<PathBuf>,
+    },
+    RunJvm {
+        apk: PathBuf,
+        lib_dir: Option<PathBuf>,
+        window: bool,
+        frames: Option<u32>,
+    },
+    DemoWindow {
+        frames: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,14 +97,44 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             apk: PathBuf::from(apk),
             out: Some(PathBuf::from(out)),
         }),
-        [cmd, apk] if cmd == "run-jvm" => Ok(Command::RunJvm {
-            apk: PathBuf::from(apk),
-            lib_dir: None,
-        }),
-        [cmd, apk, flag, dir] if cmd == "run-jvm" && flag == "--lib-dir" => Ok(Command::RunJvm {
-            apk: PathBuf::from(apk),
-            lib_dir: Some(PathBuf::from(dir)),
-        }),
+        [cmd, apk, rest @ ..] if cmd == "run-jvm" => {
+            let mut lib_dir = None;
+            let mut window = false;
+            let mut frames = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--lib-dir" => {
+                        let Some(dir) = rest.get(i + 1) else {
+                            return Err("--lib-dir requires a directory".to_owned());
+                        };
+                        lib_dir = Some(PathBuf::from(dir));
+                        i += 2;
+                    }
+                    "--window" => {
+                        window = true;
+                        i += 1;
+                    }
+                    "--frames" => {
+                        let Some(n) = rest.get(i + 1) else {
+                            return Err("--frames requires a number".to_owned());
+                        };
+                        frames = Some(
+                            n.parse::<u32>()
+                                .map_err(|_| format!("invalid frame count: {n}"))?,
+                        );
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown run-jvm flag: {other}")),
+                }
+            }
+            Ok(Command::RunJvm {
+                apk: PathBuf::from(apk),
+                lib_dir,
+                window,
+                frames,
+            })
+        }
         [cmd] if cmd == "demo-window" => Ok(Command::DemoWindow { frames: None }),
         [cmd, flag, n] if cmd == "demo-window" && flag == "--frames" => {
             let frames = n
@@ -101,7 +145,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             })
         }
         _ => Err(
-            "usage: droiduin-win <doctor | inspect <apk> | translate <apk> [--out <jar>] | run-jvm <apk> [--lib-dir <dir>] | demo-window [--frames N]>"
+            "usage: droiduin-win <doctor | inspect <apk> | translate <apk> [--out <jar>] | run-jvm <apk> [--lib-dir <dir>] [--window] [--frames N] | demo-window [--frames N]>"
                 .to_owned(),
         ),
     }
@@ -134,7 +178,12 @@ fn main() {
         Command::Doctor => cmd_doctor(),
         Command::Inspect { apk } => cmd_inspect(&apk),
         Command::Translate { apk, out } => cmd_translate(&apk, out.as_deref()).map(|_| ()),
-        Command::RunJvm { apk, lib_dir } => cmd_run_jvm(&apk, lib_dir.as_deref()),
+        Command::RunJvm {
+            apk,
+            lib_dir,
+            window,
+            frames,
+        } => cmd_run_jvm(&apk, lib_dir.as_deref(), window, frames),
         Command::DemoWindow { frames } => cmd_demo_window(frames),
     };
     if let Err(err) = result {
@@ -745,6 +794,79 @@ extern "system" fn class_jar_framework_may_have(
     1
 }
 
+struct WinMessageQueue {
+    woken: Mutex<bool>,
+    cv: Condvar,
+    polling: AtomicBool,
+}
+
+extern "system" fn mq_native_init(_env: JNIEnv<'_>, _cls: JClass<'_>) -> jlong {
+    let mq = Box::new(WinMessageQueue {
+        woken: Mutex::new(false),
+        cv: Condvar::new(),
+        polling: AtomicBool::new(false),
+    });
+    Box::into_raw(mq) as usize as jlong
+}
+
+extern "system" fn mq_native_destroy(_env: JNIEnv<'_>, _cls: JClass<'_>, ptr: jlong) {
+    if ptr != 0 {
+        unsafe {
+            drop(Box::from_raw(ptr as usize as *mut WinMessageQueue));
+        }
+    }
+}
+
+extern "system" fn mq_native_poll_once(
+    _env: JNIEnv<'_>,
+    _obj: JObject<'_>,
+    ptr: jlong,
+    timeout_ms: jint,
+) {
+    if ptr == 0 || timeout_ms == 0 {
+        return;
+    }
+    let mq = unsafe { &*(ptr as usize as *const WinMessageQueue) };
+    mq.polling.store(true, Ordering::Release);
+    if let Ok(mut woken) = mq.woken.lock() {
+        if !*woken {
+            if timeout_ms < 0 {
+                drop(mq.cv.wait(woken));
+            } else {
+                let _ = mq
+                    .cv
+                    .wait_timeout(woken, Duration::from_millis(timeout_ms as u64));
+            }
+        } else {
+            *woken = false;
+        }
+    }
+    mq.polling.store(false, Ordering::Release);
+}
+
+extern "system" fn mq_native_wake(_env: JNIEnv<'_>, _cls: JClass<'_>, ptr: jlong) {
+    if ptr == 0 {
+        return;
+    }
+    let mq = unsafe { &*(ptr as usize as *const WinMessageQueue) };
+    if let Ok(mut woken) = mq.woken.lock() {
+        *woken = true;
+        mq.cv.notify_all();
+    }
+}
+
+extern "system" fn mq_native_is_polling(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    ptr: jlong,
+) -> jni::sys::jboolean {
+    if ptr == 0 {
+        return 0;
+    }
+    let mq = unsafe { &*(ptr as usize as *const WinMessageQueue) };
+    mq.polling.load(Ordering::Acquire) as jni::sys::jboolean
+}
+
 fn register_native_loader(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let cls = env.find_class("droiduin/runtime/NativeLoader")?;
     let methods = [
@@ -790,12 +912,68 @@ fn register_native_loader(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error
         },
     ];
     env.register_native_methods(cj, &cj_methods)?;
+
+    let mq = env.find_class("android/os/MessageQueue")?;
+    let mq_methods = [
+        NativeMethod {
+            name: "nativeInit".into(),
+            sig: "()J".into(),
+            fn_ptr: mq_native_init as *mut c_void,
+        },
+        NativeMethod {
+            name: "nativeDestroy".into(),
+            sig: "(J)V".into(),
+            fn_ptr: mq_native_destroy as *mut c_void,
+        },
+        NativeMethod {
+            name: "nativePollOnce".into(),
+            sig: "(JI)V".into(),
+            fn_ptr: mq_native_poll_once as *mut c_void,
+        },
+        NativeMethod {
+            name: "nativeWake".into(),
+            sig: "(J)V".into(),
+            fn_ptr: mq_native_wake as *mut c_void,
+        },
+        NativeMethod {
+            name: "nativeIsPolling".into(),
+            sig: "(J)Z".into(),
+            fn_ptr: mq_native_is_polling as *mut c_void,
+        },
+    ];
+    env.register_native_methods(mq, &mq_methods)?;
     Ok(())
 }
 
+fn java_exc_summary(env: &mut JNIEnv<'_>) -> String {
+    let Ok(exc) = env.exception_occurred() else {
+        return "unknown error".into();
+    };
+    let _ = env.exception_clear();
+    if exc.is_null() {
+        return "unknown error".into();
+    }
+    // Unwrap InvocationTargetException to expose the real root cause.
+    let target = env
+        .call_method(&exc, "getCause", "()Ljava/lang/Throwable;", &[])
+        .ok()
+        .and_then(|v| v.l().ok())
+        .filter(|o| !o.is_null())
+        .unwrap_or(exc.into());
+    env.call_method(&target, "toString", "()Ljava/lang/String;", &[])
+        .ok()
+        .and_then(|v| v.l().ok())
+        .and_then(|s| env.get_string(&JString::from(s)).ok().map(String::from))
+        .unwrap_or_else(|| "unknown error".into())
+}
+
 fn cmd_demo_window(max_frames: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
+    run_win32_window("Droiduin Windows (Win32 BGRA presenter)", max_frames)
+}
+
+fn run_win32_window(title: &str, max_frames: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
     let mut window = HostWindow::create(WindowConfig {
-        title: "Droiduin Windows (Win32 BGRA presenter)".to_owned(),
+        title: title.to_owned(),
         width: 405,
         height: 720,
     })?;
@@ -851,7 +1029,12 @@ fn cmd_demo_window(max_frames: Option<u32>) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-fn cmd_run_jvm(apk_path: &Path, lib_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_run_jvm(
+    apk_path: &Path,
+    lib_dir: Option<&Path>,
+    show_window: bool,
+    max_frames: Option<u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let java_home =
         find_java_home().ok_or("no JDK found: set JAVA_HOME or put java on PATH")?;
     let jvm_lib = java_home.join(platform::jvm_library_relpath());
@@ -960,7 +1143,26 @@ fn cmd_run_jvm(apk_path: &Path, lib_dir: Option<&Path>) -> Result<(), Box<dyn st
     let targets: Vec<String> = manifest.launchers.iter().take(2).cloned().collect();
     if fw_jar.is_some() {
         register_native_loader(&mut env)?;
-        println!("[run-jvm] registered Windows NativeLoader JNI hooks");
+        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue)");
+        match env.call_static_method("android/os/Looper", "prepareMainLooper", "()V", &[]) {
+            Ok(_) => {
+                let main_ok = env
+                    .call_static_method(
+                        "android/os/Looper",
+                        "getMainLooper",
+                        "()Landroid/os/Looper;",
+                        &[],
+                    )
+                    .ok()
+                    .and_then(|v| v.l().ok())
+                    .is_some_and(|o| !o.is_null());
+                println!("[run-jvm] Looper.prepareMainLooper(): OK (mainLooper={main_ok})");
+            }
+            Err(_) => {
+                let msg = java_exc_summary(&mut env);
+                println!("[run-jvm] Looper.prepareMainLooper(): FAILED ({msg})");
+            }
+        }
         let sys_loader = env
             .call_static_method(
                 "java/lang/ClassLoader",
@@ -1005,6 +1207,7 @@ fn cmd_run_jvm(apk_path: &Path, lib_dir: Option<&Path>) -> Result<(), Box<dyn st
                 return Err(format!("PathClassLoader.<init> failed: {e}").into());
             }
         };
+        let mut first_launcher: Option<String> = None;
         for dot_name in targets {
             let name_obj = env.new_string(&dot_name)?;
             match env.call_static_method(
@@ -1017,24 +1220,113 @@ fn cmd_run_jvm(apk_path: &Path, lib_dir: Option<&Path>) -> Result<(), Box<dyn st
                     JValue::Object(&app_loader),
                 ],
             ) {
-                Ok(_) => println!("  PathClassLoader({dot_name}): LOADED & INITIALIZED"),
-                Err(_) => {
-                    let msg = env
-                        .exception_occurred()
+                Ok(cls_val) => {
+                    println!("  PathClassLoader({dot_name}): LOADED & INITIALIZED");
+                    if first_launcher.is_none() {
+                        first_launcher = Some(dot_name.clone());
+                    }
+                    let Ok(cls_obj) = cls_val.l() else { continue };
+                    let empty_classes = env.new_object_array(0, "java/lang/Class", JObject::null())?;
+                    let empty_objs = env.new_object_array(0, "java/lang/Object", JObject::null())?;
+                    let ctor = match env.call_method(
+                        &cls_obj,
+                        "getDeclaredConstructor",
+                        "([Ljava/lang/Class;)Ljava/lang/reflect/Constructor;",
+                        &[JValue::Object(&JObject::from(empty_classes))],
+                    ) {
+                        Ok(c) => match c.l() {
+                            Ok(o) => o,
+                            Err(_) => continue,
+                        },
+                        Err(_) => {
+                            let msg = java_exc_summary(&mut env);
+                            println!("  instantiate({dot_name}): FAILED ({msg})");
+                            continue;
+                        }
+                    };
+                    let instance = match env.call_method(
+                        &ctor,
+                        "newInstance",
+                        "([Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[JValue::Object(&JObject::from(empty_objs))],
+                    ) {
+                        Ok(v) => match v.l() {
+                            Ok(o) => o,
+                            Err(_) => continue,
+                        },
+                        Err(_) => {
+                            let msg = java_exc_summary(&mut env);
+                            println!("  instantiate({dot_name}): FAILED ({msg})");
+                            continue;
+                        }
+                    };
+                    let desc = env
+                        .call_method(&instance, "toString", "()Ljava/lang/String;", &[])
                         .ok()
-                        .and_then(|exc| {
-                            let _ = env.exception_clear();
-                            let s = env
-                                .call_method(exc, "toString", "()Ljava/lang/String;", &[])
-                                .ok()?
-                                .l()
-                                .ok()?;
-                            env.get_string(&JString::from(s)).ok().map(String::from)
-                        })
-                        .unwrap_or_else(|| "unknown error".into());
+                        .and_then(|v| v.l().ok())
+                        .and_then(|s| env.get_string(&JString::from(s)).ok().map(String::from))
+                        .unwrap_or_else(|| dot_name.clone());
+                    println!("  instantiate({dot_name}): INSTANTIATED ({desc})");
+
+                    // Probe onCreate(android.os.Bundle) via reflection to surface the next hook.
+                    let on_create_name = env.new_string("onCreate")?;
+                    let bundle_cls = env.find_class("android/os/Bundle")?;
+                    let param_types = env.new_object_array(1, "java/lang/Class", &bundle_cls)?;
+                    match env.call_method(
+                        &cls_obj,
+                        "getDeclaredMethod",
+                        "(Ljava/lang/String;[Ljava/lang/Class;)Ljava/lang/reflect/Method;",
+                        &[
+                            JValue::Object(&JObject::from(on_create_name)),
+                            JValue::Object(&JObject::from(param_types)),
+                        ],
+                    ) {
+                        Ok(m_val) => {
+                            if let Ok(m_obj) = m_val.l() {
+                                let _ = env.call_method(
+                                    &m_obj,
+                                    "setAccessible",
+                                    "(Z)V",
+                                    &[JValue::Bool(1)],
+                                );
+                                let args = env.new_object_array(
+                                    1,
+                                    "java/lang/Object",
+                                    JObject::null(),
+                                )?;
+                                match env.call_method(
+                                    &m_obj,
+                                    "invoke",
+                                    "(Ljava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;",
+                                    &[
+                                        JValue::Object(&instance),
+                                        JValue::Object(&JObject::from(args)),
+                                    ],
+                                ) {
+                                    Ok(_) => println!("  onCreate(null): RETURNED OK"),
+                                    Err(_) => {
+                                        let msg = java_exc_summary(&mut env);
+                                        println!("  onCreate(null): NEXT HOOK ({msg})");
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            let msg = java_exc_summary(&mut env);
+                            println!("  onCreate(null): NOT DECLARED ({msg})");
+                        }
+                    }
+                }
+                Err(_) => {
+                    let msg = java_exc_summary(&mut env);
                     println!("  PathClassLoader({dot_name}): ERROR ({msg})");
                 }
             }
+        }
+        if show_window {
+            let label = first_launcher.unwrap_or_else(|| manifest.package.clone());
+            let title = format!("{} ({label}) — Droiduin Windows", manifest.package);
+            run_win32_window(&title, max_frames)?;
         }
     } else {
         for dot_name in targets {
@@ -1095,14 +1387,27 @@ mod tests {
             parse_args(&s(&["run-jvm", "a.apk"])).unwrap(),
             Command::RunJvm {
                 apk: PathBuf::from("a.apk"),
-                lib_dir: None
+                lib_dir: None,
+                window: false,
+                frames: None
             }
         );
         assert_eq!(
-            parse_args(&s(&["run-jvm", "a.apk", "--lib-dir", "libs"])).unwrap(),
+            parse_args(&s(&[
+                "run-jvm",
+                "a.apk",
+                "--lib-dir",
+                "libs",
+                "--window",
+                "--frames",
+                "20"
+            ]))
+            .unwrap(),
             Command::RunJvm {
                 apk: PathBuf::from("a.apk"),
-                lib_dir: Some(PathBuf::from("libs"))
+                lib_dir: Some(PathBuf::from("libs")),
+                window: true,
+                frames: Some(20)
             }
         );
         assert_eq!(
