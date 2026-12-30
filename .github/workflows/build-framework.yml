@@ -29,8 +29,23 @@ jobs:
       - name: Build framework.jar (AOSP API 35 stubs + handwritten framework)
         run: |
           sh framework/build.sh
-          sha256sum target/framework/framework.jar > target/framework/SHA256SUMS.txt
-          ls -lh target/framework/framework.jar
+
+      - name: Build framework-res.apk (AOSP core/res API 35)
+        run: |
+          AAPT2="${ANDROID_HOME:-$HOME/Android/Sdk}/build-tools/36.0.0/aapt2"
+          if [ ! -x "$AAPT2" ]; then
+            SDK="${ANDROID_HOME:-$HOME/Android/Sdk}"
+            if [ -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+              yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" || true
+            fi
+          fi
+          if [ ! -x "$AAPT2" ]; then
+            AAPT2="$(find "${ANDROID_HOME:-$HOME/Android/Sdk}/build-tools" -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          echo "Using AAPT2=$AAPT2"
+          AAPT2="$AAPT2" sh framework/res/build.sh
+          sha256sum target/framework/framework.jar target/framework/framework-res.apk > target/framework/SHA256SUMS.txt
+          ls -lh target/framework/framework.jar target/framework/framework-res.apk
           cat target/framework/SHA256SUMS.txt
 
       - name: Publish to GitHub Release
@@ -39,13 +54,15 @@ jobs:
         run: |
           gh release create v0.4.8-droiduin-framework \
             target/framework/framework.jar \
+            target/framework/framework-res.apk \
             target/framework/SHA256SUMS.txt \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
-            --title "Droiduin API 35 framework.jar" \
-            --notes "Prebuilt framework.jar (android-15.0.0_r36 API stubs + handwritten Droiduin framework, Java 21 bytecode)." \
+            --title "Droiduin API 35 framework.jar + framework-res.apk" \
+            --notes "Prebuilt framework.jar and framework-res.apk (android-15.0.0_r36 API 35)." \
           || gh release upload v0.4.8-droiduin-framework \
             target/framework/framework.jar \
+            target/framework/framework-res.apk \
             target/framework/SHA256SUMS.txt \
             --repo "${{ github.repository }}" \
             --clobber
