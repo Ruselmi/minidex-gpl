@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!-- The password prompt behind Android's device credential (crates/droiduin/src/host_auth.rs).
+     Being authorized grants nothing: it only proves that the user authenticated. -->
+<policyconfig>
+  <vendor>Droiduin</vendor>
+  <vendor_url>https://github.com/allenguarnes/droiduin</vendor_url>
+  <icon_name>droiduin-hub</icon_name>
+  <action id="com.droiduin.authenticate">
+    <description>Authenticate for a Droiduin app</description>
+    <message>Authentication is required to confirm your identity for an Android app</message>
+    <defaults>
+      <allow_any>auth_self</allow_any>
+      <allow_inactive>auth_self</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

@@ -3,10 +3,16 @@ package android.app;
 /**
  * The lock screen as an app sees it while it runs on the desktop: never locked (the
  * desktop's own lock screen hides every window; apps don't run behind it), and secure when the
- * desktop can ask its user for their password ({@code BiometricPrompt}'s device credential). Lock state listeners are accepted and never called, since the state
- * never changes.
+ * desktop can ask its user for their password ({@code BiometricPrompt}'s device credential).
+ * Lock state listeners are accepted and never called, since the state never changes.
  */
 public class KeyguardManager {
+    /** AOSP's (hidden) names of the credential screen's intent. */
+    private static final String ACTION_CONFIRM_DEVICE_CREDENTIAL =
+            "android.app.action.CONFIRM_DEVICE_CREDENTIAL";
+    private static final String EXTRA_TITLE = "android.app.extra.TITLE";
+    private static final String EXTRA_DESCRIPTION = "android.app.extra.DESCRIPTION";
+
     private static final KeyguardManager INSTANCE = new KeyguardManager();
 
     KeyguardManager() {
@@ -23,8 +29,30 @@ public class KeyguardManager {
     public void addKeyguardLockedStateListener(java.util.concurrent.Executor p0, android.app.KeyguardManager.KeyguardLockedStateListener p1) {
         java.util.Objects.requireNonNull(p1);
     }
-    @Deprecated public android.content.Intent createConfirmDeviceCredentialIntent(CharSequence p0, CharSequence p1) {
-        return null; // no such screen here (BiometricPrompt asks); AOSP's "no credential"
+    /**
+     * The intent whose activity asks for the credential, null without one. The desktop's
+     * password prompt stands in for the activity ({@code droiduin.app.ActivityTask}); it shows
+     * its own text, not the title and description.
+     */
+    @Deprecated public android.content.Intent createConfirmDeviceCredentialIntent(CharSequence title, CharSequence description) {
+        if (!isDeviceSecure()) {
+            return null;
+        }
+        android.content.Intent intent =
+                new android.content.Intent(ACTION_CONFIRM_DEVICE_CREDENTIAL);
+        if (title != null) {
+            intent.putExtra(EXTRA_TITLE, title);
+        }
+        if (description != null) {
+            intent.putExtra(EXTRA_DESCRIPTION, description);
+        }
+        return intent;
+    }
+
+    /** Whether {@code intent} is {@link #createConfirmDeviceCredentialIntent}'s. */
+    @droiduin.Internal
+    public static boolean isConfirmation(android.content.Intent intent) {
+        return ACTION_CONFIRM_DEVICE_CREDENTIAL.equals(intent.getAction());
     }
     @Deprecated public void exitKeyguardSecurely(android.app.KeyguardManager.OnKeyguardExitResult p0) {
         throw new droiduin.NotImplemented("android.app.KeyguardManager#exitKeyguardSecurely(android.app.KeyguardManager.OnKeyguardExitResult)");

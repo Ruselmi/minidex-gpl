@@ -128,6 +128,16 @@ public class BiometricPrompt {
         thread.start();
     }
 
+    /**
+     * Asks for the device credential alone, without a prompt object
+     * ({@code KeyguardManager.createConfirmDeviceCredentialIntent}'s activity). Blocks until the
+     * user answered; whether they authenticated.
+     */
+    @droiduin.Internal
+    public static boolean confirmDeviceCredential() {
+        return new Request(BiometricManager.Host.CREDENTIAL).run() > 0;
+    }
+
     /** AOSP's message for {@code error}. */
     private static String message(int error) {
         switch (error) {

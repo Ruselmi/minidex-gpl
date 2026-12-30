@@ -24,11 +24,11 @@ import java.util.List;
  * ({@link HostIntents}) or, for Android's document picker, the desktop's file chooser
  * ({@link DocumentPicker}), or for a media store request, the media provider
  * ({@link MediaProvider#runRequest}), or for {@code VpnService.prepare}'s confirmation,
- * Droiduin's VPN consent dialog ({@link android.net.VpnService#confirm}), which stands in for
- * Android's activity over the caller ({@link #startOutside}); a web link goes to another app
- * approved for its host
- * (App Links, {@link RemoteActivities}) before the host's browser; else it throws
- * {@link ActivityNotFoundException}, as Android does; the launch itself runs from the main
+ * Droiduin's VPN consent dialog ({@link android.net.VpnService#confirm}), or for
+ * {@code KeyguardManager}'s credential confirmation, the desktop's password prompt, which stand
+ * in for Android's activity over the caller ({@link #startOutside}); a web link goes to another
+ * app approved for its host (App Links, {@link RemoteActivities}) before the host's browser; else it
+ * throws {@link ActivityNotFoundException}, as Android does; the launch itself runs from the main
  * loop, after the caller returns. Android's chooser
  * ({@code ACTION_CHOOSER}, which has no UI here) picks the host when it handles the chosen
  * intent, before the app's own filters: an app asking the user to choose wants another app (an
@@ -634,14 +634,18 @@ public final class ActivityTask {
                 return;
             }
             // Consent asked outside the app: VpnService.prepare's confirmation (Droiduin's
-            // dialog), and screen capture's, declined at once (no capture here). Android's
-            // are dialog activities over the caller: it pauses meanwhile.
+            // dialog), KeyguardManager's credential confirmation (the desktop's password
+            // prompt), and screen capture's, declined at once (no capture here). Android's
+            // are activities over the caller: it pauses meanwhile.
             final boolean vpn = android.net.VpnService.isConfirmation(intent);
-            if (!blocked && n == 1 && (vpn || android.media.projection.MediaProjectionManager
-                    .isConsent(intent))) {
+            final boolean credential = android.app.KeyguardManager.isConfirmation(intent);
+            if (!blocked && n == 1 && (vpn || credential
+                    || android.media.projection.MediaProjectionManager.isConsent(intent))) {
                 final Outside outside = startOutside(caller, requestCode, false);
                 Thread t = new Thread(() -> {
-                    boolean agreed = vpn && android.net.VpnService.confirm();
+                    boolean agreed = credential
+                            ? android.hardware.biometrics.BiometricPrompt.confirmDeviceCredential()
+                            : vpn && android.net.VpnService.confirm();
                     outside.finish(agreed ? Activity.RESULT_OK : Activity.RESULT_CANCELED, null);
                 }, "Consent");
                 t.setDaemon(true);
