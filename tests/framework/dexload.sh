@@ -43,7 +43,8 @@ D/DexLoad: toString dalvik.system.DexClassLoader[DexPathList[[zip file "<files>/
 D/DexLoad: classResource magic=cafebabe length=true jar=true dir=true noDir=null plugin=1
 D/DexLoad: memory plugin greets app (app, greeter) position=0 dalvik.system.InMemoryDexClassLoader[DexPathList[[dex file "InMemoryDexFile[0]"],nativeLibraryDirectories=[]]]
 D/DexLoad: delegateLast plugin greets app (plugin, greeter) shared=true string=true greeter=true parentFirst=app
-D/DexLoad: dexFile [com.example.dexload.Plugin, com.example.dexload.Shared] defined=true missing=null name=true
+D/DexLoad: dexFile [com.example.dexload.Isolated, com.example.dexload.Plugin, com.example.dexload.Shared] defined=true missing=null name=true
+D/DexLoad: isolated isolated 1
 D/DexLoad: dexElements base=true added=1 failed=0 own=true plugin greets app (app, greeter) path=true
 D/DexLoad: memoryElements added=1 failed=0 own=true plugin greets app (app, greeter) position=0
 D/DexLoad: pathElements added=1 failed=0 own=true plugin greets app (app, greeter) lib=null,true

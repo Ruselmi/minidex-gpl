@@ -152,7 +152,16 @@ public class BaseDexClassLoader extends ClassLoader {
                 try {
                     return p.loadClass(name);
                 } catch (ClassNotFoundException e) {
-                    // Not the parent's: our own.
+                    // Not the parent's: our own. An isolated child loader (one whose parent
+                    // is the boot loader, as pack and plugin loaders are on Android) cannot
+                    // see the framework classes on this JVM's class path, so fall back to
+                    // the framework's loader for them before looking in our own dex.
+                    if (p != BOOT && ClassJar.frameworkMayHave(name)) {
+                        try {
+                            return BOOT.loadClass(name);
+                        } catch (ClassNotFoundException ignored) {
+                        }
+                    }
                 }
             }
             return findClass(name);

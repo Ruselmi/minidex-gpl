@@ -128,10 +128,27 @@ public class MainActivity extends Activity {
                 + df.getName().equals(dex.getPath()));
         df.close();
 
+        // An isolated child loader, like the one Mochy's .mochypck packs use: its parent
+        // sees only the boot classes, so framework classes must still resolve through the
+        // child's own BaseDexClassLoader. Isolated uses java.util.ArrayList and
+        // android.os.Bundle, which the framework's loader holds on Droiduin and the JVM
+        // boot loader does not.
+        ClassLoader isolated =
+                new DexClassLoader(dex.getPath(), null, null, new BootOnlyParent());
+        Class<?> isolatedClass = isolated.loadClass("com.example.dexload.Isolated");
+        Log.d(TAG, "isolated " + isolatedClass.getMethod("probe").invoke(null));
+
         dexTricks(app, dex, jar, files);
 
         Log.d(TAG, "timing dexClassLoader=" + dclNs / 1000 + "us inMemory=" + memNs / 1000
                 + "us");
+    }
+
+    /** A loader parent that sees only what the boot class loader sees, as pack loaders do. */
+    static final class BootOnlyParent extends ClassLoader {
+        BootOnlyParent() {
+            super(String.class.getClassLoader());
+        }
     }
 
     /** Never loaded before {@link #dexTricks} splices its loader in. */
