@@ -29,7 +29,7 @@ OUT_DIR="${2:-./out}"
 # x86_64 ultra light — WebView dihapus, HAL stub minimalis dijaga
 # (kamera V4L2, GNSS, Wi-Fi virtio, vibrator, sensor, keymint/
 # gatekeeper nonsecure, audio, composer), HAL berat (BT/NFC/UWB/
-# thread/IR/rild/contexthub/secure-element/dll) dibuang, EROFS zstd-19.
+# thread/IR/rild/contexthub/secure-element/dll) dibuang, EROFS zstd.
 # PROFILE=complete: Android 17 x86_64 super
 # minimal tapi lengkap — aplikasi bawaan/font/OAT tetap dirampingkan,
 # tetapi seluruh HAL dijaga (kamera emulasi+V4L2, Bluetooth, GNSS,
@@ -56,11 +56,13 @@ case "$PROFILE" in
   ultralight) OUT_NAME="super-slim-ultralight.img" ;;
   *) OUT_NAME="super-slim.img" ;;
 esac
-# Kompresi EROFS: ultralight zstd level 19 (paling kecil; kernel harus
-# mendukung CONFIG_EROFS_FS_ZIP_ZSTD, dibuktikan boot-test), profil lain
-# lz4hc,12 yang aman. Bisa ditimpa EROFS_COMPRESS=lz4hc,12 bila perlu.
+# Kompresi EROFS: ultralight zstd level 3 (kernel harus mendukung
+# CONFIG_EROFS_FS_ZIP_ZSTD, dibuktikan boot-test). zstd-19 di EROFS
+# terukur tidak praktis: run 52728991531 & 52732029521 >10-19 menit
+# belum selesai meski --workers; zstd-19 dipakai untuk artifact .zst
+# di workflow. Profil lain lz4hc,12. Timpa via EROFS_COMPRESS=...
 if [ -z "${EROFS_COMPRESS:-}" ]; then
-  if [ "$PROFILE" = "ultralight" ]; then EROFS_COMPRESS="zstd,19"; else EROFS_COMPRESS="lz4hc,12"; fi
+  if [ "$PROFILE" = "ultralight" ]; then EROFS_COMPRESS="zstd,3"; else EROFS_COMPRESS="lz4hc,12"; fi
 fi
 # SYSTEM_IMG_OVERRIDE: path system.img GSI x86_64 (RAW) untuk mengganti
 # system_a Cuttlefish; vendor/odm/dlkm/boot/vbmeta tetap dari Cuttlefish.

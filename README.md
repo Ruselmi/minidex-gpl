@@ -47,7 +47,8 @@ chmod +x scripts/strip-android-image.sh
 - **`PROFILE=ultralight` (default, keputusan 2026-12-30)** — Android 17
   x86_64 ultra light: **WebView dihapus** (modul opsional belakangan),
   aplikasi bawaan/font non-whitelist/OAT/media besar dibuang, EROFS
-  **zstd level 19**, dan HAL alternatif minimalis dijaga: kamera V4L2
+  **zstd** (level 19 di EROFS terukur >10–19 menit belum selesai di
+  runner; zstd-19 dipakai untuk artifact `.zst`), dan HAL alternatif minimalis dijaga: kamera V4L2
   (webcam/gambar uji), GNSS, Wi-Fi (virtio crosvm) + wpa_supplicant,
   vibrator, sensor multihal, keymint/gatekeeper nonsecure, audio,
   graphics composer ranchu, light/power/health/thermal. HAL berat
