@@ -34,6 +34,10 @@
 //! the mount in its mount table, which an app process has left, `super::mounts`; its heap
 //! limit is `run`'s `-Xmx`.)
 //!
+//! `/sys/fs/selinux` holds only [`ENFORCE`], which says enforcing whatever the host runs, as
+//! every Android device's does. (libselinux looks for a mounted selinuxfs, so host libraries
+//! still find SELinux off.)
+//!
 //! Spec: sysfs-rules (Documentation/admin-guide/sysfs-rules.rst), cgroup_namespaces(7),
 //! proc(5); AOSP system/sepolicy/private/genfs_contexts and domain.te (the `/proc` files an
 //! app may read).
@@ -250,6 +254,10 @@ const OSRELEASE: &str = "sys/kernel/osrelease";
 /// The kernel's version string, `uname -v`'s: the view's is the device's, as `version` is.
 const SYS_VERSION: &str = "sys/kernel/version";
 
+/// SELinux's mode in `/sys`, `1` for enforcing: without a newline, as the kernel's selinuxfs
+/// writes it. Apps that check for a tampered device read it.
+const ENFORCE: &str = "fs/selinux/enforce";
+
 /// A GPU's attributes covered with an empty file: ids of the card itself.
 const GPU_SERIALS: [&str; 2] = ["serial_number", "unique_id"];
 
@@ -448,11 +456,13 @@ fn opt() -> Vec<PathBuf> {
 }
 
 /// Adds to the view at `root`'s `/sys`, after [`shown`]'s, what is not a host path shown
-/// whole: [`ATTRIBUTES`], the GPUs' ids covered ([`hide_gpu_ids`]), its own cgroup2 mount,
+/// whole: [`ATTRIBUTES`], the GPUs' ids covered ([`hide_gpu_ids`]), [`ENFORCE`] (a file of
+/// the view's `/sys` itself, read-only with it), its own cgroup2 mount,
 /// and empty `class/net` and `devices/virtual/net` the network's sysfs is bound on
 /// (`super::net`). Returns the tmpfs mounts made, which each app process makes read-only.
 /// Nothing where the view has no `/sys` of its own.
 pub(super) fn finish_sys(root: &Path) -> io::Result<Vec<PathBuf>> {
+    use std::os::unix::fs::PermissionsExt as _;
     let host = Path::new("/sys");
     let dst = at(root, host);
     if !host.symlink_metadata().is_ok_and(|m| m.is_dir()) || !dst.is_dir() {
@@ -483,6 +493,10 @@ pub(super) fn finish_sys(root: &Path) -> io::Result<Vec<PathBuf>> {
     for dir in ["class/net", "devices/virtual/net"] {
         fs::create_dir_all(dst.join(dir))?;
     }
+    let enforce = dst.join(ENFORCE);
+    fs::create_dir_all(dst.join("fs/selinux"))?;
+    fs::write(&enforce, "1")?;
+    fs::set_permissions(&enforce, fs::Permissions::from_mode(0o444))?;
     let cgroup = dst.join("fs/cgroup");
     fs::create_dir_all(&cgroup)?;
     let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_RDONLY;

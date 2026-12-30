@@ -392,21 +392,126 @@ fn hide_su(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The programs of Android's `/system/bin` that apps start by path and the host has: the
-/// shell (ConnectBot's local shell, AnkiDroid, Fossify File Manager), `cat`, `ps`, and
-/// toybox's plain file tools, which take the same common options on the host (file managers
-/// and cleanup code run `rm -rf`, `chmod 755`, `ls`...). Not `su`, `which` or `busybox`,
-/// which a phone without root lacks; not tools whose output names the host (`id`, `df`,
-/// `mount`); nor Android's own tools (`getprop` is the view's own, [`getprop`]; `logcat` and
-/// `pm` run in the app's VM from Java, `droiduin.runtime.ProcessLauncher`; `am` and `cmd`
-/// have no counterpart).
-const SYSTEM_BIN: [&str; 12] = [
-    "sh", "cat", "ps", "ls", "rm", "cp", "mv", "mkdir", "rmdir", "chmod", "ln", "touch",
+/// The programs of Android's `/system/bin` that apps start, by path or by name (a sandboxed
+/// app's `PATH` has no host dir, `crate::app_env`), and the host may have: the shell
+/// (ConnectBot's local shell, AnkiDroid, Fossify File Manager), and `awk`, `curl`, `ping` and
+/// toybox's plain file, text and process tools, which take the same common options on the
+/// host (file managers and cleanup code run `rm -rf`, `chmod 755`, `ls`, scripts `grep` and
+/// `sed`...). Not `su` or `busybox`, which a phone without root lacks; not tools whose output
+/// names the host (`id`, `uname`, `df`, `mount`); nor Android's own tools (`getprop` is the
+/// view's own, [`getprop`]; `logcat` and `pm` run in the app's VM from Java,
+/// `droiduin.runtime.ProcessLauncher`; `am` and `cmd` have no counterpart).
+const SYSTEM_BIN: [&str; 105] = [
+    "sh",
+    "cat",
+    "ps",
+    "ls",
+    "rm",
+    "cp",
+    "mv",
+    "mkdir",
+    "rmdir",
+    "chmod",
+    "ln",
+    "touch",
+    "[",
+    "awk",
+    "base64",
+    "basename",
+    "chgrp",
+    "chown",
+    "cksum",
+    "clear",
+    "cmp",
+    "comm",
+    "cpio",
+    "curl",
+    "cut",
+    "date",
+    "dd",
+    "diff",
+    "dirname",
+    "du",
+    "echo",
+    "egrep",
+    "env",
+    "expand",
+    "expr",
+    "false",
+    "fgrep",
+    "file",
+    "find",
+    "flock",
+    "fmt",
+    "getopt",
+    "grep",
+    "gunzip",
+    "gzip",
+    "head",
+    "iconv",
+    "kill",
+    "killall",
+    "md5sum",
+    "mkfifo",
+    "mktemp",
+    "more",
+    "nice",
+    "nl",
+    "nohup",
+    "nproc",
+    "od",
+    "paste",
+    "patch",
+    "pgrep",
+    "pidof",
+    "ping",
+    "ping6",
+    "pkill",
+    "printenv",
+    "printf",
+    "pwd",
+    "readlink",
+    "realpath",
+    "sed",
+    "seq",
+    "setsid",
+    "sha1sum",
+    "sha224sum",
+    "sha256sum",
+    "sha384sum",
+    "sha512sum",
+    "sleep",
+    "sort",
+    "split",
+    "stat",
+    "strings",
+    "sync",
+    "tac",
+    "tail",
+    "tar",
+    "tee",
+    "test",
+    "time",
+    "timeout",
+    "tr",
+    "true",
+    "truncate",
+    "tty",
+    "uniq",
+    "unlink",
+    "uuidgen",
+    "vi",
+    "wc",
+    "which",
+    "xargs",
+    "xxd",
+    "yes",
+    "zcat",
 ];
 
 /// Makes `bin` (the view's `/system/bin`) with links to the host's [`SYSTEM_BIN`] programs,
-/// where it has them: the ones the app already reaches by name through `PATH`, which the
-/// view shows read-only, so the links widen nothing; and [`getprop`] of `properties`.
+/// where it has them (the view shows `/usr` read-only, so the links widen nothing), and
+/// [`getprop`] of `properties`.
 fn system_bin(bin: &Path, properties: &[(String, &'static str)]) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     fs::create_dir_all(bin)?;
