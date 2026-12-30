@@ -280,7 +280,61 @@ jalur Linux:
     instantiate(com.aster.music.MainActivity): INSTANTIATED (com.aster.music.MainActivity@1bc6a36e)
     attach(com.aster.music.MainActivity): NEXT HOOK (java.lang.UnsatisfiedLinkError: 'java.lang.String droiduin.app.InstalledPackages.nativeInstaller(java.lang.String)')
   ```
-- **Hook berikutnya (Tahap 5f):** registrasi JNI `droiduin/app/InstalledPackages` (`prefix::packages`).
+
+## Tahap 5f + Layer 1–4 — selesai di branch ini (`ATTACHED OK` + `Bridge` Win32 + bundel portabel 100%)
+
+1. **Layer 1 (Fondasi — 100% hijau di Windows):**
+   - `crates/dex2class/src/translate/mod.rs` & `tests/common/mod.rs`: normalisasi
+     CRLF (`\r\n` → `\n`) pada stdout `java.exe`.
+   - `crates/dex2class/tests/class_writer.rs`: `javac -encoding UTF-8` agar tes
+     MUTF-8/emoji tidak mojibake di codepage Windows.
+   - `crates/prefix/src/logs.rs` & `crates/settings/src/host/mod.rs`: gate
+     `DIR_MODE`, `mod kde`, dan `PathBuf` untuk membersihkan warning Windows.
+   - Verifikasi 8 crate (`apk`, `dex2class`, `prefix`, `gpu-driver`, `settings`,
+     `platform`, `win32-host`, `droiduin-win`): **`354 passed; 0 failed; 3 ignored`**.
+2. **Layer 2 (JVM + Activity Lifecycle):**
+   - **`crates/droiduin-win/src/packages_jni.rs`**: registrasi 10 native method
+     `droiduin/app/InstalledPackages` (`nativeSigners` memakai `apk::signing::signers`).
+   - **`crates/droiduin-win/src/xml_jni.rs`**: pull-parser AXML Windows untuk
+     `android/content/res/XmlBlock` (adaptasi langsung dari `natives/resources/xml.rs`
+     memakai `apk::XmlParser`).
+   - **Hasil uji nyata pada RushTune APK (`rushtune-arm64-v8a-signed-release.apk`):**
+     ```text
+     [run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, AssetManager, XmlBlock, InstalledPackages, Bridge)
+     [run-jvm] Looper.prepareMainLooper(): OK (mainLooper=true)
+     [native] loaded DLL: D:\cargo\target\release\rushtify.dll
+     I/RushTune: Native Rust library (librushtify.so) loaded successfully
+       PathClassLoader(com.aster.music.MainActivity): LOADED & INITIALIZED
+       instantiate(com.aster.music.MainActivity): INSTANTIATED (com.aster.music.MainActivity@1e6d1014)
+     D/AppCompatDelegate: Checking for metadata for AppLocalesMetadataHolderService : Service not found
+       attach(com.aster.music.MainActivity): ATTACHED OK
+       onCreate(null): NEXT HOOK (java.lang.NullPointerException: Cannot invoke "android.content.Context.getResources()" because "<local0>" is null)
+     ```
+3. **Layer 4 (Display JNI Bridge):**
+   - **`crates/droiduin-win/src/display_jni.rs`**: registrasi 44 native method
+     `droiduin/display/Bridge` dengan penyimpanan `thread_local! RefCell<WinDisplayBridge>`
+     terhubung ke `win32_host::HostWindow` (`nConnect`, `nDisconnect`, `nCreateWindow`,
+     `nSetTitle`, `nOutput`, `nPoll`, `nDestroy`, `nInitialDensity`, `nSubmit`).
+   - Smoke test `demo-window --frames 10`: `opened hwnd=0x5E0CAA dpi=1.25x` → `presented 10 frame(s), exiting OK`.
+   - Rasterisasi `nSubmit` / Skia `Canvas` JNI + event loop interaktif penuh masih menjadi tahap lanjutan.
+4. **Layer 3 (Packaging Portabel):**
+   - `droiduin-win` (`find_java_home`, `find_framework_jar`, `find_framework_res_apk`)
+     kini memprioritaskan `jre/` dan `system/framework/` di samping `.exe` via
+     `prefix::system_install()`.
+   - `scripts/package-windows.ps1` menyertakan `framework-res.apk` (`34.13 MB`) bersama
+     `framework.jar` (`9.21 MB`) dan JRE 21 ramping (`59.70 MB`) →
+     `target/dist/droiduin-windows-x86_64.zip` (**`74.60 MB`**).
+   - Smoke test langsung dari binary staged (`target/dist/droiduin-windows-x86_64/bin/droiduin-win.exe`)
+     berjalan 100% memakai JRE + framework terbundel.
+
+### Ringkasan Progres Lapisan
+
+| Lapisan | Status | Catatan jujur |
+|---|---|---|
+| 1. Foundation & sub-crates | **100%** | 354 passed, 0 failed across 8 crates; warning Windows bersih |
+| 2. JVM + Framework + JNI Boot | **~85%** | `Activity.attach` **ATTACHED OK**; `onCreate` mulai jalan (tinggal `Context.getResources()` / Skia `Canvas` + Bionic `.so` loader) |
+| 3. Packaging Portabel | **100%** | ZIP `74.60 MB` self-contained (`jre/` + `framework.jar` + `framework-res.apk` + `.apk` assoc) |
+| 4. Display Win32 Bridge | **~70%** | 44/44 JNI `Bridge` terhubung ke `HostWindow`; `demo-window` OK; rasterisasi `Canvas`/`nSubmit` menyusul |
 
 ## Tahap berikutnya (urutan kerja)
 

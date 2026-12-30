@@ -15,12 +15,15 @@
 //! tests see only the store and never depend on, or touch, the desktop they run on. Values equal to a source's default (GNOME text scale 1.0,
 //! animations enabled) carry no information and leave the field to lower sources.
 
+#[cfg(target_os = "linux")]
 mod kde;
 mod locale;
 #[cfg(target_os = "linux")]
 mod portal;
 
-use std::{env, path::PathBuf};
+use std::env;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 use crate::store::{NightMode, TimeFormat};
 #[cfg(target_os = "linux")]

@@ -29,6 +29,7 @@ pub const KEPT_RUNS: u32 = 2;
 /// The oldest a log may be (by modification time) before it goes.
 pub const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 
+#[cfg(unix)]
 const DIR_MODE: u32 = 0o700;
 const FILE_MODE: u32 = 0o600;
 

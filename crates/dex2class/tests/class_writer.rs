@@ -55,6 +55,7 @@ fn javac(dir: &Path, name: &str, src: &str) {
     let file = src_dir.join(format!("{name}.java"));
     std::fs::write(&file, src).unwrap();
     let out = Command::new("javac")
+        .args(["-encoding", "UTF-8"])
         .arg("-cp")
         .arg(dir)
         .arg("-d")

@@ -6,7 +6,10 @@
 //! - `inspect <apk>`: parse `AndroidManifest.xml`, verify APK signature, list DEX & `.so` ABIs.
 //! - `translate <apk> [--out <jar>]`: translate all `classes*.dex` into a JVM `.jar`.
 
+mod display_jni;
+mod packages_jni;
 mod resources;
+mod xml_jni;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -218,6 +221,28 @@ fn cmd_doctor() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("  jvm_lib_rel:    {}", platform::jvm_library_relpath());
     println!("  java_exe_rel:   {}", platform::java_exe_relpath());
+    if let Some(home) = find_java_home() {
+        let lib = home.join(platform::jvm_library_relpath());
+        println!(
+            "  resolved_java:  {} (jvm lib exists: {})",
+            home.display(),
+            lib.is_file()
+        );
+    } else {
+        println!("  resolved_java:  not found");
+    }
+    if let Some(root) = prefix::system_install() {
+        println!(
+            "  bundled_jre:    {} (exists: {})",
+            root.join("jre").display(),
+            root.join("jre").join(platform::jvm_library_relpath()).is_file()
+        );
+        println!(
+            "  bundled_fw:     {} (exists: {})",
+            root.join("system/framework/framework.jar").display(),
+            root.join("system/framework/framework.jar").is_file()
+        );
+    }
     if let Some(home) = env::var_os("JAVA_HOME").filter(|v| !v.is_empty()) {
         let home = PathBuf::from(home);
         let lib = home.join(platform::jvm_library_relpath());
@@ -599,6 +624,11 @@ fn resolve_jdk_candidate(candidate: &Path) -> Option<PathBuf> {
 }
 
 fn find_java_home() -> Option<PathBuf> {
+    if let Some(root) = prefix::system_install()
+        && let Some(found) = resolve_jdk_candidate(&root.join("jre"))
+    {
+        return Some(found);
+    }
     if let Some(home) = env::var_os("DROIDUIN_JAVA_HOME").filter(|v| !v.is_empty())
         && let Some(found) = resolve_jdk_candidate(Path::new(&home))
     {
@@ -624,11 +654,32 @@ fn find_java_home() -> Option<PathBuf> {
 }
 
 fn find_framework_jar(pfx: &prefix::Prefix) -> Option<PathBuf> {
+    if let Some(root) = prefix::system_install() {
+        let bundled = root.join("system/framework/framework.jar");
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
     let installed = pfx.system_framework().join("framework.jar");
     if installed.is_file() {
         return Some(installed);
     }
     let local = PathBuf::from("target/framework/framework.jar");
+    local.is_file().then_some(local)
+}
+
+fn find_framework_res_apk(pfx: &prefix::Prefix) -> Option<PathBuf> {
+    if let Some(root) = prefix::system_install() {
+        let bundled = root.join("system/framework/framework-res.apk");
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+    }
+    let installed = pfx.system_framework().join("framework-res.apk");
+    if installed.is_file() {
+        return Some(installed);
+    }
+    let local = PathBuf::from("target/framework/framework-res.apk");
     local.is_file().then_some(local)
 }
 
@@ -944,7 +995,10 @@ fn register_native_loader(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error
         },
     ];
     env.register_native_methods(mq, &mq_methods)?;
-    resources::register(env)?;
+    resources::register(env).map_err(|e| format!("resources::register: {e} ({})", java_exc_summary(env)))?;
+    xml_jni::register(env).map_err(|e| format!("xml_jni::register: {e} ({})", java_exc_summary(env)))?;
+    packages_jni::register(env).map_err(|e| format!("packages_jni::register: {e} ({})", java_exc_summary(env)))?;
+    display_jni::register(env).map_err(|e| format!("display_jni::register: {e} ({})", java_exc_summary(env)))?;
     Ok(())
 }
 
@@ -1146,7 +1200,7 @@ fn cmd_run_jvm(
     let targets: Vec<String> = manifest.launchers.iter().take(2).cloned().collect();
     if fw_jar.is_some() {
         register_native_loader(&mut env)?;
-        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, AssetManager)");
+        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, AssetManager, XmlBlock, InstalledPackages, Bridge)");
         let prefix_data_dir = pfx.root.join("data");
         let _ = fs::create_dir_all(&prefix_data_dir);
         let pfx_data_j = env.new_string(prefix_data_dir.display().to_string())?;
@@ -1305,9 +1359,9 @@ fn cmd_run_jvm(
                         let _ = fs::create_dir_all(&data_dir);
                         let pkg_j = env.new_string(pkg)?;
                         let apk_j = env.new_string(apk_path.display().to_string())?;
-                        let fw_res_path = pfx.system_framework().join("framework-res.apk");
-                        let fw_res_obj: JObject<'_> = if fw_res_path.is_file() {
-                            env.new_string(fw_res_path.display().to_string())?.into()
+                        let fw_res_path = find_framework_res_apk(&pfx);
+                        let fw_res_obj: JObject<'_> = if let Some(path) = fw_res_path {
+                            env.new_string(path.display().to_string())?.into()
                         } else {
                             JObject::null()
                         };

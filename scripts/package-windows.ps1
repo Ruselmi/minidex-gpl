@@ -50,6 +50,16 @@ if (-not (Test-Path $FwJar)) {
 if (-not (Test-Path $FwJar)) {
     throw "framework.jar not found."
 }
+$FwRes = Join-Path (Split-Path -Parent $FwJar) "framework-res.apk"
+if (-not (Test-Path $FwRes)) {
+    $FwRes = Join-Path $DroiduinRoot "system\framework\framework-res.apk"
+}
+if (-not (Test-Path $FwRes)) {
+    $FwRes = Join-Path $RepoRoot "target\framework\framework-res.apk"
+}
+if (-not (Test-Path $FwRes)) {
+    throw "framework-res.apk not found."
+}
 
 if (Test-Path $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
 if (Test-Path $OutZip) { Remove-Item -LiteralPath $OutZip -Force }
@@ -75,6 +85,7 @@ foreach ($exe in @("droiduin-win.exe", "droiduin-win32-host.exe", "apigen.exe"))
     Copy-Item $src -Destination (Join-Path $Stage "bin\$exe") -Force
 }
 Copy-Item $FwJar -Destination (Join-Path $Stage "system\framework\framework.jar") -Force
+Copy-Item $FwRes -Destination (Join-Path $Stage "system\framework\framework-res.apk") -Force
 Set-Content -Path (Join-Path $Stage "packaged") -Value "windows-zip" -Encoding Ascii
 
 $AssocScript = @'

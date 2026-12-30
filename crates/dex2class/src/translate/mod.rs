@@ -464,7 +464,7 @@ pub(crate) fn run_java(dir: &std::path::Path, main: &str) -> String {
         .current_dir(dir)
         .output()
         .expect("java on PATH");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
     assert!(
         out.status.success(),
         "java {main} failed:\n{}\n{stdout}",
