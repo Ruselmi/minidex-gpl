@@ -624,7 +624,11 @@ for stage in "$WORK/stage"/*; do
   [ -f "$OUT_DIR/slim_parts/${base}.img" ] && continue
   strip_tree "$stage"
   echo "  [SIZE] $base subdir terbesar:"
-  du -sh "$stage"/* "$stage"/system/* 2>/dev/null | sort -rh | head -15 | sed 's/^/    /' || true
+  du -sh "$stage"/* 2>/dev/null | sort -rh | head -8 | sed 's/^/    /' || true
+  if [ -d "$stage/system" ]; then
+    du -sh "$stage"/system/* 2>/dev/null | sort -rh | head -15 | sed 's/^/    /' || true
+    du -sh "$stage"/system/apex/* "$stage"/system/app/* "$stage"/system/priv-app/* 2>/dev/null | sort -rh | head -20 | sed 's/^/    /' || true
+  fi
   if [ "$base" = "system_a" ] && [ -n "$BRIDGE_DIR" ]; then
     install_native_bridge
   fi
