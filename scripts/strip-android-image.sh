@@ -138,35 +138,35 @@ strip_tree() {
     fi
   done
 
-  # 6. Tahap 2+3+4: Hapus /system/apex non-inti
+  # 6. Tahap 2+3+4+5: Hapus /system/apex non-inti (fix wildcard via find -name)
   for adir in "$ROOT/apex" "$ROOT/system/apex" "$ROOT/system_ext/apex"; do
     if [ -d "$adir" ]; then
       for sapex in \
-        com.android.adservices* \
-        com.android.ondevicepersonalization* \
-        com.android.healthfitness* \
-        com.android.cellbroadcast* \
-        com.android.btservices* \
-        com.android.bt* \
-        com.android.uwb* \
-        com.android.virt* \
-        com.android.rkpd* \
-        com.android.devicelock* \
-        com.android.nfcservices* \
-        com.android.profiling* \
-        com.android.appsearch* \
-        com.android.compos* \
-        com.android.scheduling* \
-        com.android.crashrecovery* \
-        com.android.nfc* \
-        com.android.wifi* \
-        com.android.tethering* \
-        com.android.neuralnetworks* \
-        com.android.sdksandbox* \
-        com.android.ipsec* \
-        com.android.telephony*
+        'com.android.adservices*' \
+        'com.android.ondevicepersonalization*' \
+        'com.android.healthfitness*' \
+        'com.android.cellbroadcast*' \
+        'com.android.btservices*' \
+        'com.android.bt*' \
+        'com.android.uwb*' \
+        'com.android.virt*' \
+        'com.android.rkpd*' \
+        'com.android.devicelock*' \
+        'com.android.nfcservices*' \
+        'com.android.profiling*' \
+        'com.android.appsearch*' \
+        'com.android.compos*' \
+        'com.android.scheduling*' \
+        'com.android.crashrecovery*' \
+        'com.android.nfc*' \
+        'com.android.wifi*' \
+        'com.android.tethering*' \
+        'com.android.neuralnetworks*' \
+        'com.android.sdksandbox*' \
+        'com.android.ipsec*' \
+        'com.android.telephony*'
       do
-        rm -rf "$adir/$sapex"
+        find "$adir" -maxdepth 1 -name "$sapex" -exec rm -rf {} + 2>/dev/null || true
       done
     fi
   done
@@ -181,22 +181,26 @@ strip_tree() {
       fi
     done
     for xapp in \
-      BackupRestoreConfirmation \
-      CallLogBackup \
-      BlockedNumberProvider \
-      CalendarProvider \
-      CellBroadcast* \
-      TelephonyProvider \
-      Tag \
-      SimAppDialog \
-      CarrierDefaultApp \
-      WallpaperBackup \
-      LiveWallpapers* \
-      BasicDreams \
-      PhotoTable \
-      EasterEgg
+      'BackupRestoreConfirmation' \
+      'CallLogBackup' \
+      'BlockedNumberProvider' \
+      'CalendarProvider' \
+      'CellBroadcast*' \
+      'TelephonyProvider' \
+      'Tag' \
+      'SimAppDialog' \
+      'CarrierDefaultApp' \
+      'WallpaperBackup' \
+      'LiveWallpapers*' \
+      'BasicDreams' \
+      'PhotoTable' \
+      'EasterEgg'
     do
-      rm -rf "$rdir/app/$xapp" "$rdir/priv-app/$xapp"
+      for pdir in "$rdir/app" "$rdir/priv-app"; do
+        if [ -d "$pdir" ]; then
+          find "$pdir" -maxdepth 1 -name "$xapp" -exec rm -rf {} + 2>/dev/null || true
+        fi
+      done
     done
   done
 }
