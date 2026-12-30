@@ -19,9 +19,9 @@
 # system libraries through their proxies to the NDK shim (the guest liblog's messages in our
 # log, an AAssetManager read, an ALooper fd callback into guest code, a GLES clear read back on
 # a surfaceless EGL context); the process's ABI identity, as ART's native bridge makes it
-# (Build.CPU_ABI arm64-v8a and os.arch aarch64, while Build.SUPPORTED_ABIS and the
-# ro.product.cpu.abi* properties native code reads stay the device's, x86_64 first;
-# ApplicationInfo.primaryCpuAbi arm64-v8a and
+# (Build.CPU_ABI arm64-v8a and os.arch aarch64), with arm64-v8a alone in Build.SUPPORTED_ABIS,
+# SUPPORTED_64_BIT_ABIS and the ro.product.cpu.abilist native code reads, while
+# ro.product.cpu.abi stays the device's x86_64; ApplicationInfo.primaryCpuAbi arm64-v8a and
 # nativeLibraryDir lib/arm64, where its libraries are); three launches, as the VM's memory layout differs between them. ARM
 # translation is turned on as the Hub does, in the prefix's settings; DROIDUIN_ARM64_BRIDGE=0
 # overrides that. Off (and so with the component gone), the installed app refuses to start,
@@ -30,7 +30,8 @@
 # Then the install plans for an app with code for both ABIs (tests/apks/hybrid): x86_64
 # libraries run natively and the arm64-only one through the bridge, in one process, with the
 # device's ABI list (x86_64,arm64-v8a); an x86_64 library that needs an ARM-only one makes the
-# whole arm64 set run through the bridge; with neither set complete the install is refused.
+# whole arm64 set run through the bridge, listing arm64-v8a alone;
+# with neither set complete the install is refused.
 #
 # The bridge is an optional component built apart from the normal build (minutes of C++), so
 # this skips unless it is built: sh bridge/build.sh && sh bridge/package.sh. Either way the
@@ -124,7 +125,7 @@ D/Arm64: signals installed 1 recovered 1 jvm 1000 blocked 1000 gc 64 recovered 1
 D/Arm64: usr1 2 pipe 1 handler java 3
 D/Arm64: log true asset hello from assets 18 looper 42 egl 1 pixel 336699ff
 D/Arm64: exceptions boom 42 any
-D/Arm64: abi arm64-v8a arch aarch64 abis x86_64,arm64-v8a 64 x86_64,arm64-v8a guest x86_64 x86_64,arm64-v8a raw 1 primary arm64-v8a libdir arm64 true'
+D/Arm64: abi arm64-v8a arch aarch64 abis arm64-v8a 64 arm64-v8a guest x86_64 arm64-v8a raw 1 primary arm64-v8a libdir arm64 true'
 # Three launches: the VM lays its memory out differently in each (the shared base archive,
 # recording the app's AOT cache, running from it), and the bridge needs room below 2 GB.
 # The cached run uses all of its cache: its heap sits above the bridge's window at the
@@ -214,7 +215,7 @@ fi
     fail "the hybrid app's arm64 libraries were removed without the bridge"
 # An x86_64 library needing one that is ARM's only: the whole arm64 set, bridged.
 got=$(hybrid hybrid-cross.apk)
-[ "$got" = 'D/Hybrid: hx aarch64 harm aarch64 abis x86_64,arm64-v8a primary arm64-v8a' ] ||
+[ "$got" = 'D/Hybrid: hx aarch64 harm aarch64 abis arm64-v8a primary arm64-v8a' ] ||
     fail "cross-ABI dependency: all through the bridge" "$got"
 [ "$(libs)" = './arm64/libharm.so ./arm64/libhx.so ./arm64/libshared.so ' ] ||
     fail "cross-ABI dependency: the libraries extracted" "$(libs)"

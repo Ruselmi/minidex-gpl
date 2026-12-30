@@ -524,12 +524,14 @@ pub fn run(args: &[String]) -> Result<()> {
     // libraries that need libbreakpad.so).
     // An app that uses the arm64 bridge may load arm64 libraries; when all its native code
     // runs through it, its process is an arm64 app's (`Build.CPU_ABI`, `os.arch`,
-    // `ApplicationInfo.primaryCpuAbi`), as ART's native bridge makes it.
+    // `ApplicationInfo.primaryCpuAbi`), as ART's native bridge makes it, and is told of no
+    // other ABI (`crate::device`).
     let bridged = bridge.is_some();
+    let arm_only = bridge.is_some_and(|b| b.whole);
     if bridged {
         crate::arm64_bridge::enable();
     }
-    if bridge.is_some_and(|b| b.whole) {
+    if arm_only {
         opts.push(format!("-Ddroiduin.app_abi={}", crate::arm64_bridge::ABI));
     }
     let native_lib_dir = sandbox::paths::android_path(&install::native_library_dir(&app_dir));
@@ -637,13 +639,15 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     // Before the framework initializes android.os.Build, which reads it once.
     live_settings::set_package(manifest.package.clone());
-    // The device lists arm64-v8a too when ARM translation is usable.
+    // The device lists arm64-v8a too when ARM translation is usable, and alone for an app
+    // that runs through it whole.
     let arm = bridged
         || live_settings::with(|s| crate::arm64_bridge::installed_with(Some(&s.store)).is_some())
             == Some(true);
     crate::device::init(
         live_settings::with(|s| s.permissions.device(&manifest.package)).unwrap_or_default(),
         arm,
+        arm_only,
     );
 
     let mut launcher_args = vec![
