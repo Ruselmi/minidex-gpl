@@ -682,6 +682,11 @@ service minidex_logcat /system/bin/logcat -b main,system,crash -v brief
     stdio_to_kmsg
     seclabel u:r:su:s0
 EOF
+  # stderr zygote/surfaceflinger ke kmsg agar exit loop terlihat
+  for rc in "$WORK/stage/system_a/system/etc/init/hw/init.zygote64.rc" \
+            "$WORK/stage/system_a/system/etc/init/surfaceflinger.rc"; do
+    [ -f "$rc" ] && sed -i '/^service /a\    stdio_to_kmsg' "$rc" || true
+  done
 fi
 
 # --- Pass 2: strip + repack ----------------------------------------------
