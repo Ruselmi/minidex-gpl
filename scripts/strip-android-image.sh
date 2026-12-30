@@ -56,13 +56,14 @@ case "$PROFILE" in
   ultralight) OUT_NAME="super-slim-ultralight.img" ;;
   *) OUT_NAME="super-slim.img" ;;
 esac
-# Kompresi EROFS: ultralight zstd level 3 (kernel harus mendukung
-# CONFIG_EROFS_FS_ZIP_ZSTD, dibuktikan boot-test). zstd-19 di EROFS
+# Kompresi EROFS: lz4hc,12 semua profil. EROFS zstd terbukti TIDAK
+# didukung kernel Cuttlefish (boot-test run 52742879800: mount /system
+# ENOTSUPP), dan zstd-19 di EROFS
 # terukur tidak praktis: run 52728991531 & 52732029521 >10-19 menit
 # belum selesai meski --workers; zstd-19 dipakai untuk artifact .zst
 # di workflow. Profil lain lz4hc,12. Timpa via EROFS_COMPRESS=...
 if [ -z "${EROFS_COMPRESS:-}" ]; then
-  if [ "$PROFILE" = "ultralight" ]; then EROFS_COMPRESS="zstd,3"; else EROFS_COMPRESS="lz4hc,12"; fi
+  if [ "$PROFILE" = "ultralight" ]; then EROFS_COMPRESS="lz4hc,12"; else EROFS_COMPRESS="lz4hc,12"; fi
 fi
 # SYSTEM_IMG_OVERRIDE: path system.img GSI x86_64 (RAW) untuk mengganti
 # system_a Cuttlefish; vendor/odm/dlkm/boot/vbmeta tetap dari Cuttlefish.
