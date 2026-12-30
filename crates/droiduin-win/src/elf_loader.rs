@@ -6,7 +6,7 @@
 //! Android Bionic system libraries from app-native code and map known Windows `.dll`
 //! replacements (e.g. `librushtify.so` -> `rushtify.dll`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub const EM_X86_64: u16 = 62;
@@ -75,6 +75,9 @@ pub enum ElfError {
     NotElf64,
     NotLittleEndian,
     TruncatedTable,
+    UnsupportedArch(u16),
+    NoLoadSegments,
+    AllocFailed,
 }
 
 impl fmt::Display for ElfError {
@@ -85,6 +88,9 @@ impl fmt::Display for ElfError {
             ElfError::NotElf64 => write!(f, "not an ELF64 binary"),
             ElfError::NotLittleEndian => write!(f, "not little-endian ELF"),
             ElfError::TruncatedTable => write!(f, "truncated ELF program/dynamic table"),
+            ElfError::UnsupportedArch(m) => write!(f, "unsupported ELF machine {m} (need x86_64=62)"),
+            ElfError::NoLoadSegments => write!(f, "ELF has no PT_LOAD segments"),
+            ElfError::AllocFailed => write!(f, "failed to allocate executable memory"),
         }
     }
 }
@@ -479,15 +485,278 @@ extern "C" fn bionic_getpid() -> i32 {
     std::process::id() as i32
 }
 
-/// Returns a live C-ABI thunk function pointer for core Bionic runtime symbols.
-#[allow(dead_code)]
+#[cfg(windows)]
+mod win_mem {
+    use std::ffi::c_void;
+
+    pub const MEM_COMMIT_RESERVE: u32 = 0x3000;
+    pub const MEM_RELEASE: u32 = 0x8000;
+    pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn VirtualAlloc(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_allocation_type: u32,
+            fl_protect: u32,
+        ) -> *mut u8;
+        pub fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
+        pub fn LoadLibraryA(lp_lib_file_name: *const i8) -> *mut c_void;
+        pub fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *const c_void;
+    }
+
+    pub fn resolve_ucrt(name: &str) -> Option<usize> {
+        let c_dll = c"ucrtbase.dll";
+        let c_sym = std::ffi::CString::new(name).ok()?;
+        let module = unsafe { LoadLibraryA(c_dll.as_ptr()) };
+        if module.is_null() {
+            return None;
+        }
+        let proc = unsafe { GetProcAddress(module, c_sym.as_ptr()) };
+        (!proc.is_null()).then_some(proc as usize)
+    }
+}
+
+/// Returns a live C-ABI thunk function pointer (or resolved `ucrtbase.dll` address on Windows)
+/// for core Android Bionic runtime symbols.
 pub fn bionic_thunk_addr(symbol: &str) -> Option<usize> {
-    Some(match symbol {
-        "__android_log_write" => bionic_android_log_write as *const () as usize,
-        "usleep" => bionic_usleep as *const () as usize,
-        "getpid" => bionic_getpid as *const () as usize,
-        _ => return None,
-    })
+    match symbol {
+        "__android_log_write" => return Some(bionic_android_log_write as *const () as usize),
+        "usleep" => return Some(bionic_usleep as *const () as usize),
+        "getpid" => return Some(bionic_getpid as *const () as usize),
+        _ => {}
+    }
+    #[cfg(windows)]
+    {
+        if matches!(
+            symbol,
+            "malloc"
+                | "free"
+                | "calloc"
+                | "realloc"
+                | "memcpy"
+                | "memmove"
+                | "memset"
+                | "memcmp"
+                | "strlen"
+                | "strcmp"
+                | "strncmp"
+                | "strcpy"
+                | "snprintf"
+                | "abort"
+        ) {
+            return win_mem::resolve_ucrt(symbol);
+        }
+    }
+    None
+}
+
+/// In-memory mapped x86_64 ELF64 shared object with Bionic->UCRT relocations applied.
+pub struct LoadedElf {
+    base: *mut u8,
+    image_size: usize,
+    exports: BTreeMap<String, usize>,
+    unresolved: Vec<String>,
+}
+
+impl LoadedElf {
+    pub fn load(bytes: &[u8]) -> Result<Self, ElfError> {
+        let info = parse_elf64(bytes)?;
+        if info.machine != EM_X86_64 {
+            return Err(ElfError::UnsupportedArch(info.machine));
+        }
+
+        let phoff = read_u64(bytes, 32).ok_or(ElfError::TooShort)? as usize;
+        let phentsize = read_u16(bytes, 54).ok_or(ElfError::TooShort)? as usize;
+        let phnum = read_u16(bytes, 56).ok_or(ElfError::TooShort)? as usize;
+
+        let mut segs: Vec<(u64, u64, u64, u64)> = Vec::new();
+        for i in 0..phnum {
+            let base = phoff
+                .checked_add(i.checked_mul(phentsize).ok_or(ElfError::TruncatedTable)?)
+                .ok_or(ElfError::TruncatedTable)?;
+            let p_type = read_u32(bytes, base).ok_or(ElfError::TruncatedTable)?;
+            if p_type != PT_LOAD {
+                continue;
+            }
+            let p_offset = read_u64(bytes, base + 8).ok_or(ElfError::TruncatedTable)?;
+            let p_vaddr = read_u64(bytes, base + 16).ok_or(ElfError::TruncatedTable)?;
+            let p_filesz = read_u64(bytes, base + 32).ok_or(ElfError::TruncatedTable)?;
+            let p_memsz = read_u64(bytes, base + 40).ok_or(ElfError::TruncatedTable)?;
+            if p_memsz > 0 {
+                segs.push((p_offset, p_vaddr, p_filesz, p_memsz));
+            }
+        }
+        if segs.is_empty() {
+            return Err(ElfError::NoLoadSegments);
+        }
+
+        let min_vaddr = segs.iter().map(|s| s.1).min().unwrap_or(0);
+        let max_vaddr = segs
+            .iter()
+            .map(|s| s.1.saturating_add(s.3))
+            .max()
+            .unwrap_or(0);
+        let raw_size = usize::try_from(max_vaddr.saturating_sub(min_vaddr))
+            .map_err(|_| ElfError::AllocFailed)?;
+        let image_size = raw_size.max(4096);
+
+        #[cfg(windows)]
+        let base = unsafe {
+            win_mem::VirtualAlloc(
+                std::ptr::null_mut(),
+                image_size,
+                win_mem::MEM_COMMIT_RESERVE,
+                win_mem::PAGE_EXECUTE_READWRITE,
+            )
+        };
+        #[cfg(not(windows))]
+        let base: *mut u8 = std::ptr::null_mut();
+
+        if base.is_null() {
+            return Err(ElfError::AllocFailed);
+        }
+
+        unsafe {
+            std::ptr::write_bytes(base, 0, image_size);
+        }
+        for &(p_offset, p_vaddr, p_filesz, _p_memsz) in &segs {
+            let src_off = p_offset as usize;
+            let src_len = p_filesz as usize;
+            let dst_off = (p_vaddr - min_vaddr) as usize;
+            if let Some(src) = bytes.get(src_off..src_off.saturating_add(src_len))
+                && dst_off.saturating_add(src_len) <= image_size
+            {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(dst_off), src_len);
+                }
+            }
+        }
+
+        // Parse .dynsym table in order so SHT_RELA sym_index maps directly.
+        const SHT_DYNSYM: u32 = 11;
+        let shoff = read_u64(bytes, 40).unwrap_or(0) as usize;
+        let shentsize = read_u16(bytes, 58).unwrap_or(0) as usize;
+        let shnum = read_u16(bytes, 60).unwrap_or(0) as usize;
+        let mut syms: Vec<(String, u16, u64)> = Vec::new();
+        let mut exports = BTreeMap::new();
+        if shoff > 0 && shentsize >= 64 {
+            for i in 0..shnum {
+                let Some(sbase) = shoff.checked_add(i.saturating_mul(shentsize)) else {
+                    break;
+                };
+                if sbase + 64 > bytes.len() {
+                    break;
+                }
+                if read_u32(bytes, sbase + 4).unwrap_or(0) != SHT_DYNSYM {
+                    continue;
+                }
+                let sh_offset = read_u64(bytes, sbase + 24).unwrap_or(0) as usize;
+                let sh_size = read_u64(bytes, sbase + 32).unwrap_or(0) as usize;
+                let sh_link = read_u32(bytes, sbase + 40).unwrap_or(0) as usize;
+                let sh_entsize = read_u64(bytes, sbase + 56).unwrap_or(24) as usize;
+                if sh_entsize < 24 || sh_link >= shnum {
+                    continue;
+                }
+                let str_sh = shoff + sh_link * shentsize;
+                let str_off = read_u64(bytes, str_sh + 24).unwrap_or(0) as usize;
+                let str_sz = read_u64(bytes, str_sh + 32).unwrap_or(0) as usize;
+                let Some(strtab) =
+                    bytes.get(str_off..str_off.saturating_add(str_sz).min(bytes.len()))
+                else {
+                    continue;
+                };
+                let mut cur = sh_offset;
+                let end = sh_offset.saturating_add(sh_size).min(bytes.len());
+                while cur + 24 <= end {
+                    let st_name = read_u32(bytes, cur).unwrap_or(0) as usize;
+                    let st_shndx = read_u16(bytes, cur + 6).unwrap_or(0);
+                    let st_value = read_u64(bytes, cur + 8).unwrap_or(0);
+                    let name = read_cstr(strtab, st_name).unwrap_or_default();
+                    if st_shndx != 0 && !name.is_empty() && st_value >= min_vaddr {
+                        let addr = (base as usize).wrapping_add((st_value - min_vaddr) as usize);
+                        exports.insert(name.clone(), addr);
+                    }
+                    syms.push((name, st_shndx, st_value));
+                    cur += sh_entsize;
+                }
+            }
+        }
+
+        const R_X86_64_64: u32 = 1;
+        const R_X86_64_GLOB_DAT: u32 = 6;
+        const R_X86_64_JUMP_SLOT: u32 = 7;
+        const R_X86_64_RELATIVE: u32 = 8;
+
+        let mut unresolved = Vec::new();
+        for rela in parse_elf64_relas(bytes)? {
+            if rela.offset < min_vaddr {
+                continue;
+            }
+            let dst_off = (rela.offset - min_vaddr) as usize;
+            if dst_off + 8 > image_size {
+                continue;
+            }
+            let val: Option<u64> = match rela.rel_type {
+                R_X86_64_RELATIVE => Some(((base as i64).wrapping_add(rela.addend)) as u64),
+                R_X86_64_64 | R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => {
+                    if let Some((sym_name, _shndx, _st_val)) = syms.get(rela.sym_index as usize) {
+                        let resolved = exports
+                            .get(sym_name)
+                            .copied()
+                            .or_else(|| bionic_thunk_addr(sym_name));
+                        if let Some(addr) = resolved {
+                            Some(((addr as i64).wrapping_add(rela.addend)) as u64)
+                        } else {
+                            unresolved.push(sym_name.clone());
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(v) = val {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), base.add(dst_off), 8);
+                }
+            }
+        }
+
+        Ok(Self {
+            base,
+            image_size,
+            exports,
+            unresolved,
+        })
+    }
+
+    pub fn symbol_addr(&self, name: &str) -> Option<usize> {
+        self.exports.get(name).copied()
+    }
+
+    pub fn unresolved(&self) -> &[String] {
+        &self.unresolved
+    }
+}
+
+impl Drop for LoadedElf {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            #[cfg(windows)]
+            unsafe {
+                let _ = win_mem::VirtualFree(
+                    self.base.cast(),
+                    0,
+                    win_mem::MEM_RELEASE,
+                );
+            }
+            self.base = std::ptr::null_mut();
+            self.image_size = 0;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -585,5 +854,105 @@ mod tests {
         assert!(bionic_thunk_addr("__android_log_write").is_some());
         assert!(bionic_thunk_addr("usleep").is_some());
         assert_eq!(bionic_getpid(), std::process::id() as i32);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn resolves_live_ucrtbase_symbols() {
+        assert!(bionic_thunk_addr("malloc").is_some());
+        assert!(bionic_thunk_addr("free").is_some());
+        assert!(bionic_thunk_addr("memcpy").is_some());
+        assert!(bionic_thunk_addr("strlen").is_some());
+        assert!(bionic_thunk_addr("strcmp").is_some());
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn loads_and_executes_x86_64_elf64_in_memory() {
+        // Synthetic ELF64 x86_64 shared library layout:
+        // 0x000: ELF header (64)
+        // 0x040: PT_LOAD (56) covering [0x000..0x400)
+        // 0x080: 3 section headers: NULL, .dynsym (link=.dynstr), .dynstr, .rela.dyn (4 total at 0x080..0x180)
+        // 0x200: fn answer(): mov eax, 42; ret
+        // 0x210: fn call_getpid(): mov rax, [rip + (0x300 - 0x217)]; jmp rax
+        // 0x300: GOT slot patched by R_X86_64_GLOB_DAT -> bionic_getpid
+        // 0x320: .dynstr
+        // 0x360: .dynsym (4 entries * 24 = 96 bytes -> 0x3C0)
+        // 0x3C0: .rela.dyn (1 entry * 24 = 24 bytes -> 0x3D8)
+        let mut buf = vec![0u8; 0x400];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELF64
+        buf[5] = 1; // LE
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        buf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[40..48].copy_from_slice(&0x80u64.to_le_bytes()); // e_shoff
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        buf[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
+
+        // PT_LOAD: offset 0, vaddr 0, filesz 0x400, memsz 0x400
+        let ph = 64;
+        buf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        buf[ph + 32..ph + 40].copy_from_slice(&0x400u64.to_le_bytes());
+        buf[ph + 40..ph + 48].copy_from_slice(&0x400u64.to_le_bytes());
+
+        // Code
+        buf[0x200..0x206].copy_from_slice(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
+        let disp: i32 = 0x300 - 0x217;
+        buf[0x210..0x213].copy_from_slice(&[0x48, 0x8B, 0x05]);
+        buf[0x213..0x217].copy_from_slice(&disp.to_le_bytes());
+        buf[0x217..0x219].copy_from_slice(&[0xFF, 0xE0]);
+
+        // .dynstr at 0x320
+        let dynstr = b"\0answer\0call_getpid\0getpid\0";
+        buf[0x320..0x320 + dynstr.len()].copy_from_slice(dynstr);
+
+        // .dynsym at 0x360: [0]=NULL, [1]=answer(0x200), [2]=call_getpid(0x210), [3]=getpid(UNDEF)
+        let write_sym = |b: &mut [u8], idx: usize, name_off: u32, shndx: u16, value: u64| {
+            let off = 0x360 + idx * 24;
+            b[off..off + 4].copy_from_slice(&name_off.to_le_bytes());
+            b[off + 6..off + 8].copy_from_slice(&shndx.to_le_bytes());
+            b[off + 8..off + 16].copy_from_slice(&value.to_le_bytes());
+        };
+        write_sym(&mut buf, 1, 1, 1, 0x200);
+        write_sym(&mut buf, 2, 8, 1, 0x210);
+        write_sym(&mut buf, 3, 20, 0, 0);
+
+        // .rela.dyn at 0x3C0: R_X86_64_GLOB_DAT (6) for sym 3 at offset 0x300
+        buf[0x3C0..0x3C8].copy_from_slice(&0x300u64.to_le_bytes());
+        let r_info: u64 = (3u64 << 32) | 6u64;
+        buf[0x3C8..0x3D0].copy_from_slice(&r_info.to_le_bytes());
+
+        // Section header 1: .dynsym (type 11, offset 0x360, size 96, link 2, entsize 24)
+        let s1 = 0x80 + 64;
+        buf[s1 + 4..s1 + 8].copy_from_slice(&11u32.to_le_bytes());
+        buf[s1 + 24..s1 + 32].copy_from_slice(&0x360u64.to_le_bytes());
+        buf[s1 + 32..s1 + 40].copy_from_slice(&96u64.to_le_bytes());
+        buf[s1 + 40..s1 + 44].copy_from_slice(&2u32.to_le_bytes());
+        buf[s1 + 56..s1 + 64].copy_from_slice(&24u64.to_le_bytes());
+
+        // Section header 2: .dynstr (type 3, offset 0x320, size dynstr.len())
+        let s2 = 0x80 + 128;
+        buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes());
+        buf[s2 + 24..s2 + 32].copy_from_slice(&0x320u64.to_le_bytes());
+        buf[s2 + 32..s2 + 40].copy_from_slice(&(dynstr.len() as u64).to_le_bytes());
+
+        // Section header 3: .rela.dyn (type 4, offset 0x3C0, size 24, entsize 24)
+        let s3 = 0x80 + 192;
+        buf[s3 + 4..s3 + 8].copy_from_slice(&4u32.to_le_bytes());
+        buf[s3 + 24..s3 + 32].copy_from_slice(&0x3C0u64.to_le_bytes());
+        buf[s3 + 32..s3 + 40].copy_from_slice(&24u64.to_le_bytes());
+        buf[s3 + 56..s3 + 64].copy_from_slice(&24u64.to_le_bytes());
+
+        let loaded = LoadedElf::load(&buf).expect("LoadedElf::load should succeed");
+        assert!(loaded.unresolved().is_empty());
+        let answer_ptr = loaded.symbol_addr("answer").expect("answer export");
+        let getpid_ptr = loaded.symbol_addr("call_getpid").expect("call_getpid export");
+        let answer_fn: extern "C" fn() -> i32 = unsafe { std::mem::transmute(answer_ptr) };
+        let call_getpid_fn: extern "C" fn() -> i32 = unsafe { std::mem::transmute(getpid_ptr) };
+        assert_eq!(answer_fn(), 42);
+        assert_eq!(call_getpid_fn(), std::process::id() as i32);
     }
 }

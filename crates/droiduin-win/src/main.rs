@@ -781,6 +781,15 @@ extern "system" fn native_loader_nload(
                 && let Ok(bytes) = fs::read(&path_str)
                 && let Ok(info) = elf_loader::parse_elf64(&bytes)
             {
+                if info.machine == elf_loader::EM_X86_64
+                    && let Ok(loaded) = elf_loader::LoadedElf::load(&bytes)
+                    && loaded.unresolved().is_empty()
+                {
+                    let on_load = loaded.symbol_addr("JNI_OnLoad").unwrap_or(0) as jlong;
+                    Box::leak(Box::new(loaded));
+                    println!("[native] loaded x86_64 ELF via Bionic->UCRT shim: {path_str}");
+                    return on_load;
+                }
                 let (shimmed, missing) = elf_loader::parse_elf64_symbols(&bytes)
                     .map(|s| elf_loader::classify_imports(&s.undefined_imports))
                     .unwrap_or_default();

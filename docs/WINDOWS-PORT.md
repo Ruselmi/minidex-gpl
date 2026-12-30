@@ -369,7 +369,34 @@ jalur Linux:
     attach(com.aster.music.MainActivity): ATTACHED OK
   W/RemoteBroadcasts: Receiver for com.aster.music.action.TOGGLE_PLAYBACK not visible outside this process
   W/RemoteBroadcasts: Receiver for com.rushtune.MUSIC_ALARM not visible outside this process
-  ## Tahap 6b — **MILESTONE: `MainActivity.onCreate(null): RETURNED OK` di Windows!**
+  ## Tahap 7 — selesai di branch ini (In-memory Bionic ELF64 x86_64 → UCRT loader `LoadedElf`)
+
+1. **`crates/droiduin-win/src/elf_loader.rs`**:
+   - `LoadedElf::load(&bytes)`: memetakan segmen `PT_LOAD` ELF64 `EM_X86_64` ke
+     memori eksekusi Windows (`VirtualAlloc` `PAGE_EXECUTE_READWRITE`),
+     mengurai `.dynsym` & `SHT_RELA`, lalu menerapkan relokasi
+     `R_X86_64_RELATIVE`, `R_X86_64_GLOB_DAT`, `R_X86_64_JUMP_SLOT`, dan
+     `R_X86_64_64`.
+   - Resolusi dinamis **`ucrtbase.dll`** (`LoadLibraryA` + `GetProcAddress`)
+     untuk `malloc`, `free`, `calloc`, `realloc`, `memcpy`, `memmove`, `memset`,
+     `memcmp`, `strlen`, `strcmp`, `strncmp`, `strcpy`, `abort`, plus thunk
+     C-ABI Droiduin (`__android_log_write`, `usleep`, `getpid`).
+   - Test live Windows x86_64:
+     - `loads_and_executes_x86_64_elf64_in_memory`: `answer() == 42` dan
+       `call_getpid() == std::process::id()` lewat slot GOT `R_X86_64_GLOB_DAT`.
+     - `resolves_live_ucrtbase_symbols`: `malloc`, `free`, `memcpy`, `strlen`,
+       `strcmp` ter-resolve live dari `ucrtbase.dll`.
+2. **`crates/droiduin-win/src/main.rs`**:
+   - `NativeLoader.nLoad` otomatis mencoba `LoadedElf::load()` untuk `.so`
+     `EM_X86_64` bila `libloading::Library::new()` gagal, dan memanggil
+     `JNI_OnLoad`.
+3. **Verifikasi akhir:**
+   - `cargo test` 8 crate: **`373 passed, 0 failed, 3 ignored`** (0 warning).
+   - Bundel portabel: `target/dist/droiduin-windows-x86_64.zip` (**`74.78 MB`**).
+   - Batas jujur: `.so` **ARM64/ARM** (`EM_AARCH64`/`EM_ARM`) tetap mengembalikan
+     `ElfError::UnsupportedArch` sampai tersedia translator/emulator ARM64.
+
+## Tahap 6b — **MILESTONE: `MainActivity.onCreate(null): RETURNED OK` di Windows!**
 
 1. **Layer 2 (`WebViewHost` JNI — `crates/droiduin-win/src/webview_jni.rs`):**
    - Registrasi 39/39 native method `android/webkit/WebViewHost` (cookie jar
