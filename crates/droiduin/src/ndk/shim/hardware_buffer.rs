@@ -11,8 +11,9 @@
 //! reference and reaches the bytes as a direct `ByteBuffer`.
 //!
 //! GL: `eglCreateImageKHR(EGL_NATIVE_BUFFER_ANDROID)` ([`super::egl`]) gives a buffer a host
-//! texture ([`super::buffer_texture`]) on first import, and each image holds a reference to
-//! the buffer until `eglDestroyImageKHR`. Once a buffer has its texture, a CPU-read lock of a
+//! texture ([`super::buffer_texture`]) on first import. All its imports are one host image, which
+//! lives as long as the buffer; each holds a reference to the buffer until its
+//! `eglDestroyImageKHR`. Once a buffer has its texture, a CPU-read lock of a
 //! GPU-writable buffer (and the Java `ByteBuffer`) reads the texture back first, and the
 //! `unlock` of a CPU-write lock uploads the memory. An acquire fence is waited for (`poll` on
 //! the sync file) and closed; `unlock` returns no fence (-1): the work is done when it returns.
@@ -230,6 +231,10 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // Before the mirror destroys its image: the driver may give the handle out again.
+        if let Some(m) = &*self.mirror() {
+            images().remove(&m.image());
+        }
         let mut live = live();
         // Not if the same buffer was received anew after the last reference went.
         if live.get(&self.id) == Some(&(&raw const *self as usize)) {
@@ -721,14 +726,23 @@ pub(super) fn wait_fence(fence: i32) {
     }
 }
 
-/// Live images of our buffers (`EGLImage` -> `Buffer*`), each holding a reference.
-fn images() -> MutexGuard<'static, HashMap<usize, usize>> {
-    static IMAGES: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(Mutex::default);
+/// A buffer's host image as handed out by [`create_image`].
+struct Image {
+    /// The `Buffer*`.
+    buffer: usize,
+    /// The times it was handed out and not destroyed yet, each holding a buffer reference.
+    handles: usize,
+}
+
+/// The images of this process's buffers, by display and `EGLImage`, each listed from its first
+/// import until its buffer is freed.
+fn images() -> MutexGuard<'static, HashMap<(usize, usize), Image>> {
+    static IMAGES: LazyLock<Mutex<HashMap<(usize, usize), Image>>> = LazyLock::new(Mutex::default);
     IMAGES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `eglCreateImageKHR(dpy, EGL_NATIVE_BUFFER_ANDROID, client)`: a new image of the client
-/// buffer ([`of_client`]), 0 if it has no GL form.
+/// `eglCreateImageKHR(dpy, EGL_NATIVE_BUFFER_ANDROID, client)`: the image of the client buffer
+/// ([`of_client`]), for [`destroy_image`] to give back; 0 if it has no GL form.
 ///
 /// # Safety
 /// `client` is null, a live buffer or a live buffer's [`WindowBuffer`].
@@ -750,23 +764,36 @@ pub(super) unsafe fn create_image(dpy: usize, client: *mut c_void) -> usize {
         // SAFETY: the mirror lock serializes our own access.
         *gl = Mirror::new(dpy, (d.width, d.height), d.format, unsafe { buf.layer0() });
     }
-    let image = gl.as_ref().map_or(0, |m| m.image(dpy));
-    drop(gl);
-    if image != 0 {
-        // SAFETY: per the contract; the image's reference, dropped in `image_destroyed`.
-        unsafe { acquire_ref(b) };
-        images().insert(image, b as usize);
-    }
-    image
+    // A buffer's texture is on the display that imported it first.
+    let Some(key) = gl.as_ref().map(Mirror::image).filter(|k| k.0 == dpy) else {
+        return 0;
+    };
+    // SAFETY: per the contract; the handle's reference, dropped in `destroy_image`.
+    unsafe { acquire_ref(b) };
+    let new = Image {
+        buffer: b as usize,
+        handles: 0,
+    };
+    images().entry(key).or_insert(new).handles += 1;
+    key.1
 }
 
-/// `eglDestroyImageKHR` destroyed `image`: drops its buffer reference if it is one of ours.
-pub(super) fn image_destroyed(image: usize) {
-    let b = images().remove(&image);
-    if let Some(b) = b {
-        // SAFETY: the reference `create_image` took.
-        unsafe { release_ref(b as *mut Buffer) };
-    }
+/// `eglDestroyImageKHR(dpy, image)` of a buffer's image: gives one handle of it back, or
+/// `Some(false)` if none is out. The host's image stays, for the buffer's other users. `None`:
+/// not a buffer's image.
+pub(super) fn destroy_image(dpy: usize, image: usize) -> Option<bool> {
+    let b = {
+        let mut images = images();
+        let image = images.get_mut(&(dpy, image))?;
+        if image.handles == 0 {
+            return Some(false);
+        }
+        image.handles -= 1;
+        image.buffer
+    };
+    // SAFETY: the reference `create_image` took. The list is unlocked: freeing locks it.
+    unsafe { release_ref(b as *mut Buffer) };
+    Some(true)
 }
 
 /// # Safety
@@ -1057,7 +1084,7 @@ mod tests {
         os::{fd::AsRawFd as _, unix::net::UnixStream},
     };
 
-    use super::*;
+    use super::{super::egl::host, *};
 
     fn desc(width: u32, height: u32, format: u32) -> Desc {
         Desc {
@@ -1225,5 +1252,56 @@ mod tests {
         }
         // SAFETY: as above.
         assert_eq!(unsafe { is_supported(&desc(64, 1, BLOB)) }, 1);
+    }
+
+    /// A display of the machine's EGL that needs no window system, `None` where there is none.
+    fn display() -> Option<usize> {
+        const PLATFORM_DEVICE_EXT: u32 = 0x313F;
+        type Devices = unsafe extern "C" fn(i32, *mut usize, *mut i32) -> u32;
+        type Display = unsafe extern "C" fn(u32, usize, *const i32) -> usize;
+        type Initialize = unsafe extern "C" fn(usize, *mut i32, *mut i32) -> u32;
+        let devices: Devices = host(c"eglQueryDevicesEXT")?;
+        let display: Display = host(c"eglGetPlatformDisplayEXT")?;
+        let initialize: Initialize = host(c"eglInitialize")?;
+        let (mut all, mut n) = ([0; 8], 0);
+        let null = std::ptr::null_mut();
+        // SAFETY: room for 8 devices, an empty attribute list, no version wanted.
+        unsafe {
+            devices(all.len() as i32, all.as_mut_ptr(), &mut n);
+            all[..n.clamp(0, 8) as usize]
+                .iter()
+                .map(|&d| display(PLATFORM_DEVICE_EXT, d, std::ptr::null()))
+                .find(|&d| d != 0 && initialize(d, null, null) != 0)
+        }
+    }
+
+    #[test]
+    fn imports_share_an_image_that_outlives_each() {
+        let Some(dpy) = display() else {
+            eprintln!("skipped: no EGL device");
+            return;
+        };
+        let mut b = std::ptr::null_mut();
+        // SAFETY: valid pointers throughout; `b` is live until its last `release`.
+        unsafe {
+            assert_eq!(allocate(&desc(4, 4, RGBA_8888), &mut b), OK);
+            let image = create_image(dpy, b.cast());
+            if image == 0 {
+                eprintln!("skipped: no GLES 3 images");
+                return release(b);
+            }
+            // NVIDIA refuses a second host image while the first lives.
+            assert_eq!(create_image(dpy, b.cast()), image);
+            assert_eq!((*b).refs.load(Ordering::Relaxed), 3);
+            assert_eq!(destroy_image(dpy, image), Some(true));
+            assert_eq!(destroy_image(dpy, image), Some(true));
+            assert_eq!(destroy_image(dpy, image), Some(false), "all given back");
+            assert_eq!((*b).refs.load(Ordering::Relaxed), 1);
+            assert_eq!(create_image(dpy, b.cast()), image, "imported again");
+            release(b);
+            assert_eq!((*b).refs.load(Ordering::Relaxed), 1, "the image holds it");
+            assert_eq!(destroy_image(dpy, image), Some(true));
+        }
+        assert!(!images().values().any(|i| i.buffer == b as usize), "freed");
     }
 }

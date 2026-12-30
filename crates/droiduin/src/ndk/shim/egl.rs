@@ -13,9 +13,10 @@
 //!   `eglGetError` follow our window surfaces; `eglGetProcAddress` answers these too.
 //! - `eglPresentationTimeANDROID` is accepted and ignored.
 //! - `AHardwareBuffer`s as images: `eglGetNativeClientBufferANDROID` returns the buffer
-//!   itself, and `eglCreateImageKHR`/`eglCreateImage` with `EGL_NATIVE_BUFFER_ANDROID` make a
-//!   host image of its texture ([`super::hardware_buffer`]); `eglDestroyImageKHR` drops the
-//!   image's buffer reference. `eglQueryString(EGL_EXTENSIONS)` of a display adds
+//!   itself, and `eglCreateImageKHR`/`eglCreateImage` with `EGL_NATIVE_BUFFER_ANDROID` hand
+//!   out the host image of its texture ([`super::hardware_buffer`]), which the buffer's imports
+//!   share; `eglDestroyImageKHR` drops one import's buffer reference.
+//!   `eglQueryString(EGL_EXTENSIONS)` of a display adds
 //!   [`NATIVE_BUFFER_EXTENSIONS`]. Other image targets are the host's.
 //! - On Mesa's software Wayland EGL, `eglQueryString(EGL_EXTENSIONS)` leaves out contexts
 //!   without a config ([`software_wayland`]: a Mesa crash).
@@ -412,16 +413,17 @@ unsafe extern "C" fn create_image(
 }
 
 unsafe extern "C" fn destroy_image(dpy: Dpy, image: usize) -> B {
+    match hardware_buffer::destroy_image(dpy, image) {
+        Some(true) => return 1,
+        Some(false) => return fail(BAD_PARAMETER),
+        None => {}
+    }
     type F = unsafe extern "C" fn(Dpy, usize) -> B;
     let Some(f) = host::<F>(c"eglDestroyImageKHR").or_else(|| host::<F>(c"eglDestroyImage")) else {
         return fail(NOT_INITIALIZED);
     };
     // SAFETY: forwarding the app's arguments.
-    let ok = unsafe { f(dpy, image) };
-    if ok != 0 {
-        hardware_buffer::image_destroyed(image);
-    }
-    ok
+    unsafe { f(dpy, image) }
 }
 
 /// `eglQueryString`; a display's `EGL_EXTENSIONS` also lists [`NATIVE_BUFFER_EXTENSIONS`]

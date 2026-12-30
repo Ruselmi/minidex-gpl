@@ -243,10 +243,8 @@ impl Exports {
 fn export(buffer: &Held, id: u64, size: (i32, i32)) -> Option<Export> {
     type Query = unsafe extern "C" fn(usize, usize, *mut i32, *mut i32, *mut u64) -> u32;
     type Fds = unsafe extern "C" fn(usize, usize, *mut i32, *mut i32, *mut i32) -> u32;
-    type Destroy = unsafe extern "C" fn(usize, usize) -> u32;
     let query: Query = egl::host(c"eglExportDMABUFImageQueryMESA")?;
     let fds: Fds = egl::host(c"eglExportDMABUFImageMESA")?;
-    let destroy: Destroy = egl::host(c"eglDestroyImageKHR")?;
     let dpy = (platform()?.egl_default_display)();
     // SAFETY: a live buffer.
     let image = unsafe { hardware_buffer::create_image(dpy, buffer.raw()) };
@@ -258,7 +256,7 @@ fn export(buffer: &Held, id: u64, size: (i32, i32)) -> Option<Export> {
     let (mut strides, mut offsets) = ([0; PLANES], [0; PLANES]);
     // SAFETY: a live image of `dpy`; every out parameter has room for the planes counted.
     let exported = unsafe {
-        let ok = query(dpy, image, &mut fourcc, &mut count, &mut modifier) != 0
+        query(dpy, image, &mut fourcc, &mut count, &mut modifier) != 0
             && fourcc as u32 == ABGR8888
             && (1..=PLANES as i32).contains(&count)
             && fds(
@@ -267,11 +265,9 @@ fn export(buffer: &Held, id: u64, size: (i32, i32)) -> Option<Export> {
                 raw.as_mut_ptr(),
                 strides.as_mut_ptr(),
                 offsets.as_mut_ptr(),
-            ) != 0;
-        destroy(dpy, image);
-        ok
+            ) != 0
     };
-    hardware_buffer::image_destroyed(image);
+    hardware_buffer::destroy_image(dpy, image);
     let mut planes: Vec<(OwnedFd, u32, u32)> = Vec::new();
     for i in 0..count.clamp(0, PLANES as i32) as usize {
         let fd = if raw[i] >= 0 {
