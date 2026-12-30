@@ -211,7 +211,6 @@ strip_tree() {
     com.android.hardware.nfc.apex \
     com.google.cf.ir.apex \
     com.google.cf.oemlock.apex \
-    com.android.hardware.npu.cf.apex \
     com.android.hardware.weaver.cf.apex \
     com.google.cf.identity.apex \
     com.android.hardware.contexthub.apex \
@@ -255,7 +254,7 @@ strip_tree() {
                camera.provider keymint.rust_cf gatekeeper.cf \
                oemlock weaver identity contexthub vibrator \
                secure_element confirmationui cas tetheroffload \
-               rebootescrow authsecret dumpstate npu.cf ir-service \
+               rebootescrow authsecret dumpstate ir-service \
                light sensors \
                wifi-service wifi.supplicant; do
       if [ "$PROFILE" = "ultralight" ]; then
