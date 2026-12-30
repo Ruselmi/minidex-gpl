@@ -110,7 +110,7 @@ jobs:
           ls -lhR boot_out init_out vendor_out
           cp boot_out/kernel ./kernel
           # initrd = generic ramdisk + vendor ramdisk (frame lz4 berurutan)
-          cat init_out/ramdisk vendor_out/vendor_ramdisk > ./initrd.img
+          cat init_out/ramdisk vendor_out/vendor_ramdisk00 > ./initrd.img
           ls -lh kernel initrd.img
           file kernel initrd.img || true
 
