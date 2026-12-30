@@ -255,7 +255,7 @@ strip_tree() {
                oemlock weaver identity contexthub vibrator \
                secure_element confirmationui cas tetheroffload \
                rebootescrow authsecret dumpstate ir-service \
-               light sensors \
+               light sensors biometrics fingerprint face \
                wifi-service wifi.supplicant; do
       if [ "$PROFILE" = "ultralight" ]; then
         case "$pat" in gnss|camera.provider|vibrator|wifi-service|wifi.supplicant|wpa_supplicant) continue ;; esac
@@ -410,6 +410,14 @@ strip_tree() {
                   com.android.hardware.biometrics.face.virtual.apex \
                   com.android.hardware.biometrics.fingerprint.virtual.apex; do
         rm -f "$ROOT/apex/$apex" "$ROOT/system/apex/$apex" "$rdir/apex/$apex"
+      done
+      for pdir in "$ROOT/etc/permissions" "$ROOT/vendor/etc/permissions" \
+                  "$ROOT/system/etc/permissions" "$ROOT/system_ext/etc/permissions" \
+                  "$ROOT/product/etc/permissions"; do
+        [ -d "$pdir" ] || continue
+        find "$pdir" -maxdepth 1 -type f \
+          \( -iname "*fingerprint*.xml" -o -iname "*biometrics.face*.xml" \) \
+          -delete 2>/dev/null || true
       done
       # APEX sistem lain (virt/bt/cellbroadcast/adservices/
       # healthfitness/ondevicepersonalization/nfcservices/webapp/
