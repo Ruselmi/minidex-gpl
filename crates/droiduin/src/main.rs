@@ -359,6 +359,8 @@ fn main() {
         // Internal: `consent` starts it for a permission prompt or the account chooser.
         Some("system-dialog") => display::system_dialog::run(&args[1..]),
         Some("translate") => translate::run(&args[1..]),
+        // Internal: `translate::AppJar::update_confined` runs it, confined.
+        Some("translate-apk") => translate::translate_apk(&args[1..]),
         // Internal: an app's VPN owner starts it (`sandbox::net::vpn`).
         Some("vpn-net") => sandbox::net::vpn::holder::main(&args[1..]),
         // Internal: `run` runs it before the sandbox when the app's translation is stale.

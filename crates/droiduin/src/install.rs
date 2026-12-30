@@ -91,10 +91,9 @@ use crate::{
     apk_set::{ApkSet, SPLIT_PREFIX, app_apks, check_space, copy_entry},
     bundle::{self, Bundle},
     desktop,
-    jvm::JvmClassInfo,
     manifest::{self, Manifest},
     native_libs::NativeLibs,
-    run::{VmArgs, app_vm},
+    run::VmArgs,
     shortcuts,
     signers::{self, Overrides, check_reserved, check_same_signers, store_signers},
     translate::AppJar,
@@ -631,13 +630,11 @@ fn translate(prefix: &Prefix, framework: &Path, apk: &Path) -> Result<()> {
     // Recorded with the old jar.
     crate::cds::remove_caches(&app_dir, None);
     let class_path = crate::run::class_path(framework, &libraries);
-    let vm = app_vm(framework, &class_path, None, Vec::new())?;
-    let t0 = std::time::Instant::now();
-    jar.update(&JvmClassInfo::with_vm(&vm, &class_path))?;
+    let took = jar.update_confined(framework, &class_path, None, &[])?;
     println!(
         "Translated {} for this version ({} s)",
         manifest.package,
-        t0.elapsed().as_secs()
+        took.as_secs()
     );
     Ok(())
 }
@@ -687,13 +684,12 @@ fn install_files(
     crate::app_locales::record(&base, manifest, app_dir)?;
 
     let class_path = crate::run::class_path(framework, libraries);
-    let vm = app_vm(
+    jar.update_confined(
         framework,
         &class_path,
         vm_args.lib.as_deref(),
-        vm_args.opts.clone(),
+        &vm_args.opts,
     )?;
-    jar.update(&JvmClassInfo::with_vm(&vm, &class_path))?;
 
     crate::icons::render(framework, app_dir, manifest, &desktop::data_home()?)
 }
