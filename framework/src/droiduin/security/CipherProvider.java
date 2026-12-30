@@ -1,5 +1,7 @@
 package droiduin.security;
 
+import android.security.keystore.UserNotAuthenticatedException;
+
 import java.security.AlgorithmParameters;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
@@ -8,6 +10,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
 import java.security.Provider;
 import java.security.SecureRandom;
+import java.security.interfaces.RSAKey;
 import java.security.spec.AlgorithmParameterSpec;
 import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
@@ -95,6 +98,9 @@ public final class CipherProvider extends Provider {
 
             @Override
             public boolean supportsParameter(Object key) {
+                if (key instanceof AuthBoundKey) {
+                    return false; // KeystoreProvider's
+                }
                 return !transformation.equals(jdkTransformation)
                         || transformation.contains("/GCM/")
                         || key instanceof SecretKey secret && secret.getEncoded() != null
@@ -103,8 +109,17 @@ public final class CipherProvider extends Provider {
         });
     }
 
-    private static final class Spi extends CipherSpi {
+    /**
+     * The JDK's cipher. {@link KeystoreProvider} offers it too, for keys that need user
+     * authentication ({@link AuthBoundKey}): without that, an update gives nothing and
+     * {@code doFinal} fails, as in AOSP's {@code AndroidKeyStoreCipherSpiBase} (neither can
+     * throw {@link UserNotAuthenticatedException} itself; it is the cause).
+     */
+    static final class Spi extends CipherSpi {
         private final Cipher jdk;
+        private final UserAuth.Gate gate = new UserAuth.Gate();
+        /** Why an update of this operation was dropped, which its {@code doFinal} reports. */
+        private UserNotAuthenticatedException dropped;
         private final String algorithm;
         /** The transformation's mode and padding, as asked for. */
         private final String mode;
@@ -122,7 +137,45 @@ public final class CipherProvider extends Provider {
             padding = parts[2];
         }
 
-        /** {@code key} under the name the JDK's cipher wants. */
+        /** Begins with {@code key}: that key under the name the JDK's cipher wants. */
+        private Key begin(Key key) throws InvalidKeyException {
+            dropped = null;
+            return key(gate.begin(key));
+        }
+
+        /** Whether an update may go on; if not, {@link #finish} fails. */
+        private boolean updates() {
+            try {
+                if (dropped == null) {
+                    gate.check();
+                }
+            } catch (UserNotAuthenticatedException e) {
+                dropped = e;
+            }
+            return dropped == null;
+        }
+
+        /** Before the operation's result: throws unless all of it was authenticated. */
+        private void authenticated() throws UserNotAuthenticatedException {
+            if (dropped != null) {
+                UserNotAuthenticatedException e = dropped;
+                dropped = null;
+                gate.end();
+                throw e;
+            }
+            gate.check();
+        }
+
+        /** {@link #authenticated} for {@code doFinal}. */
+        private void finish() throws IllegalBlockSizeException {
+            try {
+                authenticated();
+            } catch (UserNotAuthenticatedException e) {
+                throw (IllegalBlockSizeException) new IllegalBlockSizeException(e.getMessage())
+                        .initCause(e);
+            }
+        }
+
         private Key key(Key key) {
             if (!(key instanceof SecretKey) || named(key, algorithm)) {
                 return key;
@@ -149,6 +202,7 @@ public final class CipherProvider extends Provider {
 
         @Override
         protected int engineGetBlockSize() {
+            gate.answer();
             return jdk.getBlockSize();
         }
 
@@ -169,6 +223,12 @@ public final class CipherProvider extends Provider {
 
         @Override
         protected int engineGetKeySize(Key key) throws InvalidKeyException {
+            if (key instanceof AuthBoundKey bound) {
+                key = bound.material();
+            }
+            if (key instanceof RSAKey rsa) {
+                return rsa.getModulus().bitLength();
+            }
             byte[] encoded = key.getEncoded();
             if (encoded == null) {
                 throw new InvalidKeyException("key has no encoding");
@@ -179,7 +239,7 @@ public final class CipherProvider extends Provider {
         @Override
         protected void engineInit(int opmode, Key key, SecureRandom random)
                 throws InvalidKeyException {
-            jdk.init(opmode, key(key), random);
+            jdk.init(opmode, begin(key), random);
         }
 
         @Override
@@ -189,73 +249,110 @@ public final class CipherProvider extends Provider {
             if (params instanceof IvParameterSpec iv && mode.equals("GCM")) {
                 params = new GCMParameterSpec(DEFAULT_TAG_BITS, iv.getIV());
             }
-            jdk.init(opmode, key(key), params, random);
+            jdk.init(opmode, begin(key), params, random);
         }
 
         @Override
         protected void engineInit(int opmode, Key key, AlgorithmParameters params,
                 SecureRandom random) throws InvalidKeyException,
                 InvalidAlgorithmParameterException {
-            jdk.init(opmode, key(key), params, random);
+            jdk.init(opmode, begin(key), params, random);
         }
 
         @Override
         protected void engineUpdateAAD(byte[] src, int offset, int len) {
-            jdk.updateAAD(src, offset, len);
+            if (updates()) {
+                jdk.updateAAD(src, offset, len);
+            }
         }
 
         @Override
         protected void engineUpdateAAD(java.nio.ByteBuffer src) {
-            jdk.updateAAD(src);
+            if (updates()) {
+                jdk.updateAAD(src);
+            }
         }
 
         @Override
         protected byte[] engineUpdate(byte[] input, int inputOffset, int inputLen) {
-            return jdk.update(input, inputOffset, inputLen);
+            return updates() ? jdk.update(input, inputOffset, inputLen) : null;
         }
 
         @Override
         protected int engineUpdate(byte[] input, int inputOffset, int inputLen, byte[] output,
                 int outputOffset) throws ShortBufferException {
-            return jdk.update(input, inputOffset, inputLen, output, outputOffset);
+            return updates() ? jdk.update(input, inputOffset, inputLen, output, outputOffset) : 0;
         }
 
         @Override
         protected int engineUpdate(java.nio.ByteBuffer input, java.nio.ByteBuffer output)
                 throws ShortBufferException {
-            return jdk.update(input, output);
+            return updates() ? jdk.update(input, output) : 0;
         }
 
         @Override
         protected byte[] engineDoFinal(byte[] input, int inputOffset, int inputLen)
                 throws IllegalBlockSizeException, BadPaddingException {
-            return input == null ? jdk.doFinal() : jdk.doFinal(input, inputOffset, inputLen);
+            finish();
+            try {
+                return input == null ? jdk.doFinal() : jdk.doFinal(input, inputOffset, inputLen);
+            } finally {
+                gate.end();
+            }
         }
 
         @Override
         protected int engineDoFinal(byte[] input, int inputOffset, int inputLen, byte[] output,
                 int outputOffset) throws ShortBufferException, IllegalBlockSizeException,
                 BadPaddingException {
-            return input == null ? jdk.doFinal(output, outputOffset)
-                    : jdk.doFinal(input, inputOffset, inputLen, output, outputOffset);
+            finish();
+            int n;
+            try {
+                n = input == null ? jdk.doFinal(output, outputOffset)
+                        : jdk.doFinal(input, inputOffset, inputLen, output, outputOffset);
+            } catch (IllegalBlockSizeException | BadPaddingException e) {
+                gate.end();
+                throw e;
+            }
+            gate.end(); // not when the output was too short: that can be tried again
+            return n;
         }
 
         @Override
         protected int engineDoFinal(java.nio.ByteBuffer input, java.nio.ByteBuffer output)
                 throws ShortBufferException, IllegalBlockSizeException, BadPaddingException {
-            return jdk.doFinal(input, output);
+            finish();
+            int n;
+            try {
+                n = jdk.doFinal(input, output);
+            } catch (IllegalBlockSizeException | BadPaddingException e) {
+                gate.end();
+                throw e;
+            }
+            gate.end();
+            return n;
         }
 
         @Override
         protected byte[] engineWrap(Key key) throws IllegalBlockSizeException,
                 InvalidKeyException {
-            return jdk.wrap(key);
+            authenticated();
+            try {
+                return jdk.wrap(key);
+            } finally {
+                gate.end();
+            }
         }
 
         @Override
         protected Key engineUnwrap(byte[] wrappedKey, String wrappedKeyAlgorithm,
                 int wrappedKeyType) throws InvalidKeyException, NoSuchAlgorithmException {
-            return jdk.unwrap(wrappedKey, wrappedKeyAlgorithm, wrappedKeyType);
+            authenticated();
+            try {
+                return jdk.unwrap(wrappedKey, wrappedKeyAlgorithm, wrappedKeyType);
+            } finally {
+                gate.end();
+            }
         }
     }
 }

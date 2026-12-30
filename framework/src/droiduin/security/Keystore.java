@@ -48,7 +48,8 @@ import javax.crypto.spec.SecretKeySpec;
  * {@code PURP} and each entry's purposes, in the same order. Files written before purposes were
  * kept end without that part; their keys are authorized for any purpose. Then magic
  * {@code LIMS} and each key's {@link KeyLimits}, in the same order (nothing for a certificate);
- * keys of files written before that report no limits.
+ * keys of files written before that report no limits. Then magic {@code AUTH} and the user
+ * authentication each key requires, likewise; keys of files written before that require none.
  */
 final class Keystore {
     static final int PRIVATE = 1;
@@ -64,15 +65,21 @@ final class Keystore {
     private static final int TAG_BITS = 128;
     private static final int PURPOSES_MAGIC = 0x50555250; // "PURP"
     private static final int LIMITS_MAGIC = 0x4c494d53; // "LIMS"
+    private static final int AUTH_MAGIC = 0x41555448; // "AUTH"
 
     /**
      * One alias's entry; the key is null for a trusted certificate. {@code purposes} are the
      * {@code KeyProperties.PURPOSE_*} bits the key is authorized for (0 for a certificate).
      * Only key import checks them ({@link WrappedKeyImport}): the JDK's ciphers don't.
-     * {@code limits} is null for a certificate.
+     * {@code limits} is null for a certificate. {@code key} is the JDK's key, for the store's
+     * own use; apps get {@link #handle}.
      */
     record Entry(int kind, long created, Key key, Certificate[] chain, int purposes,
             KeyLimits limits) {
+        /** The key as apps get it: without its material when it needs user authentication. */
+        Key handle() {
+            return AuthBoundKey.handle(key, limits);
+        }
     }
 
     /**
@@ -135,7 +142,7 @@ final class Keystore {
         refresh();
         for (java.util.Map.Entry<String, Entry> e : mEntries.entrySet()) {
             Entry entry = e.getValue();
-            if (key.equals(entry.key())) return entry.limits().info(e.getKey(), entry);
+            if (key.equals(entry.handle())) return entry.limits().info(e.getKey(), entry);
         }
         return null;
     }
@@ -269,6 +276,16 @@ final class Keystore {
                             entry.chain(), entry.purposes(), KeyLimits.read(in)));
                 }
             }
+            if (in.available() > 0) {
+                if (in.readInt() != AUTH_MAGIC) throw new IOException("bad authentication");
+                for (java.util.Map.Entry<String, Entry> e : mEntries.entrySet()) {
+                    Entry entry = e.getValue();
+                    if (entry.key() == null) continue;
+                    e.setValue(new Entry(entry.kind(), entry.created(), entry.key(),
+                            entry.chain(), entry.purposes(),
+                            entry.limits().readAuthentication(in)));
+                }
+            }
         } catch (IOException | GeneralSecurityException e) {
             // A damaged store loses its keys, as a wiped keystore does on Android.
             android.util.Log.w("AndroidKeystore", "Cannot read " + mFile + ", starting empty", e);
@@ -305,6 +322,10 @@ final class Keystore {
             out.writeInt(LIMITS_MAGIC);
             for (Entry entry : mEntries.values()) {
                 if (entry.key() != null) entry.limits().write(out);
+            }
+            out.writeInt(AUTH_MAGIC);
+            for (Entry entry : mEntries.values()) {
+                if (entry.key() != null) entry.limits().writeAuthentication(out);
             }
             out.flush();
             SecretKeySpec sealing = sealingKey();
