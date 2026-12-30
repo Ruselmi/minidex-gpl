@@ -294,7 +294,7 @@ jobs:
           echo "BOOTED1=$BOOTED" | tee boot-result.txt
           if [ "$BOOTED" = "1" ]; then
             echo "== pre-compile OAT (boot 1) =="
-            adb -s vsock:3:5555 shell cmd package compile -m speed -a || true
+            timeout 240 adb -s vsock:3:5555 shell cmd package compile -m speed-profile -a || true
             adb -s vsock:3:5555 shell sync || true
             cp boot.log boot1.log
             adb -s vsock:3:5555 shell reboot -p || true
