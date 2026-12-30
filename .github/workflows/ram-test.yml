@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mem: [6144]
+        mem: [6144, 3072, 2048, 1536, 1024]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
