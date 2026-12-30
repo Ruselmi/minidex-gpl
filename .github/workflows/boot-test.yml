@@ -53,6 +53,7 @@ jobs:
             libwayland-client0 libx11-6 libcap2 libfdt1 libssl3 \
             libvirglrenderer1 libepoxy0 libdrm2 libgbm1 || \
           sudo apt-get install -y -qq zstd gdisk e2fsprogs unzip curl lz4
+          curl -fsSL -o /tmp/pt.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip && unzip -oq /tmp/pt.zip -d /tmp && sudo ln -sf /tmp/platform-tools/adb /usr/local/bin/adb && adb version
 
       - name: Download crosvm Linux release
         env:
