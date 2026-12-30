@@ -257,7 +257,11 @@ jobs:
           python3 scripts/input_server.py > input-server.log 2>&1 &
           echo "input_server pid=$!"
           sleep 1; ls -l /tmp/minidex-*.sock; cat input-server.log
-          # crosvm di background agar adb vsock bisa poll selama boot
+          # crosvm di background agar adb vsock bisa poll selama boot.
+          # Fungsi agar bisa boot dua kali di disk yang sama: boot 1
+          # memanaskan userdata + pre-compile, boot 2 terukur tanpa
+          # dexopt ulang (data persisten).
+          run_crosvm() {
           timeout "${{ inputs.timeout_seconds || '300' }}" ./crosvm-linux-x86_64 run \
             --disable-sandbox \
             --cpus 4 \
@@ -270,9 +274,11 @@ jobs:
             --input mouse[path=/tmp/minidex-mouse.sock] \
             --vsock cid=3 \
             --net tap-name=cvd-mtap-01,mac=00:1a:11:00:00:01 \
-            --params "console=ttyS0 loglevel=8 ignore_loglevel printk.devkmsg=on earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 androidboot.lcd_density=320 androidboot.serialno=MINIDEX0001 androidboot.ddr_size=6144MB androidboot.setupwizard_mode=DISABLED androidboot.enable_bootanimation=0 androidboot.enable_confirmationui=0 androidboot.serialconsole=0 androidboot.fstab_suffix=cf.ext4.none androidboot.wifi_impl=virt_wifi androidboot.hw_timeout_multiplier=3 androidboot.hypervisor.version=cf-crosvm androidboot.hypervisor.vm.supported=1 androidboot.hypervisor.protected_vm.supported=0 androidboot.cuttlefish_service_bluetooth_checker=false androidboot.audio.tinyalsa.ignore_output=true androidboot.audio.tinyalsa.simulate_input=true androidboot.cpuvulkan.version=4206592 androidboot.hardware.gralloc=minigbm androidboot.hardware.hwcomposer=ranchu androidboot.hardware.hwcomposer.display_finder_mode=drm androidboot.hardware.hwcomposer.display_framebuffer_format=rgba androidboot.hardware.egl=angle androidboot.hardware.vulkan=pastel androidboot.opengles.version=196609 androidboot.hardware.guest_disable_renderer_preload=true androidboot.vendor.apex.com.android.hardware.keymint=com.android.hardware.keymint.rust_nonsecure androidboot.vendor.apex.com.android.hardware.gatekeeper=com.android.hardware.gatekeeper.nonsecure androidboot.vendor.apex.com.android.hardware.weaver=none androidboot.vendor.apex.com.android.hardware.strongbox=none androidboot.vendor.apex.com.android.hardware.graphics.composer=com.android.hardware.graphics.composer.ranchu androidboot.vendor.apex.com.google.emulated.camera.provider.hal=com.google.emulated.camera.provider.hal.v4l2 androidboot.vendor.apex.com.android.wifi.hal=com.android.hardware.wifi androidboot.boot_devices=pci0000:00/0000:00:04.0 reboot=t panic=-1" \
+            --params "console=ttyS0 loglevel=6 printk.devkmsg=off earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 androidboot.lcd_density=320 androidboot.serialno=MINIDEX0001 androidboot.ddr_size=6144MB androidboot.setupwizard_mode=DISABLED androidboot.enable_bootanimation=0 androidboot.enable_confirmationui=0 androidboot.serialconsole=0 androidboot.fstab_suffix=cf.ext4.none androidboot.wifi_impl=virt_wifi androidboot.hw_timeout_multiplier=1 androidboot.hypervisor.version=cf-crosvm androidboot.hypervisor.vm.supported=1 androidboot.hypervisor.protected_vm.supported=0 androidboot.cuttlefish_service_bluetooth_checker=false androidboot.audio.tinyalsa.ignore_output=true androidboot.audio.tinyalsa.simulate_input=true androidboot.cpuvulkan.version=4206592 androidboot.hardware.gralloc=minigbm androidboot.hardware.hwcomposer=ranchu androidboot.hardware.hwcomposer.display_finder_mode=drm androidboot.hardware.hwcomposer.display_framebuffer_format=rgba androidboot.hardware.egl=angle androidboot.hardware.vulkan=pastel androidboot.opengles.version=196609 androidboot.hardware.guest_disable_renderer_preload=true androidboot.vendor.apex.com.android.hardware.keymint=com.android.hardware.keymint.rust_nonsecure androidboot.vendor.apex.com.android.hardware.gatekeeper=com.android.hardware.gatekeeper.nonsecure androidboot.vendor.apex.com.android.hardware.weaver=none androidboot.vendor.apex.com.android.hardware.strongbox=none androidboot.vendor.apex.com.android.hardware.graphics.composer=com.android.hardware.graphics.composer.ranchu androidboot.vendor.apex.com.google.emulated.camera.provider.hal=com.google.emulated.camera.provider.hal.v4l2 androidboot.vendor.apex.com.android.wifi.hal=com.android.hardware.wifi androidboot.boot_devices=pci0000:00/0000:00:04.0 reboot=t panic=-1" \
             kernel --initrd initrd.img > crosvm.log 2>&1 &
           CROSVM_PID=$!
+          }
+          run_crosvm
           echo "crosvm pid=$CROSVM_PID"
           adb start-server || true
           BOOTED=0
@@ -285,7 +291,28 @@ jobs:
             echo "poll $i state=$STATE boot_completed=$BC"
             if [ "$BC" = "1" ]; then BOOTED=1; break; fi
           done
-          echo "BOOTED=$BOOTED" | tee boot-result.txt
+          echo "BOOTED1=$BOOTED" | tee boot-result.txt
+          if [ "$BOOTED" = "1" ]; then
+            echo "== pre-compile OAT (boot 1) =="
+            adb -s vsock:3:5555 shell cmd package compile -m speed -a || true
+            adb -s vsock:3:5555 shell sync || true
+            cp boot.log boot1.log
+            adb -s vsock:3:5555 shell reboot -p || true
+            for i in $(seq 1 12); do kill -0 $CROSVM_PID 2>/dev/null || break; sleep 5; done
+            kill $CROSVM_PID 2>/dev/null; sleep 2; kill -9 $CROSVM_PID 2>/dev/null
+            echo "== boot 2 (data persisten, terukur) =="
+            BOOTED=0
+            run_crosvm
+            for i in $(seq 1 55); do
+              sleep 5
+              if ! kill -0 $CROSVM_PID 2>/dev/null; then echo "crosvm mati di poll boot2 $i"; break; fi
+              adb connect vsock:3:5555 >/dev/null 2>&1
+              BC=$(adb -s vsock:3:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+              echo "poll boot2 $i boot_completed=$BC"
+              if [ "$BC" = "1" ]; then BOOTED=1; break; fi
+            done
+          fi
+          echo "BOOTED=$BOOTED" | tee -a boot-result.txt
           # diagnostik adb (selalu, boot atau tidak)
           {
             echo "== adb devices =="; adb devices
@@ -356,6 +383,7 @@ jobs:
           name: boot-log
           path: |
             boot.log
+            boot1.log
             adb-diag.txt
             crosvm.log
             boot-result.txt
