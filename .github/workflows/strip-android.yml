@@ -27,7 +27,7 @@ jobs:
       - name: Install image tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y erofs-utils android-sdk-libsparse-utils curl unzip
+          sudo apt-get install -y erofs-utils android-sdk-libsparse-utils curl unzip zstd
 
       - name: Install lpunpack & lpmake from otatools.zip
         run: |
@@ -66,8 +66,14 @@ jobs:
           fi
           sudo env "PATH=$PWD/otatools/bin:$PATH" "LD_LIBRARY_PATH=$PWD/otatools/lib64" "STRIP_WEBVIEW=$STRIP_WV" ./scripts/strip-android-image.sh ./in/super.raw.img ./out
 
-      - name: Upload super-slim.img artifact
+      - name: Compress super-slim.img with zstd -19
+        run: |
+          sudo zstd -19 -T0 --rm ./out/super-slim.img -o ./out/super-slim.img.zst
+          ls -lh ./out/super-slim.img.zst
+
+      - name: Upload super-slim.img.zst artifact
         uses: actions/upload-artifact@v4
         with:
           name: super-slim-android17
-          path: ./out/super-slim.img
+          path: ./out/super-slim.img.zst
+          compression-level: 0

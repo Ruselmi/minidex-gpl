@@ -123,40 +123,22 @@ strip_tree() {
     rm -rf "$ROOT/app/webview" "$ROOT/product/app/webview" "$ROOT/system/app/webview"
   fi
 
-  # 5. Tahap 2: Hapus font CJK & non-Latin berat (sisakan Roboto, DroidSans, NotoSans Latin, Emoji, Clock, fonts.xml)
+  # 5. Tahap 4: Whitelist ketat /system/fonts (226 MB -> ~15 MB!)
   for fdir in "$ROOT/fonts" "$ROOT/system/fonts"; do
     if [ -d "$fdir" ]; then
-      find "$fdir" -maxdepth 1 -type f \( \
-        -name "NotoSansCJK*" -o \
-        -name "NotoSerifCJK*" -o \
-        -name "NotoSerif*" -o \
-        -name "NotoSansMyanmar*" -o \
-        -name "NotoSansDevanagari*" -o \
-        -name "NotoSansBengali*" -o \
-        -name "NotoSansTamil*" -o \
-        -name "NotoSansTelugu*" -o \
-        -name "NotoSansKannada*" -o \
-        -name "NotoSansMalayalam*" -o \
-        -name "NotoSansGujarati*" -o \
-        -name "NotoSansGurmukhi*" -o \
-        -name "NotoSansOriya*" -o \
-        -name "NotoSansSinhala*" -o \
-        -name "NotoSansThai*" -o \
-        -name "NotoSansKhmer*" -o \
-        -name "NotoSansLao*" -o \
-        -name "NotoSansTibetan*" -o \
-        -name "NotoSansEthiopic*" -o \
-        -name "NotoSansGeorgian*" -o \
-        -name "NotoSansArmenian*" -o \
-        -name "NotoSansHebrew*" -o \
-        -name "NotoSansArabic*" -o \
-        -name "NotoNaskhArabic*" -o \
-        -name "NotoSansSymbols*" \
+      find "$fdir" -maxdepth 1 -type f ! \( \
+        -name "Roboto*" -o \
+        -name "DroidSans*" -o \
+        -name "CutiveMono*" -o \
+        -name "Clock*" -o \
+        -name "NotoSans-Regular*" -o \
+        -name "NotoSans-Bold*" -o \
+        -name "*.xml" \
       \) -delete 2>/dev/null || true
     fi
   done
 
-  # 6. Tahap 2: Hapus /system/apex non-inti (AdServices, Personalization, BT, UWB, Virt, CellBroadcast, dll.)
+  # 6. Tahap 2+3+4: Hapus /system/apex non-inti
   for adir in "$ROOT/apex" "$ROOT/system/apex" "$ROOT/system_ext/apex"; do
     if [ -d "$adir" ]; then
       for sapex in \
@@ -178,7 +160,11 @@ strip_tree() {
         com.android.crashrecovery* \
         com.android.nfc* \
         com.android.wifi* \
-        com.android.tethering*
+        com.android.tethering* \
+        com.android.neuralnetworks* \
+        com.android.sdksandbox* \
+        com.android.ipsec* \
+        com.android.telephony*
       do
         rm -rf "$adir/$sapex"
       done
@@ -231,8 +217,12 @@ for img in "$WORK/parts"/*.img; do
     umount "$mnt"
     strip_tree "$stage"
     if [ "$base" = "system_a" ]; then
-      echo "  [AUDIT] Top 15 consumers di system_a:"
-      du -sm "$stage"/system/* "$stage"/system/apex/* 2>/dev/null | sort -rn | head -n 15 || true
+      echo "  [AUDIT] Top 10 dirs di system_a:"
+      du -sm "$stage"/system/* 2>/dev/null | sort -rn | head -n 10 || true
+      echo "  [AUDIT] /system/fonts size:"
+      du -sm "$stage"/system/fonts 2>/dev/null || true
+      echo "  [AUDIT] Top 20 APEX di /system/apex:"
+      du -sm "$stage"/system/apex/* 2>/dev/null | sort -rn | head -n 20 || true
     fi
     out_img="$OUT_DIR/slim_parts/${base}.img"
     mkfs.erofs -zlz4hc,12 "$out_img" "$stage"
