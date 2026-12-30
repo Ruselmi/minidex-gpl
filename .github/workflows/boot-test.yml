@@ -113,6 +113,11 @@ jobs:
           # initrd = generic ramdisk + vendor ramdisk (frame lz4 berurutan)
           cat init_out/ramdisk vendor_out/vendor_ramdisk00 > ./initrd.img
           ls -lh kernel initrd.img
+          file init_out/ramdisk vendor_out/vendor_ramdisk00 || true
+          python3 - <<'PY'
+          for name in ('init_out/ramdisk','vendor_out/vendor_ramdisk00'):
+              with open(name,'rb') as f: print(name, f.read(16).hex())
+          PY
           file kernel initrd.img || true
 
       - name: Rakit disk GPT (super/userdata/metadata/misc/vbmeta/boot)
