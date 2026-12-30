@@ -1144,9 +1144,14 @@ fn cmd_run_jvm(
     if fw_jar.is_some() {
         register_native_loader(&mut env)?;
         println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue)");
-        match env.call_static_method("android/os/Looper", "prepareMainLooper", "()V", &[]) {
+        let main_looper = match env.call_static_method(
+            "android/os/Looper",
+            "prepareMainLooper",
+            "()V",
+            &[],
+        ) {
             Ok(_) => {
-                let main_ok = env
+                let looper = env
                     .call_static_method(
                         "android/os/Looper",
                         "getMainLooper",
@@ -1155,14 +1160,19 @@ fn cmd_run_jvm(
                     )
                     .ok()
                     .and_then(|v| v.l().ok())
-                    .is_some_and(|o| !o.is_null());
-                println!("[run-jvm] Looper.prepareMainLooper(): OK (mainLooper={main_ok})");
+                    .filter(|o| !o.is_null());
+                println!(
+                    "[run-jvm] Looper.prepareMainLooper(): OK (mainLooper={})",
+                    looper.is_some()
+                );
+                looper
             }
             Err(_) => {
                 let msg = java_exc_summary(&mut env);
                 println!("[run-jvm] Looper.prepareMainLooper(): FAILED ({msg})");
+                None
             }
-        }
+        };
         let sys_loader = env
             .call_static_method(
                 "java/lang/ClassLoader",
@@ -1267,6 +1277,81 @@ fn cmd_run_jvm(
                         .and_then(|s| env.get_string(&JString::from(s)).ok().map(String::from))
                         .unwrap_or_else(|| dot_name.clone());
                     println!("  instantiate({dot_name}): INSTANTIATED ({desc})");
+
+                    // Attach ContextImpl + Application + Intent + ComponentName before onCreate.
+                    if let Some(looper) = &main_looper {
+                        let data_dir = pfx.data_dir(pkg);
+                        let _ = fs::create_dir_all(&data_dir);
+                        let pkg_j = env.new_string(pkg)?;
+                        let apk_j = env.new_string(apk_path.display().to_string())?;
+                        let data_j = env.new_string(data_dir.display().to_string())?;
+                        let data_file = env.new_object(
+                            "java/io/File",
+                            "(Ljava/lang/String;)V",
+                            &[JValue::Object(&JObject::from(data_j))],
+                        )?;
+                        let ctx_res = env.new_object(
+                            "droiduin/app/ContextImpl",
+                            "(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;Ljava/lang/ClassLoader;Landroid/os/Looper;Ldroiduin/app/ContextImpl$SharedResources;)V",
+                            &[
+                                JValue::Object(&JObject::from(pkg_j)),
+                                JValue::Object(&JObject::from(apk_j)),
+                                JValue::Object(&data_file),
+                                JValue::Object(&app_loader),
+                                JValue::Object(looper),
+                                JValue::Object(&JObject::null()),
+                            ],
+                        );
+                        match ctx_res {
+                            Ok(ctx) => {
+                                let app = env.new_object("android/app/Application", "()V", &[])?;
+                                let _ = env.call_method(
+                                    &app,
+                                    "attachBaseContext",
+                                    "(Landroid/content/Context;)V",
+                                    &[JValue::Object(&ctx)],
+                                );
+                                let action_j = env.new_string("android.intent.action.MAIN")?;
+                                let intent = env.new_object(
+                                    "android/content/Intent",
+                                    "(Ljava/lang/String;)V",
+                                    &[JValue::Object(&JObject::from(action_j))],
+                                )?;
+                                let pkg_cn = env.new_string(pkg)?;
+                                let cls_cn = env.new_string(&dot_name)?;
+                                let component = env.new_object(
+                                    "android/content/ComponentName",
+                                    "(Ljava/lang/String;Ljava/lang/String;)V",
+                                    &[
+                                        JValue::Object(&JObject::from(pkg_cn)),
+                                        JValue::Object(&JObject::from(cls_cn)),
+                                    ],
+                                )?;
+                                match env.call_method(
+                                    &instance,
+                                    "attach",
+                                    "(Landroid/content/Context;Landroid/app/Application;Landroid/content/Intent;Landroid/content/ComponentName;Ljava/lang/Runnable;)V",
+                                    &[
+                                        JValue::Object(&ctx),
+                                        JValue::Object(&app),
+                                        JValue::Object(&intent),
+                                        JValue::Object(&component),
+                                        JValue::Object(&JObject::null()),
+                                    ],
+                                ) {
+                                    Ok(_) => println!("  attach({dot_name}): ATTACHED OK"),
+                                    Err(_) => {
+                                        let msg = java_exc_summary(&mut env);
+                                        println!("  attach({dot_name}): NEXT HOOK ({msg})");
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                let msg = java_exc_summary(&mut env);
+                                println!("  ContextImpl.<init>: FAILED ({msg})");
+                            }
+                        }
+                    }
 
                     // Probe onCreate(android.os.Bundle) via reflection to surface the next hook.
                     let on_create_name = env.new_string("onCreate")?;

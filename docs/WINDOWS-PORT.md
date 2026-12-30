@@ -231,6 +231,23 @@ jalur Linux:
      tanpa admin) menjadi `target/dist/droiduin-windows-x86_64.zip` (**`55.38 MB`**).
 - **Verifikasi:** `cargo test -q -p win32-host -p droiduin-win -p platform -p prefix -p gpu-driver -p settings` → **`190 passed; 0 failed`**.
 
+## Tahap 5c — selesai di branch ini (`ContextImpl` + `Application` + `Activity.attach`)
+
+- **`crates/droiduin-win/src/main.rs`**:
+  - Membuat `droiduin/app/ContextImpl`, `android/app/Application`, `android/content/Intent`,
+    dan `android/content/ComponentName`, lalu memanggil `Activity.attach(...)`
+    sebelum `onCreate(null)`.
+- **Hasil uji nyata (`droiduin-win run-jvm ... --lib-dir D:\cargo\target\release`):**
+  ```text
+  [run-jvm] Looper.prepareMainLooper(): OK (mainLooper=true)
+  [native] loaded DLL: D:\cargo\target\release\rushtify.dll
+  I/RushTune: Native Rust library (librushtify.so) loaded successfully
+    PathClassLoader(com.aster.music.MainActivity): LOADED & INITIALIZED
+    instantiate(com.aster.music.MainActivity): INSTANTIATED (com.aster.music.MainActivity@2471cca7)
+    attach(com.aster.music.MainActivity): NEXT HOOK (java.lang.NullPointerException: Cannot invoke "droiduin.app.ContextImpl$SharedResources.packageManager(String, java.io.File)" because "this.mResources" is null)
+  ```
+- **Hook berikutnya (Tahap 5d):** instansiasi `ContextImpl$SharedResources` (dengan `framework-res.apk` + APK RushTune) agar `Activity.attach(...)` lulus penuh dan `MainActivity.onCreate(null)` benar-benar dieksekusi.
+
 ## Tahap berikutnya (urutan kerja)
 
 1. **Lapisan `platform`** di crate utama: pisahkan IPC (named pipe),
