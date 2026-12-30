@@ -1,4 +1,5 @@
 import android.app.KeyguardManager;
+import android.content.Intent;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricManager.Authenticators;
 import android.hardware.biometrics.BiometricPrompt;
@@ -42,6 +43,8 @@ public class HostAuthTest {
         int both = Authenticators.BIOMETRIC_STRONG | Authenticators.DEVICE_CREDENTIAL;
 
         check(!km.isDeviceSecure() && !km.isKeyguardSecure(), "headless is not secure");
+        check(km.createConfirmDeviceCredentialIntent("Title", "Why") == null,
+                "headless confirmation");
         check(bm.canAuthenticate(both) == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED,
                 "headless credential");
         check(bm.canAuthenticate() == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE,
@@ -53,8 +56,14 @@ public class HostAuthTest {
         check(bm.canAuthenticate(both) == BiometricManager.BIOMETRIC_SUCCESS, "credential");
         check(bm.canAuthenticate(Authenticators.BIOMETRIC_WEAK)
                 == BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE, "no biometric");
+        Intent confirm = km.createConfirmDeviceCredentialIntent("Title", null);
+        check("android.app.action.CONFIRM_DEVICE_CREDENTIAL".equals(confirm.getAction())
+                && "Title".equals(confirm.getCharSequenceExtra("android.app.extra.TITLE"))
+                && !confirm.hasExtra("android.app.extra.DESCRIPTION"), "confirmation: " + confirm);
         available = BIOMETRIC;
         check(!km.isDeviceSecure(), "a finger is no credential");
+        check(km.createConfirmDeviceCredentialIntent(null, null) == null,
+                "no confirmation with a finger only");
         check(bm.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS, "biometric");
         check(bm.canAuthenticate(both) == BiometricManager.BIOMETRIC_SUCCESS, "either");
         check(bm.canAuthenticate(Authenticators.DEVICE_CREDENTIAL)
