@@ -25,7 +25,28 @@ set -eu
 
 SUPER_IMG="${1:-super.img}"
 OUT_DIR="${2:-./out}"
-STRIP_WEBVIEW="${STRIP_WEBVIEW:-0}"
+# PROFILE=complete (default, keputusan Rayhan): Android 17 x86_64 super
+# minimal tapi lengkap — aplikasi bawaan/font/OAT tetap dirampingkan,
+# tetapi seluruh HAL dijaga (kamera emulasi+V4L2, Bluetooth, GNSS,
+# Wi-Fi+wpa_supplicant, NFC, UWB, vibrator, sensor/contexthub,
+# keymint/gatekeeper, audio, graphics composer, radio/telephony).
+# PROFILE=minimal: HAL hardware di atas ikut dibuang (paling kecil,
+# fitur kamera/BT/GPS/Wi-Fi/NFC tidak tersedia untuk aplikasi).
+PROFILE="${PROFILE:-complete}"
+case "$PROFILE" in
+  complete|minimal) ;;
+  *) echo "[ERR] PROFILE harus complete atau minimal" >&2; exit 1 ;;
+esac
+# WebView: dipertahankan di complete (banyak aplikasi membutuhkannya),
+# dibuang di minimal kecuali STRIP_WEBVIEW diatur eksplisit.
+if [ -z "${STRIP_WEBVIEW:-}" ]; then
+  if [ "$PROFILE" = "complete" ]; then STRIP_WEBVIEW=0; else STRIP_WEBVIEW=1; fi
+fi
+if [ "$PROFILE" = "complete" ]; then
+  OUT_NAME="super-slim-complete.img"
+else
+  OUT_NAME="super-slim.img"
+fi
 NATIVE_BRIDGE_BUNDLE="${NATIVE_BRIDGE_BUNDLE:-}"
 NATIVE_BRIDGE_SHA256="${NATIVE_BRIDGE_SHA256:-}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
@@ -134,21 +155,23 @@ strip_tree() {
     priv-app/Contacts \
     priv-app/Mms \
     priv-app/DeviceAsWebcam \
-    priv-app/ImsServiceEntitlement \
     priv-app/ThreadNetworkDemoApp \
     priv-app/AvatarPicker \
     priv-app/ThemePicker \
     priv-app/LiveWallpapersPicker \
     priv-app/DeviceDiagnostics \
     priv-app/ContactsPicker \
-    priv-app/QualifiedNetworksService \
     priv-app/PrivateSpace \
     priv-app/BuiltInPrintService
   do
-    rm -rf "$ROOT/$rel" "$ROOT/system/$rel" "$ROOT/system_ext/$rel" "$ROOT/product/$rel"
+    rm -rf "${ROOT:?}/$rel" "$ROOT/system/$rel" "$ROOT/system_ext/$rel" "$ROOT/product/$rel"
   done
 
-  # 2. Vendor APEX hardware yang tidak dipakai di crosvm.
+  # 2. Vendor APEX hardware: hanya dibuang di PROFILE=minimal.
+  #    Di complete seluruh HAL dijaga agar aplikasi yang butuh
+  #    kamera/Bluetooth/GNSS/Wi-Fi/NFC/UWB/vibrator/sensor/keymint/
+  #    gatekeeper/audio/composer/radio tidak gagal fitur.
+  if [ "$PROFILE" = "minimal" ]; then
   #    Tetap simpan: light, ranchu composer, gatekeeper.nonsecure,
   #    keymint.rust_nonsecure, gralloc, vulkan.pastel, power, memtrack,
   #    thermal, boot, health, input.config, drm.clearkey, tethering.
@@ -188,9 +211,12 @@ strip_tree() {
     rm -f "$ROOT/apex/$apex" "$ROOT/vendor/apex/$apex"
   done
 
+  fi
+
   # 2b. Fragmen VINTF untuk HAL yang dibuang harus ikut dibuang,
   #     kalau tidak hwservicemanager/vintf check melihat HAL terdeklarasi
   #     tanpa implementasi. Hanya di vendor/odm, bukan system.
+  if [ "$PROFILE" = "minimal" ]; then
   for vdir in "$ROOT/etc/vintf/manifest" "$ROOT/vendor/etc/vintf/manifest" \
               "$ROOT/odm/etc/vintf/manifest"; do
     [ -d "$vdir" ] || continue
@@ -204,8 +230,12 @@ strip_tree() {
     done
   done
 
-  # 3. Init RC layanan hardware virtual yang memicu crash loop.
+  fi
+
+  # 3. Init RC layanan hardware virtual (hanya minimal; complete menjaga
+  #    sensor/face/fingerprint/GNSS/Bluetooth/NFC tetap hidup) yang memicu crash loop.
   #    Dibatasi ke vendor/odm etc/init supaya RC sistem tidak ikut terhapus.
+  if [ "$PROFILE" = "minimal" ]; then
   for idir in "$ROOT/etc/init" "$ROOT/vendor/etc/init" "$ROOT/odm/etc/init"; do
     [ -d "$idir" ] || continue
     # Hanya proses bila ini partisi vendor/odm (punya build.prop vendor
@@ -231,6 +261,8 @@ strip_tree() {
       find "$idir" -maxdepth 1 -type f -iname "*${pat}*.rc" -delete 2>/dev/null || true
     done
   done
+
+  fi
 
   # 4. WebView penuh (~204 MB) hanya bila STRIP_WEBVIEW=1.
   #    Peringatan: config_webview_packages.xml tetap menunjuk paket ini;
@@ -271,10 +303,6 @@ strip_tree() {
       fi
     done
     for xapp in \
-      'CellBroadcast*' \
-      'Tag' \
-      'SimAppDialog' \
-      'CarrierDefaultApp' \
       'WallpaperBackup' \
       'LiveWallpapers*' \
       'BasicDreams' \
@@ -287,6 +315,17 @@ strip_tree() {
         fi
       done
     done
+    if [ "$PROFILE" = "minimal" ]; then
+      for xapp in 'CellBroadcast*' 'Tag' 'SimAppDialog' 'CarrierDefaultApp'; do
+        for pdir in "$rdir/app" "$rdir/priv-app"; do
+          if [ -d "$pdir" ]; then
+            find "$pdir" -maxdepth 1 -name "$xapp" -exec rm -rf {} + 2>/dev/null || true
+          fi
+        done
+      done
+      rm -rf "$rdir/priv-app/ImsServiceEntitlement" \
+             "$rdir/priv-app/QualifiedNetworksService"
+    fi
   done
 }
 
@@ -501,7 +540,7 @@ for stage in "$WORK/stage"/*; do
 done
 
 # --- Susun super RAW -------------------------------------------------------
-echo "[4/5] Menyusun super-slim.img RAW dengan lpmake..."
+echo "[4/5] Menyusun $OUT_NAME RAW (PROFILE=$PROFILE) dengan lpmake..."
 TOTAL_BYTES=0
 PART_COUNT=0
 LP_ARGS=""
@@ -534,22 +573,22 @@ lpmake \
   --device super:"$DEV_SIZE" \
   --group main:"$GROUP_SIZE" \
   $LP_ARGS \
-  --output "$OUT_DIR/super-slim.img"
+  --output "$OUT_DIR/$OUT_NAME"
 
 # Verifikasi: bukan sparse, metadata terbaca.
-magic="$(od -An -tx1 -N 4 "$OUT_DIR/super-slim.img" | tr -d ' \n')"
+magic="$(od -An -tx1 -N 4 "$OUT_DIR/$OUT_NAME" | tr -d ' \n')"
 if [ "$magic" = "3aff26ed" ]; then
   echo "[ERR] Output masih Android sparse; seharusnya RAW" >&2
   exit 1
 fi
 if command -v lpdump >/dev/null 2>&1; then
-  lpdump "$OUT_DIR/super-slim.img" > "$OUT_DIR/lpdump.txt"
+  lpdump "$OUT_DIR/$OUT_NAME" > "$OUT_DIR/lpdump.txt"
   echo "  lpdump OK -> $OUT_DIR/lpdump.txt"
 fi
 
 echo "[5/5] Selesai!"
-ls -lh "$SUPER_IMG" "$OUT_DIR/super-slim.img"
-echo "Catatan: super-slim.img adalah RAW (siap --block crosvm/QEMU)."
+ls -lh "$SUPER_IMG" "$OUT_DIR/$OUT_NAME"
+echo "Catatan: $OUT_NAME adalah RAW (siap --block crosvm/QEMU)."
 echo "vbmeta lama tidak lagi cocok dengan hash partisi baru; boot butuh"
 echo "vbmeta dengan verity/verification dinonaktifkan (flags 3) atau"
 echo "androidboot.veritymode=disabled + verifiedbootstate=orange."

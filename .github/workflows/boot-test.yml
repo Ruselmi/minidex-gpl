@@ -10,12 +10,20 @@ on:
   workflow_dispatch:
     inputs:
       strip_run_id:
-        description: "Run ID workflow Strip (artifact super-slim-android17)"
+        description: "Run ID workflow Strip (artifact super-slim-android17-complete/minimal)"
         required: true
       build_id:
         description: "Build ID Cuttlefish di ci.android.com"
         required: false
         default: "17174557"
+      profile:
+        description: "Profil artifact Strip"
+        required: false
+        type: choice
+        options:
+          - complete
+          - minimal
+        default: complete
       timeout_seconds:
         description: "Batas waktu boot (detik)"
         required: false
@@ -65,9 +73,9 @@ jobs:
         run: |
           gh run download "${{ inputs.strip_run_id }}" \
             --repo "${{ github.repository }}" \
-            --name super-slim-android17 --dir ./artifact
+            --name "super-slim-android17-${{ inputs.profile }}" --dir ./artifact
           ls -lh artifact/
-          zstd -d artifact/super-slim.img.zst -o super-slim.img
+          zstd -d artifact/super-slim*.img.zst -o super-slim.img
           python3 - <<'PY'
           with open('super-slim.img','rb') as f:
               magic = f.read(4).hex()

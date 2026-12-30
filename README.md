@@ -28,9 +28,9 @@ minidex-gpl/
 ### Otomatis via GitHub Actions (disarankan)
 
 1. Buka tab **Actions** → **Strip Android 17 Image** → **Run workflow**.
-2. Unduh artifact `super-slim-android17`
-   (`super-slim.img.zst` + `SHA256SUMS.txt` + `lpdump.txt`).
-3. Dekompresi: `zstd -d super-slim.img.zst` → `super-slim.img`
+2. Unduh artifact `super-slim-android17-complete`
+   (`super-slim-complete.img.zst` + `SHA256SUMS.txt` + `lpdump.txt`).
+3. Dekompresi: `zstd -d super-slim-complete.img.zst` → image
    adalah image **RAW** (bukan Android sparse), siap dipakai sebagai
    block device crosvm/QEMU atau ditulis ke partisi `super`.
 
@@ -39,8 +39,23 @@ minidex-gpl/
 ```sh
 chmod +x scripts/strip-android-image.sh
 ./scripts/strip-android-image.sh /path/to/super.raw.img ./out
-# opsi: STRIP_WEBVIEW=1 ./scripts/strip-android-image.sh ...
+# profil: PROFILE=complete (default) | PROFILE=minimal
 ```
+
+### Profil
+
+- **`PROFILE=complete` (default)** — Android 17 x86_64 super minimal
+  tapi lengkap: aplikasi bawaan UI dibuang, font whitelist, OAT
+  dibuang, WebView dipertahankan, dan **seluruh HAL dijaga**: kamera
+  emulasi + V4L2, Bluetooth, GNSS/GPS, Wi-Fi + wpa_supplicant, NFC,
+  UWB, threadnetwork, vibrator, sensor/contexthub, face/fingerprint,
+  keymint/gatekeeper, audio, graphics composer (ranchu + DRM
+  hwcomposer), radio/telephony (rild, TeleService, IMS, CellBroadcast),
+  secure element, identity, weaver, cas, tetheroffload, dan HAL
+  Cuttlefish lain. Output: `super-slim-complete.img`.
+- **`PROFILE=minimal`** — HAL di atas ikut dibuang (paling kecil;
+  aplikasi yang butuh kamera/BT/GPS/Wi-Fi/NFC gagal fitur), WebView
+  ikut dibuang. Output: `super-slim.img`.
 
 Catatan boot:
 

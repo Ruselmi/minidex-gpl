@@ -7,11 +7,23 @@ on:
         description: "Build ID Cuttlefish di ci.android.com"
         required: false
         default: "17174557"
-      strip_webview:
-        description: "Hapus product/app/webview (~204 MB). Aplikasi WebView akan gagal."
+      profile:
+        description: "complete = HAL lengkap dijaga (kamera/BT/GNSS/Wi-Fi/NFC/UWB/sensor/keymint/audio/composer/telephony); minimal = HAL dibuang, paling kecil"
         required: false
-        type: boolean
-        default: false
+        type: choice
+        options:
+          - complete
+          - minimal
+        default: complete
+      strip_webview:
+        description: "Hapus webview (~204 MB). Kosong = ikut profil (complete: simpan, minimal: hapus)."
+        required: false
+        type: choice
+        options:
+          - ""
+          - "true"
+          - "false"
+        default: ""
       native_bridge_url:
         description: "URL bundle native bridge ARM (.tar.gz/.zip, layout system/). Kosong = tanpa translasi."
         required: false
@@ -98,9 +110,11 @@ jobs:
       - name: Run strip-android-image.sh
         run: |
           chmod +x scripts/strip-android-image.sh
-          STRIP_WV=0
+          STRIP_WV=""
           if [ "${{ inputs.strip_webview }}" = "true" ]; then
             STRIP_WV=1
+          elif [ "${{ inputs.strip_webview }}" = "false" ]; then
+            STRIP_WV=0
           fi
           BUNDLE=""
           if [ -f native-bridge-bundle ]; then
@@ -113,6 +127,7 @@ jobs:
           fi
           sudo env "PATH=$PWD/otatools/bin:$PATH" \
             "LD_LIBRARY_PATH=$PWD/otatools/lib64" \
+            "PROFILE=${{ inputs.profile || 'complete' }}" \
             "STRIP_WEBVIEW=$STRIP_WV" \
             "NATIVE_BRIDGE_BUNDLE=$BUNDLE" \
             "NATIVE_BRIDGE_SHA256=${{ inputs.native_bridge_sha256 }}" \
@@ -121,27 +136,34 @@ jobs:
       - name: Verify super-slim.img (RAW, metadata, partisi)
         run: |
           python3 - <<'PY'
-          with open('out/super-slim.img','rb') as f:
+          import glob
+          img = glob.glob('out/super-slim*.img')[0]
+          print('image:', img)
+          with open(img,'rb') as f:
               magic = f.read(4).hex()
           print('magic awal:', magic)
           assert magic != '3aff26ed', 'output masih Android sparse!'
           print('OK: output RAW, bukan sparse')
           PY
-          LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/lpdump ./out/super-slim.img | tee ./out/lpdump.txt
-          ls -lh ./out/super-slim.img
+          IMG=$(ls ./out/super-slim*.img)
+          LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/lpdump "$IMG" | tee ./out/lpdump.txt
+          ls -lh "$IMG"
+          echo "PROFILE=${{ inputs.profile || 'complete' }} IMAGE=$IMG SIZE=$(stat -c%s "$IMG")" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Compress super-slim.img with zstd -19
+      - name: Compress image with zstd -19
         run: |
-          sudo zstd -19 -T0 --rm ./out/super-slim.img -o ./out/super-slim.img.zst
-          cd out && sha256sum super-slim.img.zst > SHA256SUMS.txt && cat SHA256SUMS.txt
-          ls -lh ./super-slim.img.zst
+          IMG=$(ls ./out/super-slim*.img)
+          sudo zstd -19 -T0 --rm "$IMG" -o "$IMG.zst"
+          cd out && sha256sum super-slim*.img.zst > SHA256SUMS.txt && cat SHA256SUMS.txt
+          ls -lh ./super-slim*.img.zst
+          echo "ZST_SIZE=$(stat -c%s "$IMG.zst")" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: super-slim-android17
+          name: super-slim-android17-${{ inputs.profile || 'complete' }}
           path: |
-            ./out/super-slim.img.zst
+            ./out/super-slim*.img.zst
             ./out/SHA256SUMS.txt
             ./out/lpdump.txt
           compression-level: 0
