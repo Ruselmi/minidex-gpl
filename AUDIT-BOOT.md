@@ -62,3 +62,10 @@ healthfitness/ondevicepersonalization/nfcservices/webapp/uwb/
 threadnetwork/compos yang jar framework-nya dirujuk
 SystemServiceRegistry. Diperbaiki: APEX itu dijaga lagi,
 TeleService juga dijaga.
+
+## system_server menunggu ILights (run 52768614114)
+Zygote+system_server hidup (zygote start 2x, bukan loop), tapi
+boot_completed belum: servicemanager mencoba lazy-start
+android.hardware.light.ILights/default 268x karena fragmen VINTF
+light masih terdeklarasi padahal service di-stop. Diperbaiki:
+fragmen VINTF light+sensors dibuang, APEX cf.light dibuang.

@@ -227,6 +227,7 @@ strip_tree() {
     com.google.emulated.camera.provider.hal.apex \
     com.google.cf.wpa_supplicant.apex \
     com.android.hardware.wifi.apex \
+    com.google.cf.light.apex \
     com.google.cf.wifi.apex
   do
     if [ "$PROFILE" = "ultralight" ]; then
@@ -255,6 +256,7 @@ strip_tree() {
                oemlock weaver identity contexthub vibrator \
                secure_element confirmationui cas tetheroffload \
                rebootescrow authsecret dumpstate npu.cf ir-service \
+               light sensors \
                wifi-service wifi.supplicant; do
       if [ "$PROFILE" = "ultralight" ]; then
         case "$pat" in gnss|camera.provider|vibrator|wifi-service|wifi.supplicant|wpa_supplicant) continue ;; esac
