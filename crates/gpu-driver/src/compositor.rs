@@ -17,6 +17,7 @@ use std::os::unix::net::UnixStream;
 #[cfg(unix)]
 use std::time::Duration;
 #[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::{ffi::OsString, path::PathBuf};
 use std::io;
 

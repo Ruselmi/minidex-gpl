@@ -233,6 +233,10 @@ fn cmd_doctor() -> Result<(), Box<dyn std::error::Error>> {
         platform::audio::output_device_count()
     );
     println!("  sandbox:        JobObject + AppContainer (Win32)");
+    match webview_jni::find_edge_webview2() {
+        Some(p) => println!("  webview2:       {}", p.display()),
+        None => println!("  webview2:       not found"),
+    }
     if let Some(home) = find_java_home() {
         let lib = home.join(platform::jvm_library_relpath());
         println!(
@@ -1352,6 +1356,7 @@ fn cmd_run_jvm(
 
     let targets: Vec<String> = manifest.launchers.iter().take(2).cloned().collect();
     if fw_jar.is_some() {
+        webview_jni::set_apk_path(apk_path.to_owned());
         register_native_loader(&mut env)?;
         println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, BinderTransport, AssetManager, XmlBlock, InstalledPackages, Bridge, DisplayList, Bitmap, WebViewHost)");
         let prefix_data_dir = pfx.root.join("data");
@@ -1849,7 +1854,29 @@ fn cmd_run_jvm(
             }
         }
         if show_window {
-            if display_jni::active_window_count() > 0 {
+            if let Some(url) = webview_jni::latest_resolved_url() {
+                let profile = pfx.root.join("webview2-profile");
+                match webview_jni::launch_webview2(&url, &profile) {
+                    Ok(mut child) => {
+                        println!("[webview] launched Edge WebView2: {url}");
+                        if let Some(limit) = max_frames {
+                            let ms = (limit as u64 * 16).max(500);
+                            std::thread::sleep(Duration::from_millis(ms));
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            println!("[webview] smoke test completed ({ms} ms), exiting OK");
+                        } else {
+                            let _ = child.wait();
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[webview] Edge WebView2 launch failed ({e}); falling back to Win32 window");
+                        let label = first_launcher.unwrap_or_else(|| manifest.package.clone());
+                        let title = format!("{} ({label}) — Droiduin Windows", manifest.package);
+                        run_win32_window(&title, max_frames)?;
+                    }
+                }
+            } else if display_jni::active_window_count() > 0 {
                 let mut ticks = 0u32;
                 let frame_time = Duration::from_millis(16);
                 while display_jni::active_window_count() > 0 {

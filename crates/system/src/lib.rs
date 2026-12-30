@@ -7,16 +7,21 @@
 //! location service check the launcher and the hub share. The broker itself is the binary
 //! (`src/main.rs`, `src/broker/`).
 
+#[cfg(target_os = "linux")]
 pub mod accounts;
+#[cfg(target_os = "linux")]
 pub mod am;
+#[cfg(target_os = "linux")]
 pub mod client;
 pub mod component_states;
 pub mod domains;
 pub mod index;
 pub mod intent;
+#[cfg(target_os = "linux")]
 pub mod location_source;
 pub mod parcel;
 pub mod permissions;
 pub mod protocol;
+#[cfg(target_os = "linux")]
 pub mod security_context;
 pub mod visibility;

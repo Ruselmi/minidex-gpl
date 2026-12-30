@@ -7,21 +7,181 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
+use std::thread;
 
 use jni::objects::{
     JByteArray, JClass, JIntArray, JObjectArray, JString,
 };
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring};
 use jni::{JNIEnv, NativeMethod};
+use zip::ZipArchive;
 
 const WEBVIEW_HOST: &str = "android/webkit/WebViewHost";
+const APPASSETS_PREFIX: &str = "https://appassets.androidplatform.net/";
 
 #[derive(Default)]
 struct WebViewState {
+    apk_path: Option<PathBuf>,
+    asset_port: Option<u16>,
     urls: BTreeMap<jint, String>,
+    resolved_urls: BTreeMap<jint, String>,
+    latest_url: Option<String>,
     cookies: BTreeMap<String, Vec<String>>,
+}
+
+pub fn set_apk_path(path: PathBuf) {
+    if let Ok(mut st) = state().lock() {
+        st.apk_path = Some(path);
+    }
+}
+
+pub fn latest_resolved_url() -> Option<String> {
+    state().lock().ok().and_then(|st| st.latest_url.clone())
+}
+
+pub fn find_edge_webview2() -> Option<PathBuf> {
+    for base in [
+        r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application",
+        r"C:\Program Files\Microsoft\EdgeWebView\Application",
+    ] {
+        if let Ok(entries) = fs::read_dir(base) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("msedgewebview2.exe"))
+                .filter(|p| p.is_file())
+                .collect();
+            dirs.sort();
+            if let Some(exe) = dirs.pop() {
+                return Some(exe);
+            }
+        }
+    }
+    for edge in [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ] {
+        let p = PathBuf::from(edge);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn launch_webview2(url: &str, profile_dir: &Path) -> io::Result<Child> {
+    let exe = find_edge_webview2().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "neither msedgewebview2.exe nor msedge.exe found",
+        )
+    })?;
+    let _ = fs::create_dir_all(profile_dir);
+    Command::new(exe)
+        .arg(format!("--app={url}"))
+        .arg("--window-size=405,720")
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("--no-first-run")
+        .spawn()
+}
+
+pub fn rewrite_appassets_url(url: &str, port: u16) -> String {
+    if let Some(rest) = url.strip_prefix(APPASSETS_PREFIX) {
+        format!("http://127.0.0.1:{port}/{rest}")
+    } else {
+        url.to_owned()
+    }
+}
+
+pub fn mime_for_path(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn handle_asset_conn(mut stream: TcpStream, apk_path: &Path) {
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    let raw_target = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let clean = raw_target
+        .split('?')
+        .next()
+        .unwrap_or("/")
+        .trim_start_matches('/');
+    if clean.contains("..") {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+    let entry_path = if clean.is_empty() {
+        "assets/web/index.html"
+    } else {
+        clean
+    };
+    let mut body = Vec::new();
+    let found = File::open(apk_path)
+        .ok()
+        .and_then(|f| ZipArchive::new(f).ok())
+        .and_then(|mut zip| {
+            let mut e = zip.by_name(entry_path).ok()?;
+            e.read_to_end(&mut body).ok()?;
+            Some(())
+        })
+        .is_some();
+    if found {
+        let mime = mime_for_path(entry_path);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(&body);
+    } else {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+    }
+}
+
+pub fn start_apk_asset_server(apk_path: PathBuf) -> io::Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    thread::Builder::new()
+        .name("droiduin-webview-assets".into())
+        .spawn(move || {
+            for conn in listener.incoming().flatten() {
+                handle_asset_conn(conn, &apk_path);
+            }
+        })?;
+    Ok(port)
 }
 
 fn state() -> &'static Mutex<WebViewState> {
@@ -90,9 +250,27 @@ extern "system" fn n_load_url(
     _headers: JString<'_>,
 ) {
     let u = get_string(&mut env, &url);
-    println!("[webview] loadUrl(view={view}): {u}");
+    let mut resolved = u.clone();
     if let Ok(mut st) = state().lock() {
-        st.urls.insert(view, u);
+        if u.starts_with(APPASSETS_PREFIX) {
+            if st.asset_port.is_none()
+                && let Some(apk) = st.apk_path.clone()
+                && let Ok(port) = start_apk_asset_server(apk)
+            {
+                st.asset_port = Some(port);
+            }
+            if let Some(port) = st.asset_port {
+                resolved = rewrite_appassets_url(&u, port);
+            }
+        }
+        st.urls.insert(view, u.clone());
+        st.resolved_urls.insert(view, resolved.clone());
+        st.latest_url = Some(resolved.clone());
+    }
+    if resolved != u {
+        println!("[webview] loadUrl(view={view}): {u} -> {resolved}");
+    } else {
+        println!("[webview] loadUrl(view={view}): {u}");
     }
 }
 
@@ -491,5 +669,42 @@ mod tests {
         assert_eq!(st.cookies["https://example.com"], vec!["sid=abc"]);
         st.cookies.clear();
         assert!(st.cookies.is_empty());
+    }
+
+    #[test]
+    fn rewrites_appassets_and_detects_mime() {
+        assert_eq!(
+            rewrite_appassets_url(
+                "https://appassets.androidplatform.net/assets/web/index.html?platform=android",
+                54321
+            ),
+            "http://127.0.0.1:54321/assets/web/index.html?platform=android"
+        );
+        assert_eq!(mime_for_path("assets/web/index.html"), "text/html; charset=utf-8");
+        assert_eq!(mime_for_path("assets/web/app.js"), "application/javascript; charset=utf-8");
+        assert_eq!(mime_for_path("assets/web/style.css"), "text/css; charset=utf-8");
+        let _ = find_edge_webview2();
+    }
+
+    #[test]
+    fn apk_asset_server_serves_index_html_200() {
+        let tmp = std::env::temp_dir().join(format!("droiduin-wv-test-{}.apk", std::process::id()));
+        {
+            let f = File::create(&tmp).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("assets/web/index.html", opts).unwrap();
+            z.write_all(b"<h1>RushTune</h1>").unwrap();
+            z.finish().unwrap();
+        }
+        let port = start_apk_asset_server(tmp.clone()).unwrap();
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(sock, "GET /assets/web/index.html?platform=android HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        assert!(resp.contains("text/html"));
+        assert!(resp.ends_with("<h1>RushTune</h1>"));
     }
 }

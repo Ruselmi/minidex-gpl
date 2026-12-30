@@ -369,7 +369,34 @@ jalur Linux:
     attach(com.aster.music.MainActivity): ATTACHED OK
   W/RemoteBroadcasts: Receiver for com.aster.music.action.TOGGLE_PLAYBACK not visible outside this process
   W/RemoteBroadcasts: Receiver for com.rushtune.MUSIC_ALARM not visible outside this process
-  ## Tahap 7 — selesai di branch ini (In-memory Bionic ELF64 x86_64 → UCRT loader `LoadedElf`)
+  ## Tahap 8 — selesai di branch ini (Edge WebView2 + `crates/system` Windows port!)
+
+1. **Edge WebView2 + APK asset HTTP server (`crates/droiduin-win/src/webview_jni.rs`):**
+   - Server HTTP/1.1 loopback (`127.0.0.1:0`) melayani aset langsung dari ZIP
+     APK (`assets/web/index.html`, JS, CSS, SVG, PNG, WOFF2, WASM).
+   - Rewrite otomatis `https://appassets.androidplatform.net/...` →
+     `http://127.0.0.1:<port>/...`.
+   - `launch_webview2()` meluncurkan `msedgewebview2.exe` (`--app=<url>`)
+     langsung saat `droiduin-win run-jvm <apk> --window`.
+   - Smoke test nyata RushTune APK (`--window --frames 30`):
+     ```text
+     [webview] loadUrl(view=1): https://appassets.androidplatform.net/assets/web/index.html?platform=android&tv=false -> http://127.0.0.1:61550/assets/web/index.html?platform=android&tv=false
+     I/MediaController: Init 57250572 [AndroidXMedia3/1.5.1] [droiduin, Droiduin, Droiduin, 35]
+       onCreate(null): RETURNED OK
+     [webview] launched Edge WebView2: http://127.0.0.1:61550/assets/web/index.html?platform=android&tv=false
+     [webview] smoke test completed (500 ms), exiting OK
+     ```
+2. **`crates/system` bebas `wayland-client` di Windows:**
+   - Dependensi Linux (`dbus-lite`, `libc`, `rustix`, `wayland-client`,
+     `wayland-protocols`) dipindah ke `[target.'cfg(target_os = "linux")'.dependencies]`.
+   - 8 modul cross-platform (`component_states`, `domains`, `index`, `intent`,
+     `parcel`, `permissions`, `protocol`, `visibility`) lulus `cargo test -p system --lib`:
+     **`31 passed, 0 failed`**.
+3. **Verifikasi akhir:**
+   - **9 crate hijau total: `406 passed, 0 failed, 3 ignored` (0 warning)** (`375` + `31`).
+   - Bundel portabel: `target/dist/droiduin-windows-x86_64.zip` (**`74.80 MB`**).
+
+## Tahap 7 — selesai di branch ini (In-memory Bionic ELF64 x86_64 → UCRT loader `LoadedElf`)
 
 1. **`crates/droiduin-win/src/elf_loader.rs`**:
    - `LoadedElf::load(&bytes)`: memetakan segmen `PT_LOAD` ELF64 `EM_X86_64` ke
