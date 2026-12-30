@@ -100,6 +100,11 @@
 //!     for the app's package and uid (`crate::broker`): Binder calls to other apps; with an
 //!     isolated uid, for the app's isolated process the supervisor starts with it (the
 //!     broker accepts it only while it waits for that process of this app);
+//!   - `auth-available` (answers `credential`, `biometric`, both or nothing): what the
+//!     desktop's user can authenticate with (`crate::host_auth`); `authenticate <biometric or
+//!     empty> <credential or empty>`: asks them to, with polkit's prompt or the fingerprint
+//!     reader, outside the sandbox; answers `ok` with the socket the outcome comes on, which
+//!     cancels when closed;
 //!   - `print-present` (answers `yes` or `no`): whether the desktop's portal prints
 //!     (`crate::print`);
 //!   - `print-prepare <title>`: the desktop's print dialog (`PreparePrint`); the answer is
@@ -161,7 +166,7 @@ use settings::{
 
 use super::{PROXIED, net::vpn::owner as vpn, pipewire};
 use crate::{
-    Result, USAGE, dbus_proxy, file_chooser, links,
+    Result, USAGE, dbus_proxy, file_chooser, host_auth, links,
     open_uri::{self, detach},
 };
 
@@ -452,6 +457,13 @@ fn serve(listener: UnixListener, host: Arc<Host>) {
                 let _ = super::answer_fd(&stream, answer.map_err(|e| host.for_app(&e)));
                 return;
             }
+            if let [authenticate, allowed @ ..] = request.as_slice()
+                && authenticate == "authenticate"
+            {
+                let answer = host_auth::begin_here(host_auth::allowed(allowed));
+                let _ = super::answer_fd(&stream, answer.map(OwnedFd::from));
+                return;
+            }
             if request == ["pipewire"] {
                 let answer = super::pipewire_socket()
                     .ok_or_else(|| io::Error::other("no PipeWire runtime dir"))
@@ -683,6 +695,7 @@ impl Host {
                 let found = links::desktop_opens(uri, &self.package, &self.prefix);
                 Ok(vec![if found { "yes" } else { "no" }.to_owned()])
             }
+            ["auth-available"] => Ok(host_auth::available_here().to_values()),
             ["print-present"] => {
                 let present = crate::print::present_on_bus().unwrap_or(false);
                 Ok(vec![if present { "yes" } else { "no" }.to_owned()])

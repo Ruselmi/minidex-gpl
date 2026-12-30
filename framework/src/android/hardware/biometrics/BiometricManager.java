@@ -1,9 +1,10 @@
 package android.hardware.biometrics;
 
 /**
- * Biometric availability as AOSP's auth service answers on a device without biometric
- * sensors and without a screen lock: a desktop has neither a fingerprint reader Android can
- * use nor an Android lock screen ({@code KeyguardManager.isDeviceSecure} is false). Asking for
+ * Authenticating the desktop's user, as AOSP's auth service answers for the device's: the
+ * device credential is the desktop's password prompt (polkit), biometrics are its fingerprint
+ * reader (fprintd) once a finger is enrolled ({@code crates/droiduin/src/host_auth.rs}).
+ * Without them this is a device without biometric sensors and without a screen lock: asking for
  * a biometric gives {@link #BIOMETRIC_ERROR_NO_HARDWARE}; asking for the device credential gives
  * {@link #BIOMETRIC_ERROR_NONE_ENROLLED} (AOSP's "no device credential", as the manager reports
  * it). Apps then take their no-biometrics path (hide the app-lock option, use a password).
@@ -35,12 +36,21 @@ public class BiometricManager {
     }
 
     public int canAuthenticate(int authenticators) {
+        if (Host.usable(authenticators) != 0) {
+            return BIOMETRIC_SUCCESS;
+        }
         return (authenticators & Authenticators.DEVICE_CREDENTIAL) != 0
                 ? BIOMETRIC_ERROR_NONE_ENROLLED
                 : BIOMETRIC_ERROR_NO_HARDWARE;
     }
 
-    /** Never authenticated: there is nothing to authenticate with. */
+    /** Whether the user has a credential: {@code KeyguardManager.isDeviceSecure}. */
+    @droiduin.Internal
+    public static boolean isDeviceSecure() {
+        return (Host.available() & Host.CREDENTIAL) != 0;
+    }
+
+    /** Always "never": when the user authenticated is not recorded. */
     public long getLastAuthenticationTime(int authenticators) {
         final int allowed = Authenticators.DEVICE_CREDENTIAL | Authenticators.BIOMETRIC_STRONG;
         if (authenticators == 0 || (allowed & authenticators) != authenticators) {
@@ -52,6 +62,85 @@ public class BiometricManager {
 
     public android.hardware.biometrics.BiometricManager.Strings getStrings(int p0) {
         throw new droiduin.NotImplemented("android.hardware.biometrics.BiometricManager#getStrings(int)");
+    }
+
+    /** The desktop's user authentication. */
+    static final class Host {
+        static {
+            droiduin.Native.bind(Host.class);
+        }
+
+        static final int CREDENTIAL = 1;
+        static final int BIOMETRIC = 2;
+
+        /** Stands in for the natives (unit tests). */
+        interface Backend {
+            /** {@link #CREDENTIAL} and {@link #BIOMETRIC}, as the user has them. */
+            int available();
+
+            /** Starts asking the user: a handle for the others, or -1. */
+            int begin(boolean biometric, boolean credential);
+
+            /** Waits for a {@code AUTHENTICATION_RESULT_TYPE_*}, or a negated error. */
+            int await(int handle);
+
+            /** Ends an {@link #await} on another thread, and the asking. */
+            void cancel(int handle);
+
+            void close(int handle);
+        }
+
+        static Backend sBackend = new Backend() {
+            @Override
+            public int available() {
+                try {
+                    return nAvailable();
+                } catch (UnsatisfiedLinkError e) {
+                    return 0; // outside Droiduin's runtime
+                }
+            }
+
+            @Override
+            public int begin(boolean biometric, boolean credential) {
+                return nBegin(biometric, credential);
+            }
+
+            @Override
+            public int await(int handle) {
+                return nWait(handle);
+            }
+
+            @Override
+            public void cancel(int handle) {
+                nCancel(handle);
+            }
+
+            @Override
+            public void close(int handle) {
+                nClose(handle);
+            }
+        };
+
+        private Host() {
+        }
+
+        static int available() {
+            return sBackend.available();
+        }
+
+        /** What the user has of what {@code authenticators} allows. */
+        static int usable(int authenticators) {
+            int allowed = ((authenticators & Authenticators.DEVICE_CREDENTIAL) != 0
+                    ? CREDENTIAL : 0)
+                    | ((authenticators & Authenticators.BIOMETRIC_WEAK) != 0 ? BIOMETRIC : 0);
+            return allowed == 0 ? 0 : allowed & available();
+        }
+
+        private static native int nAvailable();
+        private static native int nBegin(boolean biometric, boolean credential);
+        private static native int nWait(int socket);
+        private static native void nCancel(int socket);
+        private static native void nClose(int socket);
     }
 
     public static interface Authenticators {

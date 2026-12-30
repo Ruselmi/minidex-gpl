@@ -3,9 +3,10 @@ package android.hardware.biometrics;
 import android.hardware.biometrics.BiometricManager.Authenticators;
 
 /**
- * The system biometric dialog, as AOSP's auth service answers on a device without biometric
- * sensors and without a screen lock (see {@link BiometricManager}). The builder checks what
- * AOSP checks; {@code authenticate} shows nothing and reports, on the app's executor,
+ * The system biometric dialog, with the desktop's user authentication (see
+ * {@link BiometricManager}): its fingerprint reader, else its password prompt when the device
+ * credential is allowed. The builder checks what AOSP checks. With nothing the prompt allows
+ * to authenticate with, {@code authenticate} shows nothing and reports, on the app's executor,
  * {@link #BIOMETRIC_ERROR_HW_NOT_PRESENT} when only biometrics are allowed or
  * {@link #BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL} when the device credential is, with AOSP's
  * messages. A cancelled signal reports nothing.
@@ -65,13 +66,14 @@ public class BiometricPrompt {
                 != 0) {
             throw new IllegalArgumentException("Only Strong biometrics supported with crypto");
         }
-        fail(authenticators, cancel, executor, callback);
+        start(crypto, authenticators, cancel, executor, callback);
     }
 
     public void authenticate(android.os.CancellationSignal cancel,
             java.util.concurrent.Executor executor, AuthenticationCallback callback) {
         checkArguments(cancel, executor, callback);
-        fail(mAuthenticators, cancel, executor, callback);
+        start(null, mAuthenticators == 0 ? Authenticators.BIOMETRIC_WEAK : mAuthenticators,
+                cancel, executor, callback);
     }
 
     private static void checkArguments(android.os.CancellationSignal cancel,
@@ -87,19 +89,103 @@ public class BiometricPrompt {
         }
     }
 
-    /** What AOSP's auth service answers without sensors or screen lock. */
-    private void fail(int authenticators, android.os.CancellationSignal cancel,
-            java.util.concurrent.Executor executor, AuthenticationCallback callback) {
+    /** Asks the user, on a thread of its own, or fails as AOSP's auth service does. */
+    private void start(CryptoObject crypto, int authenticators,
+            android.os.CancellationSignal cancel, java.util.concurrent.Executor executor,
+            AuthenticationCallback callback) {
         if (cancel.isCanceled()) {
             android.util.Log.w(TAG, "Authentication already canceled");
             return;
         }
-        boolean credential = mDeviceCredentialAllowed
-                || (authenticators & Authenticators.DEVICE_CREDENTIAL) != 0;
-        int error = credential ? BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL
-                : BIOMETRIC_ERROR_HW_NOT_PRESENT;
-        String message = credential ? "No screen lock set" : "Biometric hardware unavailable";
-        executor.execute(() -> callback.onAuthenticationError(error, message));
+        if (mDeviceCredentialAllowed) {
+            authenticators |= Authenticators.DEVICE_CREDENTIAL;
+        }
+        int usable = BiometricManager.Host.usable(authenticators);
+        if (usable == 0) {
+            boolean credential = (authenticators & Authenticators.DEVICE_CREDENTIAL) != 0;
+            int error = credential ? BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL
+                    : BIOMETRIC_ERROR_HW_NOT_PRESENT;
+            executor.execute(() -> callback.onAuthenticationError(error, message(error)));
+            return;
+        }
+        Request request = new Request(usable);
+        cancel.setOnCancelListener(request);
+        Thread thread = new Thread(() -> {
+            int result = request.run();
+            cancel.setOnCancelListener(null);
+            executor.execute(() -> {
+                if (cancel.isCanceled()) {
+                    return;
+                }
+                if (result > 0) {
+                    callback.onAuthenticationSucceeded(new AuthenticationResult(crypto, result));
+                } else {
+                    callback.onAuthenticationError(-result, message(-result));
+                }
+            });
+        }, TAG);
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    /** AOSP's message for {@code error}. */
+    private static String message(int error) {
+        switch (error) {
+            case BIOMETRIC_ERROR_NO_DEVICE_CREDENTIAL:
+                return "No screen lock set";
+            case BIOMETRIC_ERROR_USER_CANCELED:
+                return "Authentication canceled";
+            case BIOMETRIC_ERROR_LOCKOUT:
+                return "Too many attempts. Try again later.";
+            case BIOMETRIC_ERROR_TIMEOUT:
+                return "Fingerprint operation timed out";
+            default:
+                return "Biometric hardware unavailable";
+        }
+    }
+
+    /** One question to the user, which its cancellation signal ends. */
+    private static final class Request implements android.os.CancellationSignal.OnCancelListener {
+        private final int mUsable;
+        /** The backend's handle while asking, else -1. */
+        private int mHandle = -1;
+        private boolean mCancelled;
+
+        Request(int usable) {
+            mUsable = usable;
+        }
+
+        /** Waits for the user: a {@code AUTHENTICATION_RESULT_TYPE_*}, or a negated error. */
+        int run() {
+            BiometricManager.Host.Backend host = BiometricManager.Host.sBackend;
+            int handle = host.begin((mUsable & BiometricManager.Host.BIOMETRIC) != 0,
+                    (mUsable & BiometricManager.Host.CREDENTIAL) != 0);
+            if (handle < 0) {
+                return -BIOMETRIC_ERROR_HW_UNAVAILABLE;
+            }
+            synchronized (this) {
+                mHandle = handle;
+                if (mCancelled) {
+                    host.cancel(handle);
+                }
+            }
+            try {
+                return host.await(handle);
+            } finally {
+                synchronized (this) {
+                    mHandle = -1;
+                    host.close(handle);
+                }
+            }
+        }
+
+        @Override
+        public synchronized void onCancel() {
+            mCancelled = true;
+            if (mHandle >= 0) {
+                BiometricManager.Host.sBackend.cancel(mHandle);
+            }
+        }
     }
 
     public int getAllowedAuthenticators() {
@@ -155,12 +241,13 @@ public class BiometricPrompt {
         }
     }
 
-    /** Never made here (nothing authenticates); kept for the API. */
     public static class AuthenticationResult {
-        private CryptoObject mCryptoObject;
-        private int mAuthenticationType;
+        private final CryptoObject mCryptoObject;
+        private final int mAuthenticationType;
 
-        AuthenticationResult() {
+        AuthenticationResult(CryptoObject crypto, int authenticationType) {
+            mCryptoObject = crypto;
+            mAuthenticationType = authenticationType;
         }
 
         public int getAuthenticationType() {
@@ -285,7 +372,7 @@ public class BiometricPrompt {
         }
     }
 
-    /** One of the objects it wraps, or an operation handle; nothing ever unlocks it here. */
+    /** One of the objects it wraps, or an operation handle; handed back on success. */
     public static final class CryptoObject {
         private final Object mCrypto;
         private final long mOperationHandle;
