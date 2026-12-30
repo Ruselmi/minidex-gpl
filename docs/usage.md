@@ -1,6 +1,6 @@
 # Using Droiduin
 
-The command line, Droiduin Hub, where Droiduin keeps things, and its logs. The [README](../README.md#using-droiduin) has the essentials.
+The command line, Droiduin Hub, where Droiduin keeps things, and its logs. The [README](../README.md#using-droiduin) has the essentials; [Security](security.md) covers what apps can and can't reach.
 
 ## Command line
 
