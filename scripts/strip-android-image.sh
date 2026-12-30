@@ -398,6 +398,18 @@ strip_tree() {
              "$rdir/media/audio/notifications"
       # APEX sistem non-inti (bukan bootclasspath inti; art/i18n/media/
       # swcodec/tethering/permission/wifi/mediaprovider dijaga).
+      for xapp in 'CFSatelliteService' 'CarrierConfig' 'GbaService' \
+                  'SelfieSegService' 'WallpaperCropper'; do
+        rm -rf "$rdir/priv-app/$xapp" "$rdir/app/$xapp"
+      done
+      # APEX system_ext non-inti: VNDK lama, compos, biometrik virtual.
+      for apex in com.android.vndk.v31.apex com.android.vndk.v32.apex \
+                  com.android.vndk.v33.apex com.android.vndk.v34.apex \
+                  com.android.compos.apex \
+                  com.android.hardware.biometrics.face.virtual.apex \
+                  com.android.hardware.biometrics.fingerprint.virtual.apex; do
+        rm -f "$ROOT/apex/$apex" "$ROOT/system/apex/$apex" "$rdir/apex/$apex"
+      done
       for apex in com.android.virt.apex com.android.bt.apex \
                   com.android.cellbroadcast.apex com.android.adservices.apex \
                   com.android.healthfitness.apex \
