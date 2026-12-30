@@ -2,7 +2,8 @@
 //! `KeyguardManager.isDeviceSecure`), over the system bus:
 //!
 //! - the device credential is polkit's password prompt, shown by the desktop's agent: a
-//!   `CheckAuthorization` of this process for [`ACTION`]. The authorization is only the proof
+//!   `CheckAuthorization` of this process for [`ACTION`], or for [`FALLBACK_ACTION`] where
+//!   Droiduin's policy file isn't installed. The authorization is only the proof
 //!   that somebody authenticated; it is used for nothing else, and one polkit would keep is
 //!   revoked. Where polkit grants the action without asking, nobody proves anything, so the
 //!   device counts as not secure;
@@ -41,8 +42,11 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 const POLKIT: &str = "org.freedesktop.PolicyKit1";
 const POLKIT_PATH: &str = "/org/freedesktop/PolicyKit1/Authority";
 const POLKIT_IFACE: &str = "org.freedesktop.PolicyKit1.Authority";
-/// An action every polkit has, which asks for a password unless the system's rules say else.
-const ACTION: &str = "org.freedesktop.policykit.exec";
+/// Droiduin's own action, which asks for the user's password (`packaging/com.droiduin.policy`).
+const ACTION: &str = "com.droiduin.authenticate";
+/// An action every polkit has, which asks for an administrator's password unless the system's
+/// rules say else: for a Droiduin run without its packages.
+const FALLBACK_ACTION: &str = "org.freedesktop.policykit.exec";
 const ALLOW_USER_INTERACTION: u32 = 1;
 
 const FPRINT: &str = "net.reactivated.Fprint";
@@ -277,7 +281,7 @@ impl Cancel {
 
 fn available_on(bus: &mut Connection) -> Available {
     Available {
-        device_secure: can_ask_password(bus),
+        device_secure: password_action(bus).is_some(),
         biometric: enrolled_reader(bus).is_ok(),
     }
 }
@@ -381,7 +385,11 @@ impl Authorization {
     }
 }
 
-fn check_authorization(bus: &mut Connection, flags: u32) -> io::Result<Authorization> {
+fn check_authorization(
+    bus: &mut Connection,
+    action: &str,
+    flags: u32,
+) -> io::Result<Authorization> {
     let stat = fs::read_to_string("/proc/self/stat")?;
     let start = start_time(&stat).ok_or_else(|| bad("/proc/self/stat"))?;
     let subject = Arg::Dict(vec![
@@ -392,7 +400,7 @@ fn check_authorization(bus: &mut Connection, flags: u32) -> io::Result<Authoriza
     ]);
     let args = [
         Arg::Struct(vec![Arg::Str("unix-process"), subject]),
-        Arg::Str(ACTION),
+        Arg::Str(action),
         Arg::Array("{ss}", Vec::new()),
         Arg::U32(flags),
         Arg::Str(""),
@@ -413,21 +421,39 @@ fn start_time(stat: &str) -> Option<u64> {
     after_name.split(' ').nth(19)?.parse().ok()
 }
 
-/// Whether polkit would ask the user to authenticate (it shows nothing for this).
-fn can_ask_password(bus: &mut Connection) -> bool {
-    check_authorization(bus, 0).is_ok_and(|a| a.challenge && !a.authorized)
+/// The action for which polkit would ask the user to authenticate (it shows nothing for this).
+/// The fallback is only for a polkit without ours: what the system's rules say of ours holds.
+fn password_action(bus: &mut Connection) -> Option<&'static str> {
+    let (action, checked) = match check_authorization(bus, ACTION, 0) {
+        Err(e) if is_unregistered(&e) => (
+            FALLBACK_ACTION,
+            check_authorization(bus, FALLBACK_ACTION, 0),
+        ),
+        checked => (ACTION, checked),
+    };
+    checked
+        .is_ok_and(|a| a.challenge && !a.authorized)
+        .then_some(action)
+}
+
+/// Whether polkit refused a check because it doesn't know the action. Its error name is the
+/// one of any failure; the message, which it doesn't translate, tells.
+fn is_unregistered(error: &io::Error) -> bool {
+    let text = error.to_string();
+    text.starts_with("org.freedesktop.PolicyKit1.Error.Failed:")
+        && text.ends_with("is not registered")
 }
 
 /// Polkit's password prompt, for as long as the user takes.
 fn password(bus: &mut Connection) -> io::Result<Outcome> {
-    if !can_ask_password(bus) {
+    let Some(action) = password_action(bus) else {
         return Ok(Outcome::Failed(ERROR_NO_DEVICE_CREDENTIAL));
-    }
+    };
     let timeout = |bus: &Connection, t| {
         rustix::net::sockopt::set_socket_timeout(bus.fd(), rustix::net::sockopt::Timeout::Recv, t)
     };
     timeout(bus, None)?;
-    let result = check_authorization(bus, ALLOW_USER_INTERACTION)?;
+    let result = check_authorization(bus, action, ALLOW_USER_INTERACTION)?;
     timeout(bus, Some(Duration::from_secs(3)))?;
     if let Some(id) = &result.kept {
         let revoke = "RevokeTemporaryAuthorizationById";
@@ -604,6 +630,8 @@ mod tests {
     /// What the fake services do.
     #[derive(Clone, Default)]
     struct Fake {
+        /// Polkit doesn't know [`ACTION`], as without its policy file.
+        unregistered: bool,
         /// `CheckAuthorization` without and with interaction: authorized, challenge, a detail.
         silent: (bool, bool),
         asked: Option<(bool, bool, &'static str)>,
@@ -619,6 +647,8 @@ mod tests {
         dir: PathBuf,
         /// The members called, in order.
         calls: Arc<Mutex<Vec<String>>>,
+        /// The action and flags of each `CheckAuthorization`, in order.
+        checks: Arc<Mutex<Vec<(String, u64)>>>,
     }
 
     impl Bus {
@@ -652,10 +682,12 @@ mod tests {
                 address: address.trim().to_owned(),
                 dir,
                 calls: Arc::default(),
+                checks: Arc::default(),
             };
             let (ready, started) = mpsc::channel();
             let (address, calls) = (bus.address.clone(), bus.calls.clone());
-            thread::spawn(move || serve(&address, fake, &calls, ready));
+            let checks = bus.checks.clone();
+            thread::spawn(move || serve(&address, fake, &calls, &checks, ready));
             started.recv().unwrap();
             Some(bus)
         }
@@ -682,7 +714,13 @@ mod tests {
         }
     }
 
-    fn serve(address: &str, fake: Fake, calls: &Mutex<Vec<String>>, ready: mpsc::Sender<()>) {
+    fn serve(
+        address: &str,
+        fake: Fake,
+        calls: &Mutex<Vec<String>>,
+        checks: &Mutex<Vec<(String, u64)>>,
+        ready: mpsc::Sender<()>,
+    ) {
         let mut bus = Connection::open(address).unwrap();
         bus.request_name(POLKIT).unwrap();
         bus.request_name(FPRINT).unwrap();
@@ -695,6 +733,19 @@ mod tests {
                 Err(_) => return,
             };
             calls.lock().unwrap().push(call.member.clone());
+            if call.member == "CheckAuthorization" {
+                let (Value::Str(action), Value::Uint(flags)) = (&call.body[1], &call.body[3])
+                else {
+                    panic!("{:?}", call.body);
+                };
+                checks.lock().unwrap().push((action.clone(), *flags));
+                if fake.unregistered && action == ACTION {
+                    let failed = "org.freedesktop.PolicyKit1.Error.Failed";
+                    let message = format!("Action {action} is not registered");
+                    bus.reply_error(&call, failed, &message).unwrap();
+                    continue;
+                }
+            }
             let answer = |authorized, challenge, detail| {
                 let entry = Arg::Entry(Box::new((Arg::Str(detail), Arg::Str("1"))));
                 Arg::Struct(vec![
@@ -771,6 +822,46 @@ mod tests {
     }
 
     #[test]
+    fn droiduins_action_is_asked_where_polkit_has_it() {
+        for (unregistered, expected) in [
+            (false, vec![(ACTION, 0), (ACTION, 1)]),
+            (
+                true,
+                vec![
+                    (ACTION, 0),
+                    (FALLBACK_ACTION, 0),
+                    (FALLBACK_ACTION, u64::from(ALLOW_USER_INTERACTION)),
+                ],
+            ),
+        ] {
+            let fake = Fake {
+                unregistered,
+                silent: (false, true),
+                asked: Some((true, false, "x")),
+                ..Fake::default()
+            };
+            let Some(bus) = Bus::start(&format!("action-{unregistered}"), fake) else {
+                return;
+            };
+            assert_eq!(bus.authenticate(PASSWORD), Some(Outcome::Succeeded(1)));
+            let checks = bus.checks.lock().unwrap().clone();
+            let checks: Vec<_> = checks.iter().map(|(a, f)| (a.as_str(), *f)).collect();
+            assert_eq!(checks, expected);
+            assert!(bus.available().device_secure);
+        }
+    }
+
+    #[test]
+    fn a_rule_for_droiduins_action_is_not_circumvented() {
+        // Denied without asking: the fallback action isn't tried.
+        let Some(bus) = Bus::start("denied", Fake::default()) else {
+            return;
+        };
+        assert!(!bus.available().device_secure);
+        assert_eq!(*bus.checks.lock().unwrap(), [(ACTION.to_owned(), 0)]);
+    }
+
+    #[test]
     fn a_kept_authorization_is_revoked() {
         let fake = Fake {
             silent: (false, true),
@@ -816,6 +907,7 @@ mod tests {
             asked: Some((true, false, "x")),
             fingers: vec!["left-thumb"],
             scans: vec![("verify-no-match", true); 2 * ATTEMPTS as usize],
+            ..Fake::default()
         };
         let Some(bus) = Bus::start("lockout", fake) else {
             return;
