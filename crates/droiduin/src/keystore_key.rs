@@ -2,8 +2,9 @@
 //! its `DKS2` format): 32 random bytes per app and prefix, kept in the desktop's keyring
 //! through the freedesktop Secret Service D-Bus API, where account secrets live too
 //! (`system`'s broker). Where there is no Secret Service, or with `DROIDUIN_KEYRING=tpm`, the
-//! key is sealed to the machine's TPM 2.0 instead (`tpm`), in [`TPM_FILE`] of the app's
-//! `data/app/<pkg>`, which its sandbox can't write.
+//! key is sealed to the machine's TPM 2.0 instead (`tpm`), in `data/system/keystore-tpm/<pkg>.tpm`
+//! (outside `data/app/<pkg>` so `uninstall --keep-data` preserves it, and outside every app's
+//! sandbox view).
 //!
 //! An app's key has one place, chosen when it is made ([`obtain`]):
 //! 1. the TPM file, when there is one. While the TPM doesn't open it, no other key takes its
@@ -40,8 +41,8 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Read as _, Write as _},
-    os::unix::fs::OpenOptionsExt as _,
-    path::Path,
+    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -65,10 +66,15 @@ const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const FILE: &str = ".droiduin_keystore";
 const SEALED_MAGIC: &[u8; 4] = b"DKS2";
 
-/// The key sealed to the TPM, in the app's `data/app/<pkg>`.
-const TPM_FILE: &str = ".droiduin_keystore.tpm";
+/// Directory for per-app TPM-sealed Keystore keys, outside `data/app/<pkg>` (so
+/// `uninstall --keep-data` preserves them) and outside every app's sandbox view.
+const TPM_DIR: &str = "data/system/keystore-tpm";
 /// More than any such file has.
 const TPM_FILE_MAX: u64 = 4096;
+
+fn tpm_file(prefix: &Prefix, package: &str) -> PathBuf {
+    prefix.root.join(TPM_DIR).join(format!("{package}.tpm"))
+}
 
 pub(crate) type Key = [u8; 32];
 
@@ -79,7 +85,7 @@ static KEY: Mutex<Option<Key>> = Mutex::new(None);
 pub(crate) fn fetch(prefix: &Prefix, package: &str) {
     let sealed = is_sealed(&prefix.data_dir(package).join(FILE));
     let key = obtain(
-        &prefix.app_dir(package).join(TPM_FILE),
+        &tpm_file(prefix, package),
         sealed,
         TpmUse::from_env(),
         || Keyring::open(prefix, package),
@@ -197,6 +203,12 @@ fn read_tpm_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
 
 /// Writes the TPM file whole and to the disk, never over one that is there (`AlreadyExists`).
 fn write_tpm_file(path: &Path, blob: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
     let tmp = path.with_extension(format!("tpm.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let written = fs::OpenOptions::new()
@@ -245,7 +257,7 @@ pub(crate) fn get() -> Option<Key> {
 /// Best effort, and never a prompt: a key left behind (no keyring now, or a locked one) opens
 /// nothing, and serves the app again if it comes back.
 pub(crate) fn forget(prefix: &Prefix, package: &str) {
-    forget_tpm_file(&prefix.app_dir(package).join(TPM_FILE));
+    forget_tpm_file(&tpm_file(prefix, package));
     if disabled() {
         return;
     }
@@ -793,6 +805,7 @@ mod tests {
     }
 
     const ALL: [TpmUse; 3] = [TpmUse::Never, TpmUse::WithoutKeyring, TpmUse::Preferred];
+    const TEST_TPM_FILE: &str = "a.b.tpm";
 
     #[test]
     fn the_environment_chooses_the_tpm() {
@@ -810,7 +823,8 @@ mod tests {
     fn without_a_keyring_the_tpm_seals_the_key() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = test_dir("tpm-fallback");
-        let file = dir.join(TPM_FILE);
+        let tpm_dir = dir.join("keystore-tpm");
+        let file = tpm_dir.join(TEST_TPM_FILE);
         let fallback = TpmUse::WithoutKeyring;
 
         // Neither, or the TPM turned off: no key, and nothing written.
@@ -820,12 +834,18 @@ mod tests {
         for tpm_use in ALL {
             assert!(obtain(&file, true, tpm_use, no_keyring, untouched).is_err());
         }
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(!tpm_dir.exists());
 
         let key = obtain(&file, false, fallback, no_keyring, || Ok(fake(1))).unwrap();
+        let dir_mode = fs::metadata(&tpm_dir).unwrap().permissions().mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
         let mode = fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file");
+        assert_eq!(
+            fs::read_dir(&tpm_dir).unwrap().count(),
+            1,
+            "no temporary file"
+        );
 
         // From then on it is the app's key, with or without a keyring.
         for (sealed, tpm_use) in [
@@ -842,7 +862,7 @@ mod tests {
     #[test]
     fn a_tpm_file_that_does_not_open_is_kept() {
         let dir = test_dir("tpm-closed");
-        let file = dir.join(TPM_FILE);
+        let file = dir.join(TEST_TPM_FILE);
         let key = create_in_tpm(&file, || Ok(fake(1))).unwrap();
         let blob = fs::read(&file).unwrap();
         for sealed in [false, true] {
@@ -891,7 +911,7 @@ mod tests {
         started.recv().unwrap();
         let keyring = || Keyring::on(Connection::open(&bus.address).unwrap(), "/p", "a.b");
         let dir = test_dir("tpm-keyring");
-        let file = dir.join(TPM_FILE);
+        let file = dir.join(TEST_TPM_FILE);
 
         // By default the keyring comes first, for new and existing apps.
         let key = obtain(&file, false, TpmUse::WithoutKeyring, keyring, untouched).unwrap();
@@ -928,7 +948,7 @@ mod tests {
     #[test]
     fn forgetting_a_key_removes_its_tpm_file() {
         let root = test_dir("tpm-forget");
-        let file = root.join(TPM_FILE);
+        let file = root.join(TEST_TPM_FILE);
         fs::write(&file, "DTPM1").unwrap();
         fs::write(root.join("base.apk"), "").unwrap();
         forget_tpm_file(&file);

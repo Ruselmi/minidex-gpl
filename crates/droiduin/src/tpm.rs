@@ -266,7 +266,10 @@ fn primary_template() -> Vec<u8> {
 
 /// `TPMT_PUBLIC` of a sealed data object.
 fn sealed_template() -> Vec<u8> {
-    let mut out = public_head(ALG_KEYEDHASH, FIXED_TPM | FIXED_PARENT | USER_WITH_AUTH);
+    let mut out = public_head(
+        ALG_KEYEDHASH,
+        FIXED_TPM | FIXED_PARENT | USER_WITH_AUTH | NO_DA,
+    );
     out.extend(ALG_NULL.to_be_bytes()); // no scheme: data, not an HMAC key
     out.extend(sized(&[])); // unique, which the TPM fills in
     out
@@ -434,7 +437,7 @@ pub(crate) mod tests {
             hex(&|t| assert!(t.create(PARENT, &[0x5a; 32]).is_err())),
             format!(
                 "80020000005700000153 80000000 {auth} 0024 0000 0020{} \
-                 000e 0008 000b 00000052 0000 0010 0000 0000 00000000",
+                 000e 0008 000b 00000452 0000 0010 0000 0000 00000000",
                 "5a".repeat(32)
             )
             .replace(' ', "")
