@@ -151,12 +151,6 @@ jobs:
             -n 10:0:+16M -t 10:8300 -c 10:init_boot_b \
             -n 11:0:+32M -t 11:8300 -c 11:vendor_boot_a \
             -n 12:0:+32M -t 12:8300 -c 12:vendor_boot_b \
-            -n 13:0:+1M -t 13:8300 -c 13:vbmeta_system_a \
-            -n 14:0:+1M -t 14:8300 -c 14:vbmeta_system_b \
-            -n 15:0:+1M -t 15:8300 -c 15:vbmeta_system_dlkm_a \
-            -n 16:0:+1M -t 16:8300 -c 16:vbmeta_system_dlkm_b \
-            -n 17:0:+1M -t 17:8300 -c 17:vbmeta_vendor_dlkm_a \
-            -n 18:0:+1M -t 18:8300 -c 18:vbmeta_vendor_dlkm_b \
             disk.img
           sgdisk -p disk.img
           python3 - <<'PY'
@@ -175,9 +169,7 @@ jobs:
           dd('userdata.img', 'userdata')
           dd('metadata.img', 'metadata')
           dd('misc.img', 'misc')
-          for n in ('vbmeta_a','vbmeta_b','vbmeta_system_a','vbmeta_system_b',
-                    'vbmeta_system_dlkm_a','vbmeta_system_dlkm_b',
-                    'vbmeta_vendor_dlkm_a','vbmeta_vendor_dlkm_b'):
+          for n in ('vbmeta_a','vbmeta_b'):
               dd('cf/vbmeta.img', n)
           dd('cf/boot.img', 'boot_a'); dd('cf/boot.img', 'boot_b')
           dd('cf/init_boot.img', 'init_boot_a'); dd('cf/init_boot.img', 'init_boot_b')
@@ -195,7 +187,7 @@ jobs:
             --serial type=stdout,hardware=serial,num=1 \
             --block path=disk.img \
             --gpu backend=2d,width=1280,height=720 \
-            --params "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 reboot=t panic=-1" \
+            --params "console=ttyS0 loglevel=8 ignore_loglevel printk.devkmsg=on earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 reboot=t panic=-1" \
             kernel --initrd initrd.img > boot.log 2>&1
           echo "crosvm exit: $?" | tee -a boot.log
           tail -100 boot.log
