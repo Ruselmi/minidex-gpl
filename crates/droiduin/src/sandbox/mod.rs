@@ -945,13 +945,7 @@ impl Sandbox {
     ) -> io::Result<Role> {
         let view = self.view(setup, true, packages, outputs.paths.clone());
         fs::create_dir_all(&view.root)?;
-        mounts::unshare_user(
-            libc::CLONE_NEWNS
-                | libc::CLONE_NEWPID
-                | libc::CLONE_NEWIPC
-                | libc::CLONE_NEWUTS
-                | libc::CLONE_NEWCGROUP,
-        )?;
+        mounts::unshare_user(NAMESPACES)?;
         // Android's host name, not the machine's.
         // SAFETY: sethostname(2) with a buffer of the given length.
         if unsafe { libc::sethostname(c"localhost".as_ptr(), 9) } != 0 {
@@ -1339,7 +1333,21 @@ pub(crate) fn refusal(cause: &io::Error) -> String {
     )
 }
 
-fn no_userns() -> bool {
+/// The namespaces of a sandboxed app, besides its user namespace.
+const NAMESPACES: libc::c_int = libc::CLONE_NEWNS
+    | libc::CLONE_NEWPID
+    | libc::CLONE_NEWIPC
+    | libc::CLONE_NEWUTS
+    | libc::CLONE_NEWCGROUP;
+
+/// Whether this process may make the sandbox's namespaces, tried now in a child
+/// (`droiduin doctor`).
+pub(crate) fn probe_namespaces() -> io::Result<()> {
+    mounts::probe_user(NAMESPACES)
+}
+
+/// Whether the environment turns the sandbox off: every app then runs with full access.
+pub(crate) fn no_userns() -> bool {
     env::var_os("DROIDUIN_NO_USERNS").is_some_and(|v| v == "1")
 }
 

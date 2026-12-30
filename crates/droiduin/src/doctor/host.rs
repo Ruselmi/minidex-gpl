@@ -1,13 +1,15 @@
 //! Doctor's checks of the machine and session: the platform, the Wayland session and the JDK
-//! (required); FFmpeg, FDK AAC, PipeWire, the app sandbox, the display's security context,
-//! the desktop keyring and the location service (optional).
+//! (required); the GPU and its drivers, FFmpeg, FDK AAC, PipeWire, user namespaces, the app
+//! sandbox, the display's security context, the desktop keyring and the location service
+//! (optional).
 
-use std::{env, fs};
+use std::{env, fs, io, path::PathBuf};
 
 use dbus_lite::{Arg, Connection, Value};
+use gpu_driver::Gpu;
 
-use super::{Check, Context, Group, Status};
-use crate::{ffmpeg, jvm};
+use super::{Check, Context, Group, Status, list};
+use crate::{ffmpeg, jvm, keystore_key};
 
 pub(super) fn required() -> Vec<Check> {
     vec![platform(), wayland(), java()]
@@ -15,10 +17,19 @@ pub(super) fn required() -> Vec<Check> {
 
 pub(super) fn optional(ctx: &Context) -> Vec<Check> {
     vec![
+        gpu(
+            &render_nodes(),
+            &gpu_driver::installed(),
+            gpu_driver::user_choice(),
+        ),
         ffmpeg(),
         fdk_aac(),
         pipewire(),
         libpulse(has_libpulse()),
+        user_namespaces(
+            crate::sandbox::no_userns(),
+            crate::sandbox::probe_namespaces(),
+        ),
         sandbox(ctx),
         security_context(ctx),
         keyring(),
@@ -125,6 +136,89 @@ fn java() -> Check {
     )
 }
 
+/// The DRM render nodes, and whether this user may open each.
+fn render_nodes() -> Vec<(PathBuf, bool)> {
+    use rustix::fs::{Access, access};
+    let mut nodes: Vec<PathBuf> = fs::read_dir("/dev/dri")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("renderD"))
+        .map(|e| e.path())
+        .collect();
+    nodes.sort();
+    nodes
+        .into_iter()
+        .map(|n| {
+            let open = access(&n, Access::READ_OK | Access::WRITE_OK).is_ok();
+            (n, open)
+        })
+        .collect()
+}
+
+/// The render `nodes` and the drivers installed for the `gpus`; `steered`: the variable with
+/// which the user picks drivers themselves, which can name ones not found here.
+fn gpu(nodes: &[(PathBuf, bool)], gpus: &[Gpu], steered: Option<&str>) -> Check {
+    let new = |status, detail: String| Check::new("gpu", Group::Optional, "GPU", status, detail);
+    if nodes.is_empty() {
+        return new(
+            Status::Warn,
+            "no GPU render node in /dev/dri: apps can't draw with the GPU".into(),
+        )
+        .hint("Install your GPU's kernel driver (in a container, pass /dev/dri in)");
+    }
+    let refused: Vec<String> = nodes
+        .iter()
+        .filter(|(_, open)| !open)
+        .map(|(n, _)| n.display().to_string())
+        .collect();
+    if !refused.is_empty() {
+        return new(
+            Status::Warn,
+            format!(
+                "no access to {}: apps can't draw with that GPU",
+                list(&refused)
+            ),
+        )
+        .hint("Log in to a desktop session, or add your user to the group that owns it (render)");
+    }
+    let mut missing = false;
+    let found: Vec<String> = gpus
+        .iter()
+        .map(|g| match &g.installed {
+            None => format!(
+                "{} (its drivers are not known to Droiduin)",
+                g.kernel_driver
+            ),
+            Some(i) => {
+                missing |= i.vulkan.is_empty() || !i.egl;
+                let vulkan = match i.vulkan.is_empty() {
+                    true => "no Vulkan driver found".to_owned(),
+                    false => format!("Vulkan {}", i.vulkan.join(", ")),
+                };
+                let egl = if i.egl { "EGL" } else { "no EGL driver found" };
+                format!("{} ({vulkan}; {egl})", g.kernel_driver)
+            }
+        })
+        .collect();
+    let mut detail = match found.is_empty() {
+        true => "render node found, its kernel driver is not known".to_owned(),
+        false => found.join(", "),
+    };
+    if let Some(var) = steered {
+        detail = format!("{detail}; {var} picks the drivers");
+    }
+    match (missing, steered) {
+        (true, None) => new(Status::Warn, detail).hint(
+            "Install your GPU's Vulkan and OpenGL drivers from your distribution (Mesa's, or \
+             NVIDIA's)",
+        ),
+        (true, Some(_)) => new(Status::Info, detail),
+        _ if found.is_empty() => new(Status::Info, detail),
+        _ => new(Status::Ok, detail),
+    }
+}
+
 fn ffmpeg() -> Check {
     let title = "FFmpeg";
     match ffmpeg::api::release() {
@@ -218,6 +312,40 @@ fn pipewire() -> Check {
     }
 }
 
+/// Whether the sandbox's namespaces can be made here, now (`tried`), or are `off` by
+/// environment. A warning, not an error: apps with
+/// Full access still start, and doctor also runs in containers that refuse them.
+fn user_namespaces(off: bool, tried: io::Result<()>) -> Check {
+    let new = |status, detail: String| {
+        Check::new(
+            "user-namespaces",
+            Group::Optional,
+            "User namespaces",
+            status,
+            detail,
+        )
+    };
+    if off {
+        return new(
+            Status::Warn,
+            "turned off (DROIDUIN_NO_USERNS=1): every app runs unsandboxed, with your full access"
+                .into(),
+        )
+        .hint("Unset DROIDUIN_NO_USERNS");
+    }
+    match tried {
+        Ok(()) => new(Status::Ok, "available for the app sandbox".into()),
+        Err(e) => new(
+            Status::Warn,
+            format!("not available ({e}): only apps with Full access start"),
+        )
+        .hint(NAMESPACES_HINT),
+    }
+}
+
+const NAMESPACES_HINT: &str = "Allow unprivileged user namespaces on this system (a sysctl or \
+                               AppArmor setting, depending on the distribution)";
+
 /// What the last launch found (`data/system/sandbox_status`, written by `crate::sandbox`).
 fn sandbox(ctx: &Context) -> Check {
     let new =
@@ -234,10 +362,7 @@ fn sandbox(ctx: &Context) -> Check {
                      start, with your full access"
                 ),
             )
-            .hint(
-                "Allow unprivileged user namespaces on this system (a sysctl or AppArmor setting, \
-                 depending on the distribution)",
-            )
+            .hint(NAMESPACES_HINT)
         }
         Err(_) => new(
             Status::Info,
@@ -281,7 +406,7 @@ fn security_context(ctx: &Context) -> Check {
 
 /// The Secret Service the account manager keeps secrets in (`system`'s keyring): asked on
 /// the bus it would use whether the name has an owner or is activatable, which activates
-/// nothing.
+/// nothing. Never the desktop's bus under `DROIDUIN_HOST=none`.
 fn keyring() -> Check {
     let new =
         |status, detail: String| Check::new("keyring", Group::Optional, "Keyring", status, detail);
@@ -291,17 +416,16 @@ fn keyring() -> Check {
     }
     let hint = "Install a keyring with the Secret Service API (GNOME Keyring, KeePassXC, KDE \
                 Wallet)";
-    let bus = match env::var("DROIDUIN_KEYRING_BUS") {
-        Ok(address) if !address.is_empty() => Connection::open(&address),
-        _ => Connection::session(),
-    };
-    let found = bus.and_then(|mut bus| secret_service(&mut bus));
+    if keystore_key::disabled() {
+        return new(Status::Info, "not checked (DROIDUIN_HOST=none)".into());
+    }
+    let found = keystore_key::bus().and_then(|mut bus| service(&mut bus, keystore_key::SERVICE));
     match found {
-        Ok(true) => new(
+        Ok(Service::Running | Service::Activatable) => new(
             Status::Ok,
             "Secret Service available: account secrets go to the desktop keyring".into(),
         ),
-        Ok(false) => new(
+        Ok(Service::Absent) => new(
             Status::Warn,
             format!("no Secret Service on the session bus: {fallback}"),
         )
@@ -333,16 +457,29 @@ fn location(found: std::io::Result<bool>) -> Check {
     }
 }
 
-fn secret_service(bus: &mut Connection) -> std::io::Result<bool> {
-    const NAME: &str = "org.freedesktop.secrets";
+/// Whether a D-Bus service is there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Service {
+    Running,
+    /// Not running; the bus starts it when it is called.
+    Activatable,
+    Absent,
+}
+
+/// Asks `bus` itself about the service `name`, which starts nothing.
+pub(super) fn service(bus: &mut Connection, name: &str) -> io::Result<Service> {
     let (dbus, path) = ("org.freedesktop.DBus", "/org/freedesktop/DBus");
-    let owned = bus.call(dbus, path, dbus, "NameHasOwner", &[Arg::Str(NAME)])?;
+    let owned = bus.call(dbus, path, dbus, "NameHasOwner", &[Arg::Str(name)])?;
     if owned.first() == Some(&Value::Bool(true)) {
-        return Ok(true);
+        return Ok(Service::Running);
     }
     let names = bus.call(dbus, path, dbus, "ListActivatableNames", &[])?;
-    Ok(matches!(names.first(), Some(Value::Array(names))
-        if names.iter().any(|n| matches!(n, Value::Str(s) if s == NAME))))
+    let activatable = matches!(names.first(), Some(Value::Array(names))
+        if names.iter().any(|n| matches!(n, Value::Str(s) if s == name)));
+    Ok(match activatable {
+        true => Service::Activatable,
+        false => Service::Absent,
+    })
 }
 
 #[cfg(test)]
@@ -356,6 +493,42 @@ mod tests {
         assert!(!kernel_older_than("5.12.0", (5, 12)));
         assert!(!kernel_older_than("7.3.5-2-cachyos", (5, 12)));
         assert!(!kernel_older_than("", (5, 12)));
+    }
+
+    #[test]
+    fn gpu_needs_a_node_access_and_drivers() {
+        let node = |open| [(PathBuf::from("/dev/dri/renderD128"), open)];
+        let amd = |vulkan: &[&str]| {
+            [Gpu {
+                kernel_driver: "amdgpu".into(),
+                installed: Some(gpu_driver::Installed {
+                    vulkan: vulkan.iter().map(|v| v.to_string()).collect(),
+                    egl: true,
+                }),
+            }]
+        };
+        let icd = ["radeon_icd.json"];
+        assert_eq!(gpu(&node(true), &amd(&icd), None).status, Status::Ok);
+        assert_eq!(gpu(&[], &amd(&icd), None).status, Status::Warn);
+        let refused = gpu(&node(false), &amd(&icd), None);
+        assert_eq!(refused.status, Status::Warn);
+        assert!(refused.detail.contains("renderD128"));
+        let without = gpu(&node(true), &amd(&[]), None);
+        assert_eq!(without.status, Status::Warn);
+        assert!(without.detail.contains("no Vulkan driver"));
+        let steered = gpu(&node(true), &amd(&[]), Some("VK_DRIVER_FILES"));
+        assert_eq!(steered.status, Status::Info);
+    }
+
+    #[test]
+    fn blocked_user_namespaces_only_warn() {
+        assert_eq!(user_namespaces(false, Ok(())).status, Status::Ok);
+        let c = user_namespaces(false, Err(io::Error::other("refused")));
+        assert_eq!(c.status, Status::Warn);
+        assert!(c.detail.contains("refused"));
+        let off = user_namespaces(true, Ok(()));
+        assert_eq!(off.status, Status::Warn);
+        assert!(off.detail.contains("every app runs unsandboxed"));
     }
 
     #[test]
