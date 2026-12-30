@@ -117,6 +117,10 @@ jobs:
           lz4 -dc init_out/ramdisk > ./initrd.img
           lz4 -dc vendor_out/vendor_ramdisk00 >> ./initrd.img
           ls -lh initrd.img
+          echo "== isi vendor ramdisk (fstab/init) =="
+          lz4 -dc vendor_out/vendor_ramdisk00 | cpio -t 2>/dev/null | grep -iE 'fstab|init.*rc|first_stage' | head -30 || true
+          echo "== isi generic ramdisk =="
+          lz4 -dc init_out/ramdisk | cpio -t 2>/dev/null | head -30 || true
           ls -lh kernel initrd.img
           file init_out/ramdisk vendor_out/vendor_ramdisk00 || true
           python3 - <<'PY'
