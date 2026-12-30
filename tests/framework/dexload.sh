@@ -7,7 +7,8 @@
 # activity. The app loads the plugin with DexClassLoader (reflection, a plugin class
 # through an interface the app defines, getResource on the jar, findLibrary, toString),
 # reads its own translated classes as resources (served from the mapped translated jar),
-# InMemoryDexClassLoader, DelegateLastClassLoader (own classes before the parent's) and
+# InMemoryDexClassLoader, DelegateLastClassLoader (own classes before the parent's), a
+# DexClassLoader whose parent sees only the boot classes (as Mochy's module packs use) and
 # DexFile, and checks its own loader is a PathClassLoader that loads array classes by name
 # (as ART's does; Chromium's JNI code asks it for [B). Then what Meta's dextricks does
 # through Android's private loader fields: reads BaseDexClassLoader.pathList's dexElements
@@ -77,10 +78,10 @@ run() {
         -e 's/^D\/DexLoad: timing/    loaders:/p'
 }
 
-run 1 3 6
+run 1 3 7
 cache=$root/data/data/com.example.dexload/code_cache/dex2class
 mkdir -p "$cache/v0" && touch "$cache/v0/0000000000000000.jar" "$cache/0000000000000000.jar"
-run 2 0 9
+run 2 0 10
 left=$(ls "$cache")
 case $left in
 v[0-9]*) [ "$(echo "$left" | wc -l)" = 1 ] ;;
