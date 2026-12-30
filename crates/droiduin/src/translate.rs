@@ -2,6 +2,11 @@
 //! `droiduin translate` command, and the cached translation of an app's APK (and its
 //! splits) that `run` and `install` use.
 //!
+//! An APK's code is untrusted, so `install` and `run` don't translate it in their own process:
+//! [`AppJar::update_confined`] runs `droiduin translate-apk` ([`translate_apk`]) confined
+//! (`sandbox::confine`), reading only the JDK, the framework, this binary and the APKs, and
+//! writing the jars to a staging dir, from which they are renamed into place.
+//!
 //! Classes translate in parallel. A method the translator cannot translate gets a body
 //! that throws `java.lang.VerifyError`, and a class it cannot write a stand-in whose static
 //! initializer does (`dex2class::translate::Fallback`): ART rejects only what fails
@@ -14,16 +19,19 @@
 use std::{
     collections::HashMap,
     env,
+    ffi::{OsStr, OsString},
     fmt::Write as _,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::FileExt,
+    os::unix::fs::{FileExt, OpenOptionsExt as _},
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
         atomic::{AtomicUsize, Ordering::Relaxed},
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use dex2class::{
@@ -33,7 +41,12 @@ use dex2class::{
 };
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use crate::{Result, USAGE, jvm::JvmClassInfo};
+use crate::{
+    Result, USAGE,
+    jvm::{self, JvmClassInfo},
+    run::{VmArgs, app_vm},
+    sandbox::confine,
+};
 
 pub fn run(args: &[String]) -> Result<()> {
     let (classpath, args) = match args {
@@ -67,6 +80,8 @@ pub(crate) struct AppJar {
     pub current: bool,
     stamp: String,
     apks: Vec<PathBuf>,
+    /// `path`, then the jars of the isolated splits with code.
+    jars: Vec<PathBuf>,
     isolated: bool,
 }
 
@@ -83,7 +98,7 @@ impl AppJar {
         if isolated {
             stamp.push_str(ISOLATED);
         }
-        let mut current = path.is_file();
+        let mut jars = vec![path.clone()];
         for split in &apks[1..] {
             let _ = writeln!(
                 stamp,
@@ -91,14 +106,18 @@ impl AppJar {
                 split.file_name().unwrap_or_default().display()
             );
             let dexes = dex_stamp(split, &mut stamp)?;
-            current &= !isolated || dexes == 0 || split_jar(&path, split).is_file();
+            if isolated && dexes > 0 {
+                jars.push(split_jar(&path, split));
+            }
         }
-        current &= fs::read_to_string(path.with_extension("jar.stamp")).is_ok_and(|s| s == stamp);
+        let current = jars.iter().all(|j| j.is_file())
+            && fs::read_to_string(path.with_extension("jar.stamp")).is_ok_and(|s| s == stamp);
         Ok(AppJar {
             path,
             current,
             stamp,
             apks,
+            jars,
             isolated,
         })
     }
@@ -131,11 +150,121 @@ impl AppJar {
     }
 
     /// Translates the APKs unless the jar is current, with `host` answering for non-app
-    /// classes.
+    /// classes, in this process: a `run`'s own, in the app's sandbox (in practice current
+    /// there, see [`AppJar::update_confined`]).
     pub fn update(&mut self, host: &JvmClassInfo) -> Result<()> {
         if self.current {
             return Ok(());
         }
+        let Some(_lock) = self.begin()? else {
+            return Ok(());
+        };
+        let dir = self.path.parent().unwrap_or(Path::new("")).to_owned();
+        let result = translate_apks(&self.apks, self.isolated, &dir, host);
+        host.save();
+        if let Err(e) = result {
+            for jar in &self.jars {
+                let _ = fs::remove_file(staged(&dir, jar));
+            }
+            return Err(e);
+        }
+        self.finish(&dir, host.saw_missing())
+    }
+
+    /// Translates the APKs unless the jar is current, in a confined `droiduin translate-apk`
+    /// (see the module docs) whose VM has `class_path` and the options `opts`, and is `lib`'s
+    /// if given. Returns how long that took, without the VM's start.
+    pub fn update_confined(
+        &mut self,
+        framework: &Path,
+        class_path: &OsStr,
+        lib: Option<&Path>,
+        opts: &[String],
+    ) -> Result<Duration> {
+        if self.current {
+            return Ok(Duration::ZERO);
+        }
+        let t0 = Instant::now();
+        let Some(_lock) = self.begin()? else {
+            return Ok(t0.elapsed());
+        };
+        let waited = t0.elapsed();
+        // In the app dir, so the jars are renamed, not copied.
+        let stage = self.path.with_file_name(".translate");
+        let _ = fs::remove_dir_all(&stage);
+        fs::create_dir(&stage)?;
+        let result = self
+            .translate_confined(&stage, framework, class_path, lib, opts)
+            .and_then(|(partial, took)| {
+                self.finish(&stage, partial)?;
+                Ok(waited + took)
+            });
+        let _ = fs::remove_dir_all(&stage);
+        result
+    }
+
+    /// Runs the confined translation into `stage`; returns whether it is partial and how long
+    /// it took.
+    fn translate_confined(
+        &self,
+        stage: &Path,
+        framework: &Path,
+        class_path: &OsStr,
+        lib: Option<&Path>,
+        opts: &[String],
+    ) -> Result<(bool, Duration)> {
+        let exe = crate::self_exe()?;
+        let lib = match lib {
+            Some(lib) => std::path::absolute(lib)?,
+            None => jvm::find_libjvm()?,
+        };
+        let mut ro = vec![exe.parent().ok_or("no dir of this binary")?.to_owned()];
+        // The runtime a packaged install finds by its marker, as for the icons (`crate::icons`).
+        if let Some(root) = prefix::system_install() {
+            ro.push(root.join(prefix::PACKAGED));
+        }
+        // The VM's JDK, and the one that names the class info cache.
+        let java_home = jvm::find_java_home().ok();
+        let vm_home = jvm::home_of(&lib).unwrap_or(&lib).to_owned();
+        ro.extend(java_home.filter(|home| *home != vm_home));
+        ro.push(vm_home);
+        // With the class path's jars, and what links in a `--framework` dir lead to.
+        ro.push(framework.to_owned());
+        ro.extend(
+            (fs::read_dir(framework)?.flatten())
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+                .filter_map(|e| fs::canonicalize(e.path()).ok()),
+        );
+        ro.extend(class_info_caches());
+        ro.extend(self.apks.iter().cloned());
+        let mut cmd = confine::command(&exe, &ro, &[stage.to_owned()])?;
+        cmd.arg("translate-apk")
+            .arg("--framework")
+            .arg(framework)
+            .arg("--vm")
+            .arg(&lib)
+            .args(opts.iter().map(|o| format!("-J{o}")))
+            .arg(class_path)
+            .arg(if self.isolated { "isolated" } else { "joined" })
+            .arg(stage)
+            .args(&self.apks)
+            .stdin(Stdio::null());
+        let status = cmd.status()?;
+        let report = status.success().then(|| read_report(stage)).flatten();
+        match report {
+            Some(Ok(done)) => Ok(done),
+            Some(Err(e)) => Err(e.into()),
+            None => Err(format!(
+                "translating {}: the translation process failed ({status})",
+                self.apks[0].display()
+            )
+            .into()),
+        }
+    }
+
+    /// Locks the app dir for a translation; `None` when another process made it meanwhile
+    /// (the jar is current now).
+    fn begin(&mut self) -> Result<Option<File>> {
         let stamp_path = self.path.with_extension("jar.stamp");
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
@@ -151,65 +280,156 @@ impl AppJar {
         lock.lock()?;
         if self.path.is_file() && fs::read_to_string(&stamp_path).is_ok_and(|s| s == self.stamp) {
             self.current = true;
-            return Ok(());
+            return Ok(None);
         }
-        // Write under temporary names so an interrupted run never leaves a jar that looks
+        // Written under temporary names so an interrupted run never leaves a jar that looks
         // complete; the stamp is written last.
         let _ = fs::remove_file(&stamp_path);
-        let tmp = self.path.with_extension("jar.tmp");
-        let apk = &self.apks[0];
-        // Each jar, its temporary name, and how many of the dex files (in order) go to it:
-        // the base's (with the splits' unless isolated), then each isolated split's.
-        let mut jars: Vec<(PathBuf, PathBuf, usize)> = vec![(self.path.clone(), tmp, 0)];
-        let result = (|| {
-            let mut dexes = Vec::new();
-            for (i, apk) in self.apks.iter().enumerate() {
-                let own = read_dexes(apk)?;
-                if self.isolated && i > 0 && !own.is_empty() {
-                    let jar = split_jar(&self.path, apk);
-                    let tmp = jar.with_extension("jar.tmp");
-                    jars.push((jar, tmp, own.len()));
-                } else {
-                    jars[0].2 += own.len();
-                }
-                dexes.extend(own);
+        Ok(Some(lock))
+    }
+
+    /// Moves the jars [`translate_apks`] wrote to `dir` into place and records them as
+    /// current; `partial`: the translation used classes it could not see.
+    fn finish(&mut self, dir: &Path, partial: bool) -> Result<()> {
+        // Plain files only: what a confined translation left could be links out of `dir`.
+        for jar in &self.jars {
+            let tmp = staged(dir, jar);
+            if !fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_file()) {
+                return Err(format!("{}: no jar written", tmp.display()).into());
             }
-            if dexes.is_empty() {
-                // No code (`android:hasCode="false"`, or a package of resources only): an
-                // empty jar, so the class path, the AOT cache and other apps' class loaders
-                // need no special case.
-                ZipWriter::new(File::create(&jars[0].1)?).finish()?;
-                return Ok(());
-            }
-            let outputs: Vec<(&Path, usize)> =
-                jars.iter().map(|(_, tmp, n)| (tmp.as_path(), *n)).collect();
-            translate_into(&dexes, &outputs, host)
-        })();
-        host.save();
-        if let Err(e) = result {
-            for (_, tmp, _) in &jars {
-                let _ = fs::remove_file(tmp);
-            }
-            return Err(format!("translating {}: {e}", apk.display()).into());
         }
         // Code that used classes the translation could not see (a plugin's host app's)
         // throws there; `crate::natives::dex_loader` then translates it again for its loader.
-        let partial = self.path.with_extension("jar.partial");
-        match host.saw_missing() {
-            true => fs::write(&partial, "")?,
+        let marker = self.path.with_extension("jar.partial");
+        match partial {
+            true => fs::write(&marker, "")?,
             false => {
-                let _ = fs::remove_file(&partial);
+                let _ = fs::remove_file(&marker);
             }
         }
         // The splits' first: `classes.jar` names the AOT cache (`crate::cds`).
-        for (jar, tmp, _) in jars.iter().rev() {
-            fs::rename(tmp, jar)?;
+        for jar in self.jars.iter().rev() {
+            fs::rename(staged(dir, jar), jar)?;
         }
-        remove_stale_split_jars(&self.path, &jars);
-        fs::write(&stamp_path, &self.stamp)?;
+        remove_stale_split_jars(&self.path, &self.jars);
+        fs::write(self.path.with_extension("jar.stamp"), &self.stamp)?;
         self.current = true;
         Ok(())
     }
+}
+
+/// The disk caches of [`JvmClassInfo`], for a confined translation to read.
+fn class_info_caches() -> Vec<PathBuf> {
+    let base = match env::var_os("XDG_CACHE_HOME").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".cache"),
+    };
+    let entries = fs::read_dir(base.join("droiduin")).into_iter().flatten();
+    (entries.flatten())
+        .filter(|e| e.file_name().as_encoded_bytes().starts_with(b"classinfo"))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Where a translation in `dir` writes `jar` before it moves into place.
+fn staged(dir: &Path, jar: &Path) -> PathBuf {
+    let mut name = jar.file_name().unwrap_or_default().to_owned();
+    name.push(".tmp");
+    dir.join(name)
+}
+
+/// Translates `apks` (an app's base, then its splits) to the jars of [`AppJar`], under their
+/// [`staged`] names in `dir`.
+fn translate_apks(apks: &[PathBuf], isolated: bool, dir: &Path, host: &JvmClassInfo) -> Result<()> {
+    let base = Path::new("classes.jar");
+    // Each jar and how many of the dex files (in order) go to it: the base's (with the
+    // splits' unless isolated), then each isolated split's.
+    let mut jars: Vec<(PathBuf, usize)> = vec![(staged(dir, base), 0)];
+    (|| {
+        let mut dexes = Vec::new();
+        for (i, apk) in apks.iter().enumerate() {
+            let own = read_dexes(apk)?;
+            if isolated && i > 0 && !own.is_empty() {
+                jars.push((staged(dir, &split_jar(base, apk)), own.len()));
+            } else {
+                jars[0].1 += own.len();
+            }
+            dexes.extend(own);
+        }
+        if dexes.is_empty() {
+            // No code (`android:hasCode="false"`, or a package of resources only): an
+            // empty jar, so the class path, the AOT cache and other apps' class loaders
+            // need no special case.
+            ZipWriter::new(File::create(&jars[0].0)?).finish()?;
+            return Ok(());
+        }
+        let outputs: Vec<(&Path, usize)> = jars.iter().map(|(j, n)| (j.as_path(), *n)).collect();
+        translate_into(&dexes, &outputs, host)
+    })()
+    .map_err(|e: Box<dyn std::error::Error>| {
+        format!("translating {}: {e}", apks[0].display()).into()
+    })
+}
+
+/// What a confined translation reports, in its staging dir: a JSON object with `error` (the
+/// message), or `partial` and `ms`, the time it took.
+const REPORT: &str = "report.json";
+
+/// `droiduin translate-apk --framework <dir> [--vm <libjvm.so>] [-J<vm-option>]... <class-path>
+/// joined|isolated <out-dir> <base.apk> [<split.apk>...]` (internal, confined: see the module
+/// docs): translates the APKs into `out-dir` and writes [`REPORT`] there.
+pub fn translate_apk(args: &[String]) -> Result<()> {
+    let (vm_args, rest) = VmArgs::parse(args)?;
+    let (Some(framework), [class_path, splits, out, apks @ ..]) = (&vm_args.framework, rest) else {
+        return Err(USAGE.into());
+    };
+    if apks.is_empty() {
+        return Err(USAGE.into());
+    }
+    let out = Path::new(out);
+    let apks: Vec<PathBuf> = apks.iter().map(PathBuf::from).collect();
+    let class_path = OsString::from(class_path);
+    let result = (|| {
+        let vm = app_vm(framework, &class_path, vm_args.lib.as_deref(), vm_args.opts)?;
+        let t0 = Instant::now();
+        // Its new answers are not saved: other apps' translations use the cache, and this
+        // process is only as trusted as the APK.
+        let host = JvmClassInfo::with_vm(&vm, &class_path);
+        translate_apks(&apks, splits == "isolated", out, &host)?;
+        Ok((host.saw_missing(), t0.elapsed()))
+    })();
+    let report = match result {
+        Ok((partial, took)) => {
+            serde_json::json!({ "partial": partial, "ms": took.as_millis() as u64 })
+        }
+        Err(e) => {
+            let e: Box<dyn std::error::Error> = e;
+            serde_json::json!({ "error": e.to_string() })
+        }
+    };
+    Ok(fs::write(out.join(REPORT), report.to_string())?)
+}
+
+/// The [`REPORT`] in `stage`: the error, or whether the translation is partial and how long it
+/// took. `None` when there is none, or not a plain file with one.
+fn read_report(stage: &Path) -> Option<std::result::Result<(bool, Duration), String>> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(stage.join(REPORT))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let report: serde_json::Value = serde_json::from_reader(file.take(1 << 20)).ok()?;
+    if let Some(e) = report.get("error") {
+        return Some(Err(e.as_str()?.to_owned()));
+    }
+    let ms = report.get("ms")?.as_u64()?;
+    Some(Ok((
+        report.get("partial")?.as_bool()?,
+        Duration::from_millis(ms),
+    )))
 }
 
 /// The stamp line of a translation with a jar per isolated split.
@@ -225,7 +445,7 @@ pub(crate) fn split_jar(jar: &Path, split: &Path) -> PathBuf {
 
 /// Removes the split jars beside `jar` that are not among `jars`: of splits since removed, or
 /// of a translation that was isolated.
-fn remove_stale_split_jars(jar: &Path, jars: &[(PathBuf, PathBuf, usize)]) {
+fn remove_stale_split_jars(jar: &Path, jars: &[PathBuf]) {
     let Some(dir) = jar.parent() else {
         return;
     };
@@ -235,7 +455,7 @@ fn remove_stale_split_jars(jar: &Path, jars: &[(PathBuf, PathBuf, usize)]) {
             .to_str()
             .is_some_and(|n| n.starts_with(crate::apk_set::SPLIT_PREFIX) && n.ends_with(".jar"));
         let path = entry.path();
-        if is_split_jar && !jars.iter().any(|(j, _, _)| *j == path) {
+        if is_split_jar && !jars.contains(&path) {
             let _ = fs::remove_file(path);
         }
     }

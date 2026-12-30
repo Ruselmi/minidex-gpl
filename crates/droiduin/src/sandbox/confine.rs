@@ -2,8 +2,9 @@
 //! runs a host-side helper that reads what an app wrote, or untrusted APK content, out of
 //! reach of the user's files, so that a bug the input hits in it can't become code running
 //! with the user's access outside the app sandbox. Its users: the creation of an app's AOT
-//! cache (`crate::cds`), which maps the training data the app's own VM wrote, and the icons
-//! an install draws from the APK's resources (`crate::install`).
+//! cache (`crate::cds`), which maps the training data the app's own VM wrote, the icons
+//! an install draws from the APK's resources (`crate::icons`), and the translation of the
+//! APK's code (`crate::translate`).
 //!
 //! The program runs in new user, mount, network, IPC and PID namespaces (PID 1 of its own,
 //! with a fresh `/proc`): the homes (`/home` and `$HOME`), the prefix, `/tmp`, `/var/tmp`,
@@ -13,9 +14,11 @@
 //! through a symlink shows what it leads to; missing ones are skipped). The rest of the file
 //! system is the host's, read-only (the user may own some of it: programs in `/opt`). The
 //! mounts are sealed ([`mounts::lock`]) and the program gets `no_new_privs` and the app
-//! sandbox's syscall filter (`super::syscalls`).
+//! sandbox's syscall filter (`super::syscalls`). Its working directory is the caller's path as
+//! the view shows it, else `/`: the caller's own would still lead to the hidden files. It is
+//! killed when the caller ends.
 //!
-//! Without user namespaces the program runs unconfined, with a warning: installs (icons) and
+//! Without user namespaces the program runs unconfined, with a warning: installs and
 //! the AOT cache need it, also for apps with Full access, the only ones that run there (the
 //! app sandbox fails closed, `super`).
 
@@ -82,6 +85,8 @@ pub fn run(args: &[String]) -> Result<()> {
         return Err(cmd.exec().into());
     }
     confine(binds).map_err(|e| format!("confining {program}: {e}"))?;
+    // After the unshare, which clears it, as sealing does below.
+    die_with_parent();
     // SAFETY: fork(2) in a process with one thread; the child is PID 1 of the new namespace.
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error().into()),
@@ -90,10 +95,13 @@ pub fn run(args: &[String]) -> Result<()> {
             // SAFETY: prctl(2) with integer arguments.
             let no_new_privs = || unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
             let e = match sealed {
-                Ok(()) if no_new_privs() == 0 => match super::syscalls::install() {
-                    Ok(()) => cmd.exec(),
-                    Err(e) => e,
-                },
+                Ok(()) if no_new_privs() == 0 => {
+                    die_with_parent();
+                    match super::syscalls::install() {
+                        Ok(()) => cmd.exec(),
+                        Err(e) => e,
+                    }
+                }
                 Ok(()) => io::Error::last_os_error(),
                 Err(e) => e,
             };
@@ -105,8 +113,17 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 }
 
+/// Has this process killed when its parent ends (until its credentials change).
+fn die_with_parent() {
+    // SAFETY: prctl(2) with integer arguments.
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+    }
+}
+
 /// Builds the view in this (new, private) mount namespace: see the module docs.
 fn confine(binds: Vec<(PathBuf, bool)>) -> io::Result<()> {
+    let cwd = env::current_dir();
     // Opened first: hiding covers many of them.
     let open = |path: &Path| {
         fs::OpenOptions::new()
@@ -116,7 +133,11 @@ fn confine(binds: Vec<(PathBuf, bool)>) -> io::Result<()> {
     };
     let mut binds: Vec<(PathBuf, bool, File)> = binds
         .into_iter()
-        .filter_map(|(path, writable)| Some((open(&path).ok()?, path, writable)))
+        .filter_map(|(path, writable)| {
+            // Absolute: a relative one would be mounted under the hidden working directory.
+            let path = std::path::absolute(path).ok()?;
+            Some((open(&path).ok()?, path, writable))
+        })
         .map(|(file, path, writable)| (path, writable, file))
         .collect();
     let nodes: Vec<(&str, File)> = DEV_NODES
@@ -171,7 +192,10 @@ fn confine(binds: Vec<(PathBuf, bool)>) -> io::Result<()> {
             false => mounts::bind_ro(&src, path)?,
         }
     }
-    Ok(())
+    // The working directory is still the one under the mounts that hide it, and `..` from it
+    // the user's files: the same path in the view, where a bind (its parents) made it.
+    cwd.and_then(env::set_current_dir)
+        .or_else(|_| env::set_current_dir("/"))
 }
 
 /// The path that names what `file` (an `O_PATH` descriptor) was opened on, wherever it is.
@@ -200,5 +224,45 @@ mod tests {
             unsafe { libc::_exit(if ok { 0 } else { 1 }) }
         }
         assert_eq!(mounts::wait(child).unwrap(), 0);
+    }
+
+    /// The working directory `confine` starts in is hidden too: nothing beside what is bound
+    /// is reachable from it.
+    #[test]
+    fn the_working_directory_leads_to_no_hidden_file() {
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/droiduin-tests/confine-cwd");
+        fs::create_dir_all(dir.join("given")).unwrap();
+        // Hidden wherever the source tree is.
+        let dir = dir.canonicalize().unwrap();
+        fs::write(dir.join("secret"), "").unwrap();
+        fs::write(dir.join("given/f"), "").unwrap();
+        // SAFETY: fork(2); the child confines itself and exits via `_exit`. `HOME` is set in
+        // the child only, which has one thread.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            let check = || -> io::Result<i32> {
+                env::set_current_dir(&dir)?;
+                // SAFETY: as above.
+                unsafe { env::set_var("HOME", &dir) };
+                if mounts::try_unshare_user(libc::CLONE_NEWNS).is_err() {
+                    return Ok(0);
+                }
+                confine(vec![("given".into(), false)])?;
+                let hidden =
+                    !Path::new("secret").exists() && !Path::new("../confine-cwd/secret").exists();
+                Ok(if hidden && Path::new("given/f").exists() {
+                    0
+                } else {
+                    1
+                })
+            };
+            let code = check().unwrap_or(2);
+            // SAFETY: ends the fork without running test-harness exit handlers.
+            unsafe { libc::_exit(code) }
+        }
+        assert_eq!(mounts::wait(child).unwrap(), 0);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
