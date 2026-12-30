@@ -1,0 +1,65 @@
+name: Strip Android 17 Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "Build ID Cuttlefish di ci.android.com"
+        required: false
+        default: "17174557"
+
+jobs:
+  strip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Install image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y erofs-utils android-sdk-libsparse-utils curl unzip
+
+      - name: Install lpunpack & lpmake from otatools.zip
+        run: |
+          BUILD_ID="${{ inputs.build_id || '17174557' }}"
+          OTA_URL="https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_x86_64_only_phone-userdebug/latest/raw/otatools.zip"
+          mkdir -p ./otatools
+          curl -fL -o otatools.zip "$OTA_URL"
+          unzip -oq otatools.zip "bin/lpunpack" "bin/lpmake" "bin/simg2img" "lib64/*" -d ./otatools
+          chmod +x ./otatools/bin/*
+          rm -f otatools.zip
+          ls -lh ./otatools/bin/
+          which mkfs.erofs
+
+      - name: Download & unsparse Cuttlefish super.img
+        run: |
+          BUILD_ID="${{ inputs.build_id || '17174557' }}"
+          URL="https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_x86_64_only_phone-userdebug/latest/raw/aosp_cf_x86_64_only_phone-img-${BUILD_ID}.zip"
+          mkdir -p ./in
+          curl -fL -o cf.zip "$URL"
+          unzip -oq cf.zip super.img -d ./in
+          rm -f cf.zip
+          if [ -x ./otatools/bin/simg2img ]; then
+            LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/simg2img ./in/super.img ./in/super.raw.img || cp ./in/super.img ./in/super.raw.img
+          else
+            simg2img ./in/super.img ./in/super.raw.img || cp ./in/super.img ./in/super.raw.img
+          fi
+          rm -f ./in/super.img
+          ls -lh ./in/super.raw.img
+
+      - name: Run strip-android-image.sh
+        run: |
+          chmod +x scripts/strip-android-image.sh
+          sudo env "PATH=$PWD/otatools/bin:$PATH" "LD_LIBRARY_PATH=$PWD/otatools/lib64" ./scripts/strip-android-image.sh ./in/super.raw.img ./out
+
+      - name: Upload super-slim.img artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: super-slim-android17
+          path: ./out/super-slim.img
