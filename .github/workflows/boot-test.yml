@@ -251,6 +251,12 @@ jobs:
           sudo ip tuntap add dev cvd-mtap-01 mode tap user "$(id -un)" || true
           sudo ip link set cvd-mtap-01 up || true
           sudo chmod 666 /dev/vhost-vsock /dev/vhost-net 2>/dev/null || true
+          # Server socket virtio-input: tanpa --input, guest tidak punya
+          # touchscreen sama sekali (hanya Power/Sleep Button di log).
+          # crosvm connect ke socket ini; server mengirim event sentuh.
+          python3 scripts/input_server.py > input-server.log 2>&1 &
+          echo "input_server pid=$!"
+          sleep 1; ls -l /tmp/minidex-*.sock; cat input-server.log
           # crosvm di background agar adb vsock bisa poll selama boot
           timeout "${{ inputs.timeout_seconds || '300' }}" ./crosvm-linux-x86_64 run \
             --disable-sandbox \
@@ -259,6 +265,9 @@ jobs:
             --serial type=file,path=boot.log,hardware=serial,num=1 \
             --block path=disk.img,pci-address=00:04.0 \
             --gpu backend=2d,width=1280,height=720 \
+            --input multi-touch[path=/tmp/minidex-touch.sock,width=1280,height=720] \
+            --input keyboard[path=/tmp/minidex-keyboard.sock] \
+            --input mouse[path=/tmp/minidex-mouse.sock] \
             --vsock cid=3 \
             --net tap-name=cvd-mtap-01,mac=00:1a:11:00:00:01 \
             --params "console=ttyS0 loglevel=8 ignore_loglevel printk.devkmsg=on earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 androidboot.lcd_density=320 androidboot.serialno=MINIDEX0001 androidboot.ddr_size=6144MB androidboot.setupwizard_mode=DISABLED androidboot.enable_bootanimation=0 androidboot.enable_confirmationui=0 androidboot.serialconsole=0 androidboot.fstab_suffix=cf.ext4.none androidboot.wifi_impl=virt_wifi androidboot.hw_timeout_multiplier=3 androidboot.hypervisor.version=cf-crosvm androidboot.hypervisor.vm.supported=1 androidboot.hypervisor.protected_vm.supported=0 androidboot.cuttlefish_service_bluetooth_checker=false androidboot.audio.tinyalsa.ignore_output=true androidboot.audio.tinyalsa.simulate_input=true androidboot.cpuvulkan.version=4206592 androidboot.hardware.gralloc=minigbm androidboot.hardware.hwcomposer=ranchu androidboot.hardware.hwcomposer.display_finder_mode=drm androidboot.hardware.hwcomposer.display_framebuffer_format=rgba androidboot.hardware.egl=angle androidboot.hardware.vulkan=pastel androidboot.opengles.version=196609 androidboot.hardware.guest_disable_renderer_preload=true androidboot.vendor.apex.com.android.hardware.keymint=com.android.hardware.keymint.rust_nonsecure androidboot.vendor.apex.com.android.hardware.gatekeeper=com.android.hardware.gatekeeper.nonsecure androidboot.vendor.apex.com.android.hardware.weaver=none androidboot.vendor.apex.com.android.hardware.strongbox=none androidboot.vendor.apex.com.android.hardware.graphics.composer=com.android.hardware.graphics.composer.ranchu androidboot.vendor.apex.com.google.emulated.camera.provider.hal=com.google.emulated.camera.provider.hal.v4l2 androidboot.vendor.apex.com.android.wifi.hal=com.android.hardware.wifi androidboot.boot_devices=pci0000:00/0000:00:04.0 reboot=t panic=-1" \
@@ -291,9 +300,20 @@ jobs:
           head -c 12000 adb-diag.txt
           if [ "$BOOTED" = "1" ]; then
             sleep 5
+            echo "== perangkat input guest =="
+            adb -s vsock:3:5555 shell getevent -lp | grep -iE 'add device|name:|ABS_MT|BTN_TOUCH' || true
+            adb -s vsock:3:5555 shell dumpsys input | head -60 || true
+            adb -s vsock:3:5555 shell screencap -p /data/local/tmp/lock.png
+            adb -s vsock:3:5555 pull /data/local/tmp/lock.png lock.png
+            ls -lh lock.png; file lock.png
+            echo "== kirim swipe unlock lewat socket multi-touch =="
+            touch /tmp/minidex-swipe
+            sleep 6
+            cat input-server.log
             adb -s vsock:3:5555 shell screencap -p /data/local/tmp/home.png
             adb -s vsock:3:5555 pull /data/local/tmp/home.png home.png
             ls -lh home.png; file home.png
+            adb -s vsock:3:5555 shell dumpsys window windows | grep -iE 'mCurrentFocus|mFocusedApp' || true
           fi
           kill $CROSVM_PID 2>/dev/null; sleep 2; kill -9 $CROSVM_PID 2>/dev/null
           echo "== crosvm.log =="; cat crosvm.log
@@ -339,5 +359,7 @@ jobs:
             adb-diag.txt
             crosvm.log
             boot-result.txt
+            input-server.log
+            lock.png
             home.png
           if-no-files-found: warn
