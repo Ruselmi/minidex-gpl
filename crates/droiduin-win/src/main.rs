@@ -18,9 +18,10 @@ use std::time::Instant;
 use apk::{Event, Typed, XmlParser, signing};
 use dex2class::dex::Dex;
 use dex2class::translate::{App, NoClassInfo, Translator};
-use jni::JavaVM;
-use jni::objects::{JObject, JString, JValue};
-use jni::sys::{JNI_OK, JNI_VERSION_1_6, JavaVMInitArgs, JavaVMOption, jint};
+use jni::objects::{JClass, JObject, JString, JValue};
+use jni::sys::{JNI_OK, JNI_VERSION_1_6, JavaVMInitArgs, JavaVMOption, jint, jlong};
+use jni::{JNIEnv, JavaVM, NativeMethod};
+use win32_host::{HostEvent, HostWindow, WindowConfig};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -33,6 +34,7 @@ enum Command {
     Inspect { apk: PathBuf },
     Translate { apk: PathBuf, out: Option<PathBuf> },
     RunJvm { apk: PathBuf, lib_dir: Option<PathBuf> },
+    DemoWindow { frames: Option<u32> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,8 +91,17 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             apk: PathBuf::from(apk),
             lib_dir: Some(PathBuf::from(dir)),
         }),
+        [cmd] if cmd == "demo-window" => Ok(Command::DemoWindow { frames: None }),
+        [cmd, flag, n] if cmd == "demo-window" && flag == "--frames" => {
+            let frames = n
+                .parse::<u32>()
+                .map_err(|_| format!("invalid frame count: {n}"))?;
+            Ok(Command::DemoWindow {
+                frames: Some(frames),
+            })
+        }
         _ => Err(
-            "usage: droiduin-win <doctor | inspect <apk> | translate <apk> [--out <jar>] | run-jvm <apk> [--lib-dir <dir>]>"
+            "usage: droiduin-win <doctor | inspect <apk> | translate <apk> [--out <jar>] | run-jvm <apk> [--lib-dir <dir>] | demo-window [--frames N]>"
                 .to_owned(),
         ),
     }
@@ -124,6 +135,7 @@ fn main() {
         Command::Inspect { apk } => cmd_inspect(&apk),
         Command::Translate { apk, out } => cmd_translate(&apk, out.as_deref()).map(|_| ()),
         Command::RunJvm { apk, lib_dir } => cmd_run_jvm(&apk, lib_dir.as_deref()),
+        Command::DemoWindow { frames } => cmd_demo_window(frames),
     };
     if let Err(err) = result {
         eprintln!("error: {err}");
@@ -596,6 +608,249 @@ fn prepare_jvm_dll_search_path(java_home: &Path, lib_dir: Option<&Path>) {
 #[cfg(not(windows))]
 fn prepare_jvm_dll_search_path(_java_home: &Path, _lib_dir: Option<&Path>) {}
 
+extern "system" fn native_loader_nload(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    path: JString<'_>,
+    _loader: JObject<'_>,
+) -> jlong {
+    let path_str: String = match env.get_string(&path) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let _ = env.throw_new("java/lang/UnsatisfiedLinkError", format!("bad path: {e}"));
+            return 0;
+        }
+    };
+    let lib = match unsafe { libloading::Library::new(&path_str) } {
+        Ok(l) => Box::leak(Box::new(l)),
+        Err(e) => {
+            let msg = format!("loading {path_str}: {e}");
+            let _ = env.throw_new("java/lang/UnsatisfiedLinkError", msg);
+            return 0;
+        }
+    };
+    println!("[native] loaded DLL: {path_str}");
+    match unsafe { lib.get::<*const c_void>(b"JNI_OnLoad\0") } {
+        Ok(sym) => *sym as usize as jlong,
+        Err(_) => 0,
+    }
+}
+
+extern "system" fn native_loader_exit(_env: JNIEnv<'_>, _cls: JClass<'_>) {}
+
+struct JarHandle {
+    entries: BTreeMap<String, Box<[u8]>>,
+}
+
+extern "system" fn class_jar_open(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    path: JString<'_>,
+) -> jlong {
+    let path_str: String = match env.get_string(&path) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let _ = env.throw_new("java/io/IOException", format!("bad jar path: {e}"));
+            return 0;
+        }
+    };
+    let file = match File::open(&path_str) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = env.throw_new("java/io/IOException", format!("{path_str}: {e}"));
+            return 0;
+        }
+    };
+    let mut archive = match ZipArchive::new(file) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = env.throw_new("java/io/IOException", format!("{path_str}: {e}"));
+            return 0;
+        }
+    };
+    let mut entries = BTreeMap::new();
+    for i in 0..archive.len() {
+        if let Ok(mut entry) = archive.by_index(i)
+            && let Ok(name) = entry.name()
+        {
+            let name = name.into_owned();
+            if !name.ends_with('/') {
+                let mut data = Vec::with_capacity(entry.size() as usize);
+                if entry.read_to_end(&mut data).is_ok() {
+                    entries.insert(name, data.into_boxed_slice());
+                }
+            }
+        }
+    }
+    Box::into_raw(Box::new(JarHandle { entries })) as usize as jlong
+}
+
+extern "system" fn class_jar_find(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    handle: jlong,
+    entry: JString<'_>,
+) -> jni::sys::jobject {
+    if handle == 0 {
+        return ptr::null_mut();
+    }
+    let Ok(name) = env.get_string(&entry) else {
+        return ptr::null_mut();
+    };
+    let name: String = name.into();
+    let jar = unsafe { &*(handle as usize as *const JarHandle) };
+    let Some(bytes) = jar.entries.get(&name) else {
+        return ptr::null_mut();
+    };
+    match unsafe { env.new_direct_byte_buffer(bytes.as_ptr() as *mut u8, bytes.len()) } {
+        Ok(buf) => buf.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+extern "system" fn class_jar_has(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    handle: jlong,
+    entry: JString<'_>,
+) -> jni::sys::jboolean {
+    if handle == 0 {
+        return 0;
+    }
+    let Ok(name) = env.get_string(&entry) else {
+        return 0;
+    };
+    let name: String = name.into();
+    let jar = unsafe { &*(handle as usize as *const JarHandle) };
+    if name.ends_with('/') {
+        jar.entries.keys().any(|k| k.starts_with(&name)) as jni::sys::jboolean
+    } else {
+        jar.entries.contains_key(&name) as jni::sys::jboolean
+    }
+}
+
+extern "system" fn class_jar_close(_env: JNIEnv<'_>, _cls: JClass<'_>, handle: jlong) {
+    if handle != 0 {
+        unsafe {
+            drop(Box::from_raw(handle as usize as *mut JarHandle));
+        }
+    }
+}
+
+extern "system" fn class_jar_framework_may_have(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _name: JString<'_>,
+) -> jni::sys::jboolean {
+    1
+}
+
+fn register_native_loader(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let cls = env.find_class("droiduin/runtime/NativeLoader")?;
+    let methods = [
+        NativeMethod {
+            name: "nLoad".into(),
+            sig: "(Ljava/lang/String;Ljava/lang/ClassLoader;)J".into(),
+            fn_ptr: native_loader_nload as *mut c_void,
+        },
+        NativeMethod {
+            name: "nRunExitHandlers".into(),
+            sig: "()V".into(),
+            fn_ptr: native_loader_exit as *mut c_void,
+        },
+    ];
+    env.register_native_methods(cls, &methods)?;
+
+    let cj = env.find_class("dalvik/system/ClassJar")?;
+    let cj_methods = [
+        NativeMethod {
+            name: "nativeOpen".into(),
+            sig: "(Ljava/lang/String;)J".into(),
+            fn_ptr: class_jar_open as *mut c_void,
+        },
+        NativeMethod {
+            name: "nativeFind".into(),
+            sig: "(JLjava/lang/String;)Ljava/nio/ByteBuffer;".into(),
+            fn_ptr: class_jar_find as *mut c_void,
+        },
+        NativeMethod {
+            name: "nativeHas".into(),
+            sig: "(JLjava/lang/String;)Z".into(),
+            fn_ptr: class_jar_has as *mut c_void,
+        },
+        NativeMethod {
+            name: "nativeClose".into(),
+            sig: "(J)V".into(),
+            fn_ptr: class_jar_close as *mut c_void,
+        },
+        NativeMethod {
+            name: "nativeFrameworkMayHave".into(),
+            sig: "(Ljava/lang/String;)Z".into(),
+            fn_ptr: class_jar_framework_may_have as *mut c_void,
+        },
+    ];
+    env.register_native_methods(cj, &cj_methods)?;
+    Ok(())
+}
+
+fn cmd_demo_window(max_frames: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut window = HostWindow::create(WindowConfig {
+        title: "Droiduin Windows (Win32 BGRA presenter)".to_owned(),
+        width: 405,
+        height: 720,
+    })?;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut frame: u32 = 0;
+    let frame_time = std::time::Duration::from_millis(16);
+    println!("[demo-window] opened hwnd=0x{:X} dpi={:.2}x", window.hwnd(), window.dpi_scale());
+    loop {
+        let started = Instant::now();
+        let mut closing = false;
+        for ev in window.poll_events() {
+            if matches!(ev, HostEvent::Close) {
+                closing = true;
+            }
+        }
+        if closing {
+            break;
+        }
+        let (w, h) = window.client_size();
+        let needed = (w as usize) * (h as usize) * 4;
+        if buf.len() != needed {
+            buf.resize(needed, 0);
+        }
+        let box_x = (((frame * 4) % (w + 120)) as i32) - 60;
+        let mid_y = h as i32 / 2;
+        for y in 0..h as i32 {
+            let t = y as f32 / h.max(1) as f32;
+            let r = (0x38 as f32 + (0xD0 - 0x38) as f32 * t) as u8;
+            let g = (0x1E as f32 + (0xBC - 0x1E) as f32 * t) as u8;
+            let b = (0x72 as f32 + (0xFF - 0x72) as f32 * t) as u8;
+            let in_y = (y - mid_y).abs() < 48;
+            for x in 0..w as i32 {
+                let idx = ((y as u32 * w + x as u32) * 4) as usize;
+                if in_y && (x - box_x).abs() < 48 {
+                    buf[idx..idx + 4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+                } else {
+                    buf[idx..idx + 4].copy_from_slice(&[b, g, r, 0xFF]);
+                }
+            }
+        }
+        window.present_bgra(&buf, w, h)?;
+        frame += 1;
+        if let Some(limit) = max_frames
+            && frame >= limit
+        {
+            break;
+        }
+        if let Some(wait) = frame_time.checked_sub(started.elapsed()) {
+            std::thread::sleep(wait);
+        }
+    }
+    println!("[demo-window] presented {frame} frame(s), exiting OK");
+    Ok(())
+}
+
 fn cmd_run_jvm(apk_path: &Path, lib_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
     let java_home =
         find_java_home().ok_or("no JDK found: set JAVA_HOME or put java on PATH")?;
@@ -627,9 +882,8 @@ fn cmd_run_jvm(apk_path: &Path, lib_dir: Option<&Path>) -> Result<(), Box<dyn st
         unsafe { lib.get(b"JNI_CreateJavaVM\0")? };
 
     let fw_jar = find_framework_jar(&pfx);
-    let sep = if cfg!(windows) { ";" } else { ":" };
     let classpath = match &fw_jar {
-        Some(fw) => format!("{}{sep}{}", fw.display(), jar_path.display()),
+        Some(fw) => fw.display().to_string(),
         None => jar_path.display().to_string(),
     };
     let mut opt_strings = vec![CString::new(format!("-Djava.class.path={classpath}"))?];
@@ -703,30 +957,106 @@ fn cmd_run_jvm(apk_path: &Path, lib_dir: Option<&Path>) -> Result<(), Box<dyn st
         println!("  lib_dir:      {}", dir.display());
     }
 
-    let targets: Vec<String> = manifest
-        .launchers
-        .iter()
-        .take(2)
-        .map(|l| l.replace('.', "/"))
-        .collect();
-    for cls in targets {
-        match env.find_class(&cls) {
-            Ok(_) => println!("  find_class({cls}): LOADED"),
-            Err(_) => {
-                let msg = env
-                    .exception_occurred()
-                    .ok()
-                    .and_then(|exc| {
-                        let _ = env.exception_clear();
-                        let s = env
-                            .call_method(exc, "toString", "()Ljava/lang/String;", &[])
-                            .ok()?
-                            .l()
-                            .ok()?;
-                        env.get_string(&JString::from(s)).ok().map(String::from)
-                    })
-                    .unwrap_or_else(|| "unknown error".into());
-                println!("  find_class({cls}): NEEDS FRAMEWORK ({msg})");
+    let targets: Vec<String> = manifest.launchers.iter().take(2).cloned().collect();
+    if fw_jar.is_some() {
+        register_native_loader(&mut env)?;
+        println!("[run-jvm] registered Windows NativeLoader JNI hooks");
+        let sys_loader = env
+            .call_static_method(
+                "java/lang/ClassLoader",
+                "getSystemClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )?
+            .l()?;
+        let name_str = env.new_string(&manifest.package)?;
+        let jar_file_path = env.new_string(jar_path.display().to_string())?;
+        let jar_file = env.new_object(
+            "java/io/File",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&JObject::from(jar_file_path))],
+        )?;
+        let apk_file_path = env.new_string(apk_path.display().to_string())?;
+        let apk_file = env.new_object(
+            "java/io/File",
+            "(Ljava/lang/String;)V",
+            &[JValue::Object(&JObject::from(apk_file_path))],
+        )?;
+        let lib_str = env.new_string(
+            lib_dir
+                .map(|d| d.display().to_string())
+                .unwrap_or_default(),
+        )?;
+        let app_loader = match env.new_object(
+            "dalvik/system/PathClassLoader",
+            "(Ljava/lang/String;Ljava/io/File;Ljava/io/File;Ljava/lang/String;Ljava/lang/ClassLoader;)V",
+            &[
+                JValue::Object(&JObject::from(name_str)),
+                JValue::Object(&jar_file),
+                JValue::Object(&apk_file),
+                JValue::Object(&JObject::from(lib_str)),
+                JValue::Object(&sys_loader),
+            ],
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = env.exception_describe();
+                let _ = env.exception_clear();
+                return Err(format!("PathClassLoader.<init> failed: {e}").into());
+            }
+        };
+        for dot_name in targets {
+            let name_obj = env.new_string(&dot_name)?;
+            match env.call_static_method(
+                "java/lang/Class",
+                "forName",
+                "(Ljava/lang/String;ZLjava/lang/ClassLoader;)Ljava/lang/Class;",
+                &[
+                    JValue::Object(&JObject::from(name_obj)),
+                    JValue::Bool(1),
+                    JValue::Object(&app_loader),
+                ],
+            ) {
+                Ok(_) => println!("  PathClassLoader({dot_name}): LOADED & INITIALIZED"),
+                Err(_) => {
+                    let msg = env
+                        .exception_occurred()
+                        .ok()
+                        .and_then(|exc| {
+                            let _ = env.exception_clear();
+                            let s = env
+                                .call_method(exc, "toString", "()Ljava/lang/String;", &[])
+                                .ok()?
+                                .l()
+                                .ok()?;
+                            env.get_string(&JString::from(s)).ok().map(String::from)
+                        })
+                        .unwrap_or_else(|| "unknown error".into());
+                    println!("  PathClassLoader({dot_name}): ERROR ({msg})");
+                }
+            }
+        }
+    } else {
+        for dot_name in targets {
+            let cls = dot_name.replace('.', "/");
+            match env.find_class(&cls) {
+                Ok(_) => println!("  find_class({cls}): LOADED"),
+                Err(_) => {
+                    let msg = env
+                        .exception_occurred()
+                        .ok()
+                        .and_then(|exc| {
+                            let _ = env.exception_clear();
+                            let s = env
+                                .call_method(exc, "toString", "()Ljava/lang/String;", &[])
+                                .ok()?
+                                .l()
+                                .ok()?;
+                            env.get_string(&JString::from(s)).ok().map(String::from)
+                        })
+                        .unwrap_or_else(|| "unknown error".into());
+                    println!("  find_class({cls}): NEEDS FRAMEWORK ({msg})");
+                }
             }
         }
     }
@@ -774,6 +1104,14 @@ mod tests {
                 apk: PathBuf::from("a.apk"),
                 lib_dir: Some(PathBuf::from("libs"))
             }
+        );
+        assert_eq!(
+            parse_args(&s(&["demo-window"])).unwrap(),
+            Command::DemoWindow { frames: None }
+        );
+        assert_eq!(
+            parse_args(&s(&["demo-window", "--frames", "15"])).unwrap(),
+            Command::DemoWindow { frames: Some(15) }
         );
         assert!(parse_args(&s(&[])).is_err());
     }

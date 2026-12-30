@@ -168,6 +168,26 @@ jalur Linux:
    - Ditambahkan buffer raster `BGRA8888` + `draw_frame()` dan `present_picture()`
      memakai `skia_safe::surfaces::wrap_pixels` → `win32_host::HostWindow::present_bgra`.
 
+## Tahap 5a — selesai di branch ini (`PathClassLoader` + `NativeLoader` + `rushtify.dll`!)
+
+- **`crates/droiduin-win/src/main.rs`**:
+  - Register 2 hook JNI `droiduin/runtime/NativeLoader` (`nLoad`, `nRunExitHandlers`)
+    memakai `libloading` untuk memuat DLL Windows asli saat APK memanggil
+    `System.loadLibrary(...)`.
+  - Register 5 hook JNI `dalvik/system/ClassJar` (`nativeOpen`, `nativeFind`,
+    `nativeHas`, `nativeClose`, `nativeFrameworkMayHave`) berbasis `zip::ZipArchive`
+    + direct `ByteBuffer`.
+  - Muat APK lewat konstruktor `dalvik.system.PathClassLoader(name, classes, apk, libDir, parent)`.
+  - Tambah subcommand `demo-window [--frames N]` memakai `win32-host::HostWindow::present_bgra`.
+- **Hasil uji nyata pada Windows x86_64 (tanpa VM / emulator):**
+  ```text
+  [run-jvm] registered Windows NativeLoader JNI hooks
+  [native] loaded DLL: D:\cargo\target\release\rushtify.dll
+  I/RushTune: Native Rust library (librushtify.so) loaded successfully
+    PathClassLoader(com.aster.music.MainActivity): LOADED & INITIALIZED
+  ```
+  - `demo-window --frames 15`: `opened hwnd=0xB10BAC dpi=1.25x` → `presented 15 frame(s), exiting OK`.
+
 ## Tahap berikutnya (urutan kerja)
 
 1. **Lapisan `platform`** di crate utama: pisahkan IPC (named pipe),
