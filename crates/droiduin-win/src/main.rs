@@ -1,0 +1,538 @@
+//! `droiduin-win`: stage-3a Windows CLI exercising Droiduin's ported crates
+//! (`apk`, `dex2class`, `platform`, `prefix`, `settings`, `win32-host`).
+//!
+//! Subcommands:
+//! - `doctor`: check host OS, RAM, prefix dir, and Java runtime layout.
+//! - `inspect <apk>`: parse `AndroidManifest.xml`, verify APK signature, list DEX & `.so` ABIs.
+//! - `translate <apk> [--out <jar>]`: translate all `classes*.dex` into a JVM `.jar`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use apk::{Event, Typed, XmlParser, signing};
+use dex2class::dex::Dex;
+use dex2class::translate::{App, NoClassInfo, Translator};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Command {
+    Doctor,
+    Inspect { apk: PathBuf },
+    Translate { apk: PathBuf, out: Option<PathBuf> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbiKind {
+    PureJava,
+    X86_64Native,
+    Arm64Bridged,
+    Hybrid,
+    Other,
+}
+
+impl AbiKind {
+    fn label(self) -> &'static str {
+        match self {
+            AbiKind::PureJava => "Pure Java/Kotlin (no native .so)",
+            AbiKind::X86_64Native => "x86_64 native (runs directly on PC CPU)",
+            AbiKind::Arm64Bridged => "ARM-only (needs Bionic->UCRT + ARM64 bridge)",
+            AbiKind::Hybrid => "Hybrid x86_64 + ARM",
+            AbiKind::Other => "Other ABI",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ManifestSummary {
+    package: String,
+    version_code: Option<String>,
+    version_name: Option<String>,
+    min_sdk: Option<String>,
+    target_sdk: Option<String>,
+    launchers: Vec<String>,
+    permissions: Vec<String>,
+}
+
+fn parse_args(args: &[String]) -> Result<Command, String> {
+    match args {
+        [cmd] if cmd == "doctor" => Ok(Command::Doctor),
+        [cmd, apk] if cmd == "inspect" => Ok(Command::Inspect {
+            apk: PathBuf::from(apk),
+        }),
+        [cmd, apk] if cmd == "translate" => Ok(Command::Translate {
+            apk: PathBuf::from(apk),
+            out: None,
+        }),
+        [cmd, apk, flag, out] if cmd == "translate" && flag == "--out" => Ok(Command::Translate {
+            apk: PathBuf::from(apk),
+            out: Some(PathBuf::from(out)),
+        }),
+        _ => Err(
+            "usage: droiduin-win <doctor | inspect <apk> | translate <apk> [--out <jar>]>"
+                .to_owned(),
+        ),
+    }
+}
+
+fn classify_abis(abis: &BTreeSet<String>) -> AbiKind {
+    if abis.is_empty() {
+        return AbiKind::PureJava;
+    }
+    let has_x64 = abis.contains("x86_64");
+    let has_arm = abis.contains("arm64-v8a") || abis.contains("armeabi-v7a");
+    match (has_x64, has_arm) {
+        (true, true) => AbiKind::Hybrid,
+        (true, false) => AbiKind::X86_64Native,
+        (false, true) => AbiKind::Arm64Bridged,
+        (false, false) => AbiKind::Other,
+    }
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cmd = match parse_args(&args) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
+    let result = match cmd {
+        Command::Doctor => cmd_doctor(),
+        Command::Inspect { apk } => cmd_inspect(&apk),
+        Command::Translate { apk, out } => cmd_translate(&apk, out.as_deref()),
+    };
+    if let Err(err) = result {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn find_java_on_path() -> Option<PathBuf> {
+    let exe = platform::java_exe_relpath()
+        .strip_prefix("bin/")
+        .unwrap_or("java");
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|d| d.join(exe))
+        .find(|p| p.is_file())
+}
+
+fn cmd_doctor() -> Result<(), Box<dyn std::error::Error>> {
+    println!("droiduin-win doctor");
+    println!("  os:             {} ({})", env::consts::OS, env::consts::ARCH);
+    println!(
+        "  ram_mb:         {}",
+        settings::heap::ram_mb()
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "unknown".to_owned())
+    );
+    match platform::default_data_dir() {
+        Ok(dir) => println!("  default_prefix: {}", dir.display()),
+        Err(e) => println!("  default_prefix: unavailable ({e})"),
+    }
+    println!("  jvm_lib_rel:    {}", platform::jvm_library_relpath());
+    println!("  java_exe_rel:   {}", platform::java_exe_relpath());
+    if let Some(home) = env::var_os("JAVA_HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        let lib = home.join(platform::jvm_library_relpath());
+        println!(
+            "  JAVA_HOME:      {} (jvm lib exists: {})",
+            home.display(),
+            lib.is_file()
+        );
+    } else {
+        println!("  JAVA_HOME:      not set");
+    }
+    match find_java_on_path() {
+        Some(java) => {
+            println!("  java_on_path:   {}", java.display());
+            if let Some(home) = java.parent().and_then(Path::parent) {
+                let rel = fs::read_to_string(home.join("release")).unwrap_or_default();
+                if let Some(ver) = rel.lines().find_map(|l| l.strip_prefix("JAVA_VERSION=")) {
+                    println!("  jdk_version:    {}", ver.trim_matches('"'));
+                }
+            }
+        }
+        None => println!("  java_on_path:   not found"),
+    }
+    Ok(())
+}
+
+fn attr_string(parser: &XmlParser<'_>, i: usize) -> Option<String> {
+    let attr = parser.attribute(i)?;
+    if let Ok(Some(s)) = attr.raw_value() {
+        return Some(s.to_string());
+    }
+    match attr.value.typed() {
+        Typed::String(idx) => parser.strings().get(idx).ok().map(|s| s.to_string()),
+        Typed::IntDec(v) => Some(v.to_string()),
+        Typed::IntHex(v) => Some(format!("0x{v:x}")),
+        Typed::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn parse_manifest(bytes: &[u8]) -> Result<ManifestSummary, Box<dyn std::error::Error>> {
+    let mut parser = XmlParser::new(bytes)?;
+    let mut out = ManifestSummary::default();
+    let mut current_activity: Option<String> = None;
+    let mut has_main = false;
+    let mut has_launcher = false;
+
+    loop {
+        match parser.next()? {
+            Event::StartTag => {
+                let tag = parser
+                    .name()?
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let count = parser.attribute_count();
+                match tag.as_str() {
+                    "manifest" => {
+                        for i in 0..count {
+                            let Some(attr) = parser.attribute(i) else { continue };
+                            let name = attr.name()?.to_string();
+                            match name.as_str() {
+                                "package" => {
+                                    if let Some(v) = attr_string(&parser, i) {
+                                        out.package = v;
+                                    }
+                                }
+                                "versionCode" => out.version_code = attr_string(&parser, i),
+                                "versionName" => out.version_name = attr_string(&parser, i),
+                                _ => {}
+                            }
+                        }
+                    }
+                    "uses-sdk" => {
+                        for i in 0..count {
+                            let Some(attr) = parser.attribute(i) else { continue };
+                            let name = attr.name()?.to_string();
+                            match name.as_str() {
+                                "minSdkVersion" => out.min_sdk = attr_string(&parser, i),
+                                "targetSdkVersion" => out.target_sdk = attr_string(&parser, i),
+                                _ => {}
+                            }
+                        }
+                    }
+                    "uses-permission" => {
+                        for i in 0..count {
+                            let Some(attr) = parser.attribute(i) else { continue };
+                            if attr.name()? == "name"
+                                && let Some(v) = attr_string(&parser, i)
+                            {
+                                out.permissions.push(v);
+                            }
+                        }
+                    }
+                    "activity" | "activity-alias" => {
+                        current_activity = None;
+                        for i in 0..count {
+                            let Some(attr) = parser.attribute(i) else { continue };
+                            if attr.name()? == "name" {
+                                current_activity = attr_string(&parser, i);
+                                break;
+                            }
+                        }
+                        has_main = false;
+                        has_launcher = false;
+                    }
+                    "action" => {
+                        for i in 0..count {
+                            let Some(attr) = parser.attribute(i) else { continue };
+                            if attr.name()? == "name"
+                                && attr_string(&parser, i).as_deref()
+                                    == Some("android.intent.action.MAIN")
+                            {
+                                has_main = true;
+                            }
+                        }
+                    }
+                    "category" => {
+                        for i in 0..count {
+                            let Some(attr) = parser.attribute(i) else { continue };
+                            if attr.name()? == "name"
+                                && attr_string(&parser, i).as_deref()
+                                    == Some("android.intent.category.LAUNCHER")
+                            {
+                                has_launcher = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::EndTag => {
+                let tag = parser
+                    .name()?
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if tag == "activity" || tag == "activity-alias" {
+                    if has_main
+                        && has_launcher
+                        && let Some(act) = current_activity.take()
+                    {
+                        out.launchers.push(act);
+                    }
+                    current_activity = None;
+                    has_main = false;
+                    has_launcher = false;
+                }
+            }
+            Event::EndDocument => break,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn read_manifest_from_zip(
+    archive: &mut ZipArchive<File>,
+) -> Result<ManifestSummary, Box<dyn std::error::Error>> {
+    let mut entry = archive.by_name("AndroidManifest.xml")?;
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    entry.read_to_end(&mut bytes)?;
+    parse_manifest(&bytes)
+}
+
+fn is_dex_entry(name: &str) -> bool {
+    !name.contains('/') && name.starts_with("classes") && name.ends_with(".dex")
+}
+
+fn cmd_inspect(apk_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let mut file = File::open(apk_path)?;
+    let size_bytes = file.metadata()?.len();
+    let sign = signing::signers(&mut file);
+    let mut archive = ZipArchive::new(file)?;
+    let manifest = read_manifest_from_zip(&mut archive)?;
+
+    let mut dex_files: Vec<(String, u64)> = Vec::new();
+    let mut native_libs: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        let name = entry.name()?.into_owned();
+        if is_dex_entry(&name) {
+            dex_files.push((name, entry.size()));
+        } else if let Some(rest) = name.strip_prefix("lib/")
+            && let Some((abi, lib)) = rest.split_once('/')
+            && !lib.is_empty()
+        {
+            native_libs
+                .entry(abi.to_owned())
+                .or_default()
+                .push((lib.to_owned(), entry.size()));
+        }
+    }
+    dex_files.sort();
+    let abis: BTreeSet<String> = native_libs.keys().cloned().collect();
+    let abi_kind = classify_abis(&abis);
+
+    println!("APK: {}", apk_path.display());
+    println!("  size:        {:.2} MB ({size_bytes} bytes)", size_bytes as f64 / 1_048_576.0);
+    println!("  package:     {}", manifest.package);
+    println!(
+        "  version:     {} (code {})",
+        manifest.version_name.as_deref().unwrap_or("?"),
+        manifest.version_code.as_deref().unwrap_or("?")
+    );
+    println!(
+        "  sdk:         min={}, target={}",
+        manifest.min_sdk.as_deref().unwrap_or("?"),
+        manifest.target_sdk.as_deref().unwrap_or("?")
+    );
+    println!("  launchers:   {}", manifest.launchers.join(", "));
+    println!("  permissions: {}", manifest.permissions.len());
+    match sign {
+        Ok(Some(s)) => println!(
+            "  signature:   OK (scheme v{}, {} signer cert(s))",
+            s.scheme,
+            s.certs.len()
+        ),
+        Ok(None) => println!("  signature:   no v2/v3 block"),
+        Err(e) => println!("  signature:   INVALID ({e})"),
+    }
+    println!("  dex_files:   {}", dex_files.len());
+    for (name, len) in &dex_files {
+        println!("    - {name} ({:.1} KB)", *len as f64 / 1024.0);
+    }
+    println!("  abi_kind:    {}", abi_kind.label());
+    for (abi, libs) in &native_libs {
+        println!("    - {abi}: {} lib(s)", libs.len());
+        for (lib, len) in libs {
+            println!("        * {lib} ({:.1} KB)", *len as f64 / 1024.0);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_translate(apk_path: &Path, out_override: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let file = File::open(apk_path)?;
+    let mut archive = ZipArchive::new(file)?;
+    let manifest = read_manifest_from_zip(&mut archive)?;
+
+    let mut dex_names: Vec<String> = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i)?;
+        let name = entry.name()?.into_owned();
+        if is_dex_entry(&name) {
+            dex_names.push(name);
+        }
+    }
+    dex_names.sort();
+    if dex_names.is_empty() {
+        return Err("APK contains no classes*.dex".into());
+    }
+
+    let mut dexes: Vec<Dex> = Vec::with_capacity(dex_names.len());
+    for name in &dex_names {
+        let mut entry = archive.by_name(name)?;
+        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut bytes)?;
+        let dex = Dex::parse(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {e}")))?;
+        dexes.push(dex);
+    }
+
+    let out_path = match out_override {
+        Some(p) => p.to_owned(),
+        None => {
+            let pfx = prefix::Prefix::from_env()?;
+            let pkg = if manifest.package.is_empty() {
+                "unknown"
+            } else {
+                &manifest.package
+            };
+            pfx.app_dir(pkg).join("classes.jar")
+        }
+    };
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let app = App::new(&dexes, &NoClassInfo);
+    let out_file = File::create(&out_path)?;
+    let mut jar = ZipWriter::new(out_file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let mut total_classes = 0usize;
+    let mut clean_classes = 0usize;
+    let mut classes_with_fallback_methods = 0usize;
+    let mut fallback_classes = 0usize;
+    let mut fallback_method_count = 0usize;
+    let mut unwriteable_classes = 0usize;
+    let mut samples: Vec<String> = Vec::new();
+
+    for (dex_idx, dex) in dexes.iter().enumerate() {
+        let translator = Translator::new(&app, dex_idx);
+        for class_idx in 0..dex.classes.len() {
+            total_classes += 1;
+            match translator.translate_class_lenient(class_idx) {
+                Ok(tr) => {
+                    if tr.fallbacks.is_empty() {
+                        clean_classes += 1;
+                    } else if tr.fallbacks.iter().any(|f| f.class) {
+                        fallback_classes += 1;
+                        if samples.len() < 5 {
+                            samples.push(tr.fallbacks[0].to_string());
+                        }
+                    } else {
+                        classes_with_fallback_methods += 1;
+                        fallback_method_count += tr.fallbacks.len();
+                        if samples.len() < 5 {
+                            samples.push(tr.fallbacks[0].to_string());
+                        }
+                    }
+                    let entry_name = format!("{}.class", tr.name);
+                    jar.start_file(entry_name, opts)?;
+                    jar.write_all(&tr.bytes)?;
+                }
+                Err(e) => {
+                    unwriteable_classes += 1;
+                    if samples.len() < 5 {
+                        samples.push(format!("class#{class_idx}: {e}"));
+                    }
+                }
+            }
+        }
+    }
+    jar.finish()?;
+    let jar_size = fs::metadata(&out_path)?.len();
+    let elapsed_ms = started.elapsed().as_millis();
+
+    println!("Translated {} ({})", apk_path.display(), manifest.package);
+    println!("  dex_files:         {}", dex_names.len());
+    println!("  total_classes:     {total_classes}");
+    println!("  clean_classes:     {clean_classes}");
+    println!("  partial_classes:   {classes_with_fallback_methods} ({fallback_method_count} fallback method(s))");
+    println!("  fallback_classes:  {fallback_classes}");
+    println!("  unwriteable:       {unwriteable_classes}");
+    println!("  output_jar:        {}", out_path.display());
+    println!("  jar_size:          {:.2} MB ({jar_size} bytes)", jar_size as f64 / 1_048_576.0);
+    println!("  elapsed_ms:        {elapsed_ms}");
+    if !samples.is_empty() {
+        println!("  sample_fallbacks:");
+        for s in samples {
+            println!("    - {s}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_commands() {
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_args(&s(&["doctor"])).unwrap(), Command::Doctor);
+        assert_eq!(
+            parse_args(&s(&["inspect", "a.apk"])).unwrap(),
+            Command::Inspect {
+                apk: PathBuf::from("a.apk")
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["translate", "a.apk"])).unwrap(),
+            Command::Translate {
+                apk: PathBuf::from("a.apk"),
+                out: None
+            }
+        );
+        assert_eq!(
+            parse_args(&s(&["translate", "a.apk", "--out", "out.jar"])).unwrap(),
+            Command::Translate {
+                apk: PathBuf::from("a.apk"),
+                out: Some(PathBuf::from("out.jar"))
+            }
+        );
+        assert!(parse_args(&s(&[])).is_err());
+    }
+
+    #[test]
+    fn classifies_native_abis() {
+        let set = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<BTreeSet<_>>();
+        assert_eq!(classify_abis(&set(&[])), AbiKind::PureJava);
+        assert_eq!(classify_abis(&set(&["x86_64"])), AbiKind::X86_64Native);
+        assert_eq!(classify_abis(&set(&["arm64-v8a"])), AbiKind::Arm64Bridged);
+        assert_eq!(
+            classify_abis(&set(&["x86_64", "arm64-v8a"])),
+            AbiKind::Hybrid
+        );
+        assert_eq!(classify_abis(&set(&["mips"])), AbiKind::Other);
+    }
+
+    #[test]
+    fn detects_root_dex_entries_only() {
+        assert!(is_dex_entry("classes.dex"));
+        assert!(is_dex_entry("classes2.dex"));
+        assert!(!is_dex_entry("assets/classes.dex"));
+        assert!(!is_dex_entry("AndroidManifest.xml"));
+    }
+}

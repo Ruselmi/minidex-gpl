@@ -6,7 +6,21 @@
 //! Raw values (evdev button and key codes) are kept for the mapping to Android
 //! `MotionEvent` / `KeyEvent` codes.
 
+#[cfg(target_os = "linux")]
 pub use smithay_client_toolkit::seat::keyboard::Modifiers;
+
+/// Cross-platform mirror of `smithay_client_toolkit::seat::keyboard::Modifiers` for non-Linux
+/// display backends (e.g. `win32`).
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub caps_lock: bool,
+    pub logo: bool,
+    pub num_lock: bool,
+}
 
 use super::metrics::WindowSize;
 

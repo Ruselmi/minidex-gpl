@@ -1,0 +1,19 @@
+[package]
+name = "droiduin-win"
+description = "Windows stage-3a CLI for Droiduin: doctor, APK inspector, and DEX-to-JVM translator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "droiduin-win"
+path = "src/main.rs"
+
+[dependencies]
+apk = { version = "0.4.8", path = "../apk" }
+dex2class = { version = "0.4.8", path = "../dex2class" }
+platform = { version = "0.4.8", path = "../platform" }
+prefix = { version = "0.4.8", path = "../prefix" }
+settings = { version = "0.4.8", path = "../settings" }
+zip = { version = "9", default-features = false, features = ["deflate"] }

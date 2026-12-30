@@ -1517,6 +1517,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "droiduin-win"
+version = "0.4.8"
+dependencies = [
+ "apk",
+ "dex2class",
+ "platform",
+ "prefix",
+ "settings",
+ "zip",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

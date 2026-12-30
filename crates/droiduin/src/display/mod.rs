@@ -106,6 +106,8 @@ pub(crate) mod system_dialog;
 mod text_input;
 mod toplevel;
 mod visibility;
+#[cfg(target_os = "windows")]
+pub mod win32;
 mod window;
 
 use std::{

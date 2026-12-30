@@ -32,9 +32,9 @@ type CreateJavaVm =
 /// The oldest JDK droiduin runs on: the AOT cache (`crate::cds`) needs JDK 25.
 pub(crate) const MIN_JDK: u32 = 25;
 
-/// The host JVM: `lib/server/libjvm.so` of the [`find_java_home`] runtime.
+/// The host JVM: `lib/server/libjvm.so` on Linux or `bin/server/jvm.dll` on Windows.
 pub fn find_libjvm() -> Result<PathBuf> {
-    let lib = find_java_home()?.join("lib/server/libjvm.so");
+    let lib = find_java_home()?.join(platform::jvm_library_relpath());
     if !lib.is_file() {
         return Err(format!("{} not found", lib.display()).into());
     }
@@ -86,15 +86,18 @@ pub(crate) fn java_home() -> Result<(PathBuf, JavaSource)> {
         return Ok((home, JavaSource::Override));
     }
     if let Some(jre) = prefix::system_install().map(|root| root.join("jre"))
-        && jre.join("lib/server/libjvm.so").is_file()
+        && jre.join(platform::jvm_library_relpath()).is_file()
     {
         return Ok((jre, JavaSource::Bundled));
     }
     if let Some(home) = var("JAVA_HOME") {
         return Ok((home, JavaSource::JavaHome));
     }
+    let java_bin = platform::java_exe_relpath()
+        .strip_prefix("bin/")
+        .unwrap_or("java");
     let java = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .map(|dir| dir.join("java"))
+        .map(|dir| dir.join(java_bin))
         .find(|p| p.is_file())
         .ok_or("no JDK found: set JAVA_HOME or put java on PATH")?;
     // <home>/bin/java, possibly behind symlinks (e.g. /usr/bin/java).

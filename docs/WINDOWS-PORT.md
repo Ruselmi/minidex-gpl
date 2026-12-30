@@ -100,6 +100,36 @@ jalur Linux:
 - `dex2class`: **81 passed; 7 failed** (hanya `\r\n` vs `\n` dari `java.exe` Windows)
 - Release build: `droiduin-win32-host.exe` **1,224.6 KB**, `apigen.exe` **1,530.9 KB**
 
+## Tahap 3a — selesai di branch ini (Windows MSVC)
+
+1. **`crates/droiduin/src/jvm.rs`**:
+   - Lokasi `libjvm.so`/`jvm.dll` dan `java`/`java.exe` kini memakai
+     `platform::jvm_library_relpath()` dan `platform::java_exe_relpath()`.
+2. **`crates/droiduin/src/display/event.rs`** & **`display/win32.rs`**:
+   - `Modifiers` di-gate `#[cfg(target_os = "linux")]` (pakai
+     `smithay_client_toolkit` di Linux, mirror struct portabel di non-Linux).
+   - Adapter `Win32Window` (`display/win32.rs`) memetakan `win32_host::HostEvent`
+     ke `display::event::Event` (`Configure`, `Close`, `Key`, `Pointer`, `Touch`).
+3. **`crates/droiduin-win`** (CLI Tahap 3a, memakai `apk`, `dex2class`,
+   `platform`, `prefix`, `settings`, `zip`):
+   - `doctor`: cek OS, RAM (`GlobalMemoryStatusEx`), prefix default, dan
+     `JAVA_HOME` / `java.exe`.
+   - `inspect <apk>`: parse `AndroidManifest.xml`, verifikasi tanda tangan v2/v3,
+     hitung `classes*.dex`, dan klasifikasi ABI native `.so`.
+   - `translate <apk> [--out <jar>]`: terjemahkan seluruh `classes*.dex` ke
+     file `.jar` JVM via `dex2class::translate::App`.
+
+### Hasil uji nyata pada RushTune APK (`com.rushtune.musik` v0.4.4.4.7)
+
+- Input: `rushtune-arm64-v8a-signed-release.apk` (`20.25 MB`, `min=24`, `target=35`)
+- Tanda tangan: **OK (scheme v2, 1 signer cert)**
+- ABI native: `ARM-only` (`libandroidx.graphics.path.so` 9.9 KB, `librushtify.so` 13,474.4 KB)
+- Translasi `classes.dex` (`5,461.3 KB`):
+  - **5,770 / 5,770 class bersih** (`0` partial, `0` fallback, `0` unwriteable)
+  - Output: `rushtune-classes.jar` (**7.59 MB**) dalam **1,581 ms**
+- Build native desktop alternatif (`scratch/rushtune`):
+  - `rushtune.exe` (**20.68 MB**) + `rushtify.dll` (**17.29 MB**)
+
 ## Tahap berikutnya (urutan kerja)
 
 1. **Lapisan `platform`** di crate utama: pisahkan IPC (named pipe),
