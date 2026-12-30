@@ -1,37 +1,125 @@
 #!/usr/bin/env sh
 # MiniDeX GPLv3 — Android 17 super.img Strip & Repack Script
-# Membutuhkan: lpunpack, lpmake, mkfs.erofs, e2fsck (opsional) di Linux.
+# Membutuhkan: lpunpack, lpmake, mkfs.erofs di Linux (root untuk loop mount).
+#
+# Perbaikan penting dibanding versi awal:
+#  * Output RAW (bukan Android sparse): sparse tidak bisa langsung dipakai
+#    sebagai block device crosvm/QEMU; magic sparse di awal file membuat
+#    first_stage_init tidak menemukan metadata logical partition.
+#  * Metadata A/B benar: --metadata-slots 3 dan partisi *_b berukuran 0
+#    tetap dicatat di metadata (slotselect/OTA tidak kehilangan partisi).
+#  * Ukuran grup tidak lagi sebesar seluruh device (metadata + alignment
+#    1 MiB per partisi diperhitungkan).
+#  * Repack EROFS memakai --file-contexts gabungan dari image asli +
+#    --mount-point per partisi bila mkfs.erofs mendukungnya, supaya label
+#    SELinux tidak bergantung pada xattr hasil cp semata.
+#  * Strip lebih aman: provider inti (Telephony/Calendar/BlockedNumber),
+#    ManagedProvisioning, EmergencyInfo, TeleService, font emoji, dan
+#    suara UI tidak lagi dibuang; fragmen VINTF HAL yang dibuang ikut
+#    dibersihkan supaya tidak ada deklarasi HAL tanpa implementasi.
+#  * Opsi native bridge ARM (libndk_translation / Berberis) dari bundle
+#    yang disediakan pengguna + verifikasi SHA-256. Lihat README:
+#    biner translasi Google/Intel bersifat proprietary dan TIDAK
+#    didistribusikan repo ini.
 set -eu
 
 SUPER_IMG="${1:-super.img}"
 OUT_DIR="${2:-./out}"
-STRIP_WEBVIEW="${STRIP_WEBVIEW:-1}"
+STRIP_WEBVIEW="${STRIP_WEBVIEW:-0}"
+NATIVE_BRIDGE_BUNDLE="${NATIVE_BRIDGE_BUNDLE:-}"
+NATIVE_BRIDGE_SHA256="${NATIVE_BRIDGE_SHA256:-}"
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
 WORK="$OUT_DIR/work"
 
 if [ ! -f "$SUPER_IMG" ]; then
-  echo "[ERR] File tidak ditemukan: $SUPER_IMG"
+  echo "[ERR] File tidak ditemukan: $SUPER_IMG" >&2
   exit 1
 fi
 
 for bin in lpunpack lpmake mkfs.erofs; do
   if ! command -v "$bin" >/dev/null 2>&1; then
-    echo "[ERR] Tool wajib tidak ditemukan: $bin"
+    echo "[ERR] Tool wajib tidak ditemukan: $bin" >&2
     exit 1
   fi
 done
 
-mkdir -p "$WORK/parts" "$WORK/mnt" "$OUT_DIR/slim_parts"
+# --- Native bridge bundle: verifikasi sebelum menyentuh image -----------
+BRIDGE_DIR=""
+if [ -n "$NATIVE_BRIDGE_BUNDLE" ]; then
+  if [ ! -f "$NATIVE_BRIDGE_BUNDLE" ]; then
+    echo "[ERR] NATIVE_BRIDGE_BUNDLE tidak ditemukan: $NATIVE_BRIDGE_BUNDLE" >&2
+    exit 1
+  fi
+  if [ -z "$NATIVE_BRIDGE_SHA256" ]; then
+    echo "[ERR] NATIVE_BRIDGE_SHA256 wajib diisi bila bundle diberikan" >&2
+    exit 1
+  fi
+  echo "$NATIVE_BRIDGE_SHA256  $NATIVE_BRIDGE_BUNDLE" | sha256sum -c - >/dev/null || {
+    echo "[ERR] SHA-256 bundle native bridge tidak cocok" >&2
+    exit 1
+  }
+  BRIDGE_DIR="$WORK/bridge"
+  mkdir -p "$BRIDGE_DIR"
+  case "$NATIVE_BRIDGE_BUNDLE" in
+    *.tar.gz|*.tgz) tar -xzf "$NATIVE_BRIDGE_BUNDLE" -C "$BRIDGE_DIR" ;;
+    *.tar)          tar -xf  "$NATIVE_BRIDGE_BUNDLE" -C "$BRIDGE_DIR" ;;
+    *.zip)          unzip -oq "$NATIVE_BRIDGE_BUNDLE" -d "$BRIDGE_DIR" ;;
+    *)
+      echo "[ERR] Format bundle tidak dikenal (pakai .tar.gz/.tar/.zip)" >&2
+      exit 1
+      ;;
+  esac
+  # Tolak path traversal / symlink keluar dari bundle.
+  if find "$BRIDGE_DIR" -type l | while read -r link; do
+       target="$(readlink "$link")"
+       case "$target" in /*|*../*) echo "bad:$link" ;; esac
+     done | grep -q '^bad:'; then
+    echo "[ERR] Bundle berisi symlink absolut/traversal" >&2
+    exit 1
+  fi
+  # Normalisasi layout: terima system/ di root bundle, atau lib64/ di root.
+  if [ ! -d "$BRIDGE_DIR/system" ] && [ -d "$BRIDGE_DIR/lib64" ]; then
+    mkdir -p "$BRIDGE_DIR/system"
+    for d in lib64 lib bin etc; do
+      [ -d "$BRIDGE_DIR/$d" ] && mv "$BRIDGE_DIR/$d" "$BRIDGE_DIR/system/$d"
+    done
+  fi
+  # Digitalis prebuilts: digitalis-prebuilts/system/... bila ada.
+  if [ ! -d "$BRIDGE_DIR/system" ]; then
+    found="$(find "$BRIDGE_DIR" -maxdepth 3 -type d -name system | head -n 1)"
+    if [ -n "$found" ]; then
+      mv "$found" "$BRIDGE_DIR/system"
+    fi
+  fi
+  if [ ! -d "$BRIDGE_DIR/system/lib64" ]; then
+    echo "[ERR] Bundle tidak punya system/lib64 (layout tidak dikenal)" >&2
+    exit 1
+  fi
+fi
 
-echo "[1/4] Unpack logical partitions dari $SUPER_IMG..."
+mkdir -p "$WORK/parts" "$WORK/mnt" "$WORK/stage" "$OUT_DIR/slim_parts"
+rm -f "$OUT_DIR/slim_parts"/*.img
+
+# Bersihkan mount yang tertinggal bila script gagal di tengah.
+cleanup_mounts() {
+  for m in "$WORK"/mnt/*; do
+    [ -d "$m" ] || continue
+    umount "$m" 2>/dev/null || true
+  done
+}
+trap cleanup_mounts EXIT INT TERM
+
+echo "[1/5] Unpack logical partitions dari $SUPER_IMG..."
 lpunpack "$SUPER_IMG" "$WORK/parts"
 ls -lh "$WORK/parts"
 
 strip_tree() {
   ROOT="$1"
-  # 1. Hapus media/bootanim & APK bloat (sisakan Settings, SystemUI, Launcher3QuickStep,
-  #    DocumentsUI, DeskClock, LatinIME, PackageInstaller, PermissionController, webview, Shell)
+  # 1. APK bloat UI (provider inti & layanan sistem TIDAK dibuang:
+  #    TelephonyProvider/CalendarProvider/BlockedNumberProvider/
+  #    ManagedProvisioning/EmergencyInfo/TeleService dibutuhkan
+  #    system_server & provisioning; membuangnya memicu crash loop).
   for rel in \
-    media/audio \
     media/bootanimation.zip \
     app/Camera2 \
     app/Gallery2 \
@@ -42,12 +130,9 @@ strip_tree() {
     app/SoundRecorder \
     app/Traceur \
     app/Stk \
-    priv-app/EmergencyInfo \
     priv-app/Dialer \
     priv-app/Contacts \
     priv-app/Mms \
-    priv-app/TeleService \
-    priv-app/ManagedProvisioning \
     priv-app/DeviceAsWebcam \
     priv-app/ImsServiceEntitlement \
     priv-app/ThreadNetworkDemoApp \
@@ -63,9 +148,10 @@ strip_tree() {
     rm -rf "$ROOT/$rel" "$ROOT/system/$rel" "$ROOT/system_ext/$rel" "$ROOT/product/$rel"
   done
 
-  # 2. Hapus vendor APEX hardware yang tidak dipakai di crosvm WHPX (~100+ MB hemat!)
-  #    Tetap simpan: light, ranchu composer, gatekeeper.nonsecure, keymint.rust_nonsecure,
-  #    gralloc, vulkan.pastel, power, memtrack, thermal, boot, health, input.config, drm.clearkey
+  # 2. Vendor APEX hardware yang tidak dipakai di crosvm.
+  #    Tetap simpan: light, ranchu composer, gatekeeper.nonsecure,
+  #    keymint.rust_nonsecure, gralloc, vulkan.pastel, power, memtrack,
+  #    thermal, boot, health, input.config, drm.clearkey, tethering.
   for apex in \
     com.google.emulated.camera.provider.hal.fastscenecycle.apex \
     com.google.emulated.camera.provider.hal.v4l2.apex \
@@ -102,28 +188,59 @@ strip_tree() {
     rm -f "$ROOT/apex/$apex" "$ROOT/vendor/apex/$apex"
   done
 
-  # 3. Nonaktifkan init RC layanan hardware virtual HP yang memicu SIGABRT / crash loop
-  for pat in \
-    android.hardware.sensors-service-multihal \
-    face-default \
-    fingerprint-default \
-    motioncontext-service-default \
-    seriallogging \
-    modem_simulator \
-    gnss \
-    bluetooth \
-    nfc \
-    webrtc_operator
-  do
-    find "$ROOT" -type f -path "*etc/init/*" -iname "*${pat}*.rc" -delete 2>/dev/null || true
+  # 2b. Fragmen VINTF untuk HAL yang dibuang harus ikut dibuang,
+  #     kalau tidak hwservicemanager/vintf check melihat HAL terdeklarasi
+  #     tanpa implementasi. Hanya di vendor/odm, bukan system.
+  for vdir in "$ROOT/etc/vintf/manifest" "$ROOT/vendor/etc/vintf/manifest" \
+              "$ROOT/odm/etc/vintf/manifest"; do
+    [ -d "$vdir" ] || continue
+    for pat in gnss bluetooth nfc uwb threadnetwork wpa_supplicant \
+               camera.provider keymint.rust_cf gatekeeper.cf \
+               oemlock weaver identity contexthub vibrator \
+               secure_element confirmationui cas tetheroffload \
+               rebootescrow authsecret dumpstate npu.cf ir-service \
+               wifi-service wifi.supplicant; do
+      find "$vdir" -maxdepth 1 -type f -iname "*${pat}*.xml" -delete 2>/dev/null || true
+    done
   done
 
-  # 4. Tahap 2: Hapus WebView penuh (204 MB) bila STRIP_WEBVIEW=1
+  # 3. Init RC layanan hardware virtual yang memicu crash loop.
+  #    Dibatasi ke vendor/odm etc/init supaya RC sistem tidak ikut terhapus.
+  for idir in "$ROOT/etc/init" "$ROOT/vendor/etc/init" "$ROOT/odm/etc/init"; do
+    [ -d "$idir" ] || continue
+    # Hanya proses bila ini partisi vendor/odm (punya build.prop vendor
+    # atau folder apex HAL); system/etc/init tidak disentuh.
+    case "$idir" in
+      */vendor/etc/init|*/odm/etc/init) ;;
+      *)
+        [ -d "$ROOT/apex" ] || [ -f "$ROOT/etc/vintf/manifest.xml" ] || continue
+        ;;
+    esac
+    for pat in \
+      android.hardware.sensors-service-multihal \
+      face-default \
+      fingerprint-default \
+      motioncontext-service-default \
+      seriallogging \
+      modem_simulator \
+      gnss \
+      bluetooth \
+      nfc \
+      webrtc_operator
+    do
+      find "$idir" -maxdepth 1 -type f -iname "*${pat}*.rc" -delete 2>/dev/null || true
+    done
+  done
+
+  # 4. WebView penuh (~204 MB) hanya bila STRIP_WEBVIEW=1.
+  #    Peringatan: config_webview_packages.xml tetap menunjuk paket ini;
+  #    aplikasi yang memakai WebView akan gagal. Default sekarang 0.
   if [ "$STRIP_WEBVIEW" = "1" ]; then
     rm -rf "$ROOT/app/webview" "$ROOT/product/app/webview" "$ROOT/system/app/webview"
   fi
 
-  # 5. Tahap 4: Whitelist ketat /system/fonts (226 MB -> ~15 MB!)
+  # 5. Whitelist font: simpan Roboto, emoji, simbol, mono, jam.
+  #    Membuang NotoColorEmoji membuat emoji jadi tofu di seluruh UI.
   for fdir in "$ROOT/fonts" "$ROOT/system/fonts"; do
     if [ -d "$fdir" ]; then
       find "$fdir" -maxdepth 1 -type f ! \( \
@@ -133,30 +250,28 @@ strip_tree() {
         -name "Clock*" -o \
         -name "NotoSans-Regular*" -o \
         -name "NotoSans-Bold*" -o \
+        -name "NotoColorEmoji*" -o \
+        -name "NotoSansSymbols*" -o \
         -name "*.xml" \
       \) -delete 2>/dev/null || true
     fi
   done
 
-  # 6. Pertahankan seluruh /system/apex/* agar BOOTCLASSPATH & SystemServiceRegistry
-  #    di zygote64 tidak melempar NoClassDefFoundError saat preload.
+  # 6. Seluruh /system/apex/* dipertahankan agar BOOTCLASSPATH &
+  #    SystemServiceRegistry di zygote64 tidak NoClassDefFoundError.
 
-  # 7. Tahap 3 (Ekstrem): Hapus OAT app/priv-app, data suara/hiphenasi, & app telepon/backup
-  #    (Tetap simpan /system/framework/*.art/*.oat & /system/usr/icu untuk boot zygote!)
+  # 7. OAT app/priv-app (dexopt ulang saat first boot), data TTS/srec.
+  #    media/ TIDAK dibuang seluruhnya: suara UI/notifikasi dirujuk
+  #    Settings; hanya bootanimation yang dibuang di langkah 1.
   for rdir in "$ROOT" "$ROOT/system" "$ROOT/system_ext" "$ROOT/product"; do
-    rm -rf "$rdir/usr/hyphen-data" "$rdir/usr/srec" "$rdir/tts" "$rdir/media"
+    rm -rf "$rdir/usr/srec" "$rdir/tts"
     for pdir in "$rdir/app" "$rdir/priv-app"; do
       if [ -d "$pdir" ]; then
         rm -rf "$pdir"/*/oat
       fi
     done
     for xapp in \
-      'BackupRestoreConfirmation' \
-      'CallLogBackup' \
-      'BlockedNumberProvider' \
-      'CalendarProvider' \
       'CellBroadcast*' \
-      'TelephonyProvider' \
       'Tag' \
       'SimAppDialog' \
       'CarrierDefaultApp' \
@@ -175,63 +290,266 @@ strip_tree() {
   done
 }
 
-echo "[2/4] Copy, strip, dan repack tiap partisi ke EROFS (lz4hc,12)..."
+# --- Pass 1: mount + copy semua partisi ---------------------------------
+echo "[2/5] Copy partisi (preserve mode/owner/xattr/SELinux context)..."
+ZERO_PARTS=""
 for img in "$WORK/parts"/*.img; do
   [ -f "$img" ] || continue
   base="$(basename "$img" .img)"
   size="$(stat -c%s "$img")"
   if [ "$size" -eq 0 ]; then
+    ZERO_PARTS="$ZERO_PARTS $base"
     continue
   fi
   mnt="$WORK/mnt/$base"
   stage="$WORK/stage/$base"
   mkdir -p "$mnt" "$stage"
   if mount -o ro,loop "$img" "$mnt" 2>/dev/null; then
-    cp -a "$mnt/." "$stage/"
+    cp -a --preserve=all "$mnt/." "$stage/"
     umount "$mnt"
-    strip_tree "$stage"
-    if [ "$base" = "system_a" ]; then
-      echo "  [AUDIT] Top 10 dirs di system_a:"
-      du -sm "$stage"/system/* 2>/dev/null | sort -rn | head -n 10 || true
-      echo "  [AUDIT] /system/fonts size:"
-      du -sm "$stage"/system/fonts 2>/dev/null || true
-      echo "  [AUDIT] Top 20 APEX di /system/apex:"
-      du -sm "$stage"/system/apex/* 2>/dev/null | sort -rn | head -n 20 || true
-    fi
-    out_img="$OUT_DIR/slim_parts/${base}.img"
-    mkfs.erofs -zlz4hc,12 "$out_img" "$stage"
-    echo "  [OK] $base -> $(du -h "$out_img" | cut -f1)"
   else
-    cp "$img" "$OUT_DIR/slim_parts/${base}.img"
-    echo "  [COPY] $base (tidak dapat di-mount loop, disalin apa adanya)"
+    case "$base" in
+      system_a|vendor_a|system_ext_a|product_a)
+        echo "[ERR] Partisi inti $base tidak bisa di-mount; berhenti" >&2
+        echo "      (menyalin apa adanya akan menyembunyikan kerusakan)" >&2
+        exit 1
+        ;;
+      *)
+        echo "  [WARN] $base tidak bisa di-mount, disalin apa adanya"
+        cp "$img" "$OUT_DIR/slim_parts/${base}.img"
+        ;;
+    esac
   fi
 done
 
-echo "[3/4] Menyusun super-slim.img dengan lpmake..."
+# --- Gabungkan file_contexts dari image asli -----------------------------
+CONTEXTS="$WORK/file_contexts.merged"
+: > "$CONTEXTS"
+for ctx in \
+  "$WORK/stage/system_a/system/etc/selinux/plat_file_contexts" \
+  "$WORK/stage/system_ext_a/etc/selinux/system_ext_file_contexts" \
+  "$WORK/stage/product_a/etc/selinux/product_file_contexts" \
+  "$WORK/stage/vendor_a/etc/selinux/vendor_file_contexts" \
+  "$WORK/stage/odm_a/etc/selinux/odm_file_contexts"
+do
+  [ -f "$ctx" ] && cat "$ctx" >> "$CONTEXTS"
+done
+# Label untuk berkas native bridge yang mungkin ditambahkan.
+cat >> "$CONTEXTS" <<'EOF'
+/system/lib64/libndk_translation\.so u:object_r:system_lib_file:s0
+/system/lib64/libberberis_arm64\.so u:object_r:system_lib_file:s0
+/system/lib/libndk_translation\.so u:object_r:system_lib_file:s0
+/system/lib/libberberis_arm\.so u:object_r:system_lib_file:s0
+/system/lib64/arm64(/.*)? u:object_r:system_lib_file:s0
+/system/lib/arm(/.*)? u:object_r:system_lib_file:s0
+/system/etc/binfmt_misc(/.*)? u:object_r:system_file:s0
+/system/etc/ld\.config\.arm64\.txt u:object_r:system_file:s0
+/system/etc/ld\.config\.arm\.txt u:object_r:system_file:s0
+/system/etc/init/nativebridge\.rc u:object_r:system_file:s0
+EOF
+USE_CONTEXTS=0
+if [ -s "$CONTEXTS" ] && mkfs.erofs --help 2>&1 | grep -q -- '--file-contexts'; then
+  USE_CONTEXTS=1
+  echo "  file_contexts gabungan: $(wc -l < "$CONTEXTS") baris"
+else
+  echo "  [WARN] mkfs.erofs tanpa --file-contexts; label mengandalkan xattr cp"
+fi
+
+mount_point_for() {
+  case "$1" in
+    system_a) echo "/" ;;
+    system_b) echo "/system_other" ;;
+    vendor_a|vendor_b) echo "/vendor" ;;
+    product_a|product_b) echo "/product" ;;
+    system_ext_a|system_ext_b) echo "/system_ext" ;;
+    odm_a|odm_b) echo "/odm" ;;
+    vendor_dlkm_a|vendor_dlkm_b) echo "/vendor_dlkm" ;;
+    odm_dlkm_a|odm_dlkm_b) echo "/odm_dlkm" ;;
+    system_dlkm_a|system_dlkm_b) echo "/system_dlkm" ;;
+    *) echo "/" ;;
+  esac
+}
+
+# --- Native bridge: pasang ke stage system_a ------------------------------
+elf_machine() {
+  # Cetak e_machine (byte 18-19 little-endian) sebagai desimal, atau kosong.
+  od -An -tu1 -j 18 -N 2 "$1" 2>/dev/null | awk '{print $1 + $2 * 256}'
+}
+
+set_prop() {
+  # set_prop FILE KEY VALUE — ganti atau tambah, tanpa duplikat.
+  file="$1"; key="$2"; value="$3"
+  [ -f "$file" ] || return 0
+  tmp="$file.tmp.$$"
+  grep -v "^${key}=" "$file" > "$tmp" || true
+  echo "${key}=${value}" >> "$tmp"
+  cat "$tmp" > "$file"
+  rm -f "$tmp"
+}
+
+append_abilist() {
+  # append_abilist FILE KEY ABI — tambahkan ABI bila belum ada.
+  file="$1"; key="$2"; abi="$3"
+  [ -f "$file" ] || return 0
+  current="$(grep "^${key}=" "$file" | tail -n 1 | cut -d= -f2-)"
+  case ",$current," in
+    *",$abi,"*) return 0 ;;
+  esac
+  if [ -n "$current" ]; then
+    set_prop "$file" "$key" "$current,$abi"
+  else
+    set_prop "$file" "$key" "$abi"
+  fi
+}
+
+install_native_bridge() {
+  sysroot="$WORK/stage/system_a/system"
+  [ -d "$sysroot" ] || sysroot="$WORK/stage/system_a"
+  bridge_so=""
+  for cand in libndk_translation.so libberberis_arm64.so; do
+    if [ -f "$BRIDGE_DIR/system/lib64/$cand" ]; then
+      bridge_so="$cand"
+      break
+    fi
+  done
+  if [ -z "$bridge_so" ]; then
+    echo "[ERR] Bundle tidak berisi lib64/libndk_translation.so atau" >&2
+    echo "      lib64/libberberis_arm64.so" >&2
+    exit 1
+  fi
+  machine="$(elf_machine "$BRIDGE_DIR/system/lib64/$bridge_so")"
+  if [ "$machine" != "62" ]; then
+    echo "[ERR] $bridge_so bukan ELF x86_64 (e_machine=$machine)" >&2
+    exit 1
+  fi
+  has_arm64_guest=0
+  has_arm32_guest=0
+  [ -d "$BRIDGE_DIR/system/lib64/arm64" ] && has_arm64_guest=1
+  [ -d "$BRIDGE_DIR/system/lib/arm" ] && has_arm32_guest=1
+  if [ "$has_arm64_guest" -eq 0 ]; then
+    echo "[WARN] Bundle tanpa system/lib64/arm64 (guest libs ARM64);"
+    echo "       APK ARM kemungkinan gagal memuat libc guest."
+  fi
+  echo "  Native bridge: $bridge_so (guest arm64=$has_arm64_guest arm32=$has_arm32_guest)"
+  cp -a "$BRIDGE_DIR/system/." "$sysroot/"
+  # Mode yang benar terlepas dari mode di bundle.
+  find "$sysroot/lib64" "$sysroot/lib" -maxdepth 2 -type f -name '*.so' \
+    -exec chmod 0644 {} + 2>/dev/null || true
+  if [ -d "$sysroot/bin" ]; then
+    find "$sysroot/bin" -maxdepth 1 -type f \
+      \( -name 'arm64_*' -o -name 'arm_*' -o -name '*berberis*' \) \
+      -exec chmod 0755 {} + 2>/dev/null || true
+  fi
+  # Properti di build.prop (ro.* tidak bisa diubah dari init rc).
+  for propfile in "$sysroot/build.prop" "$sysroot/etc/build.prop"; do
+    [ -f "$propfile" ] || continue
+    set_prop "$propfile" ro.dalvik.vm.native.bridge "$bridge_so"
+    set_prop "$propfile" ro.enable.native.bridge.exec 1
+    set_prop "$propfile" ro.dalvik.vm.isa.arm64 x86_64
+    append_abilist "$propfile" ro.product.cpu.abilist64 arm64-v8a
+    append_abilist "$propfile" ro.product.cpu.abilist arm64-v8a
+    if [ "$has_arm32_guest" -eq 1 ]; then
+      set_prop "$propfile" ro.dalvik.vm.isa.arm x86
+      append_abilist "$propfile" ro.product.cpu.abilist32 armeabi-v7a
+      append_abilist "$propfile" ro.product.cpu.abilist32 armeabi
+      append_abilist "$propfile" ro.product.cpu.abilist armeabi-v7a
+      append_abilist "$propfile" ro.product.cpu.abilist armeabi
+    fi
+  done
+  # Init rc: persist prop + registrasi binfmt_misc hanya bila bundle
+  # menyediakan berkas register-nya (tidak mengarang interpreter).
+  mkdir -p "$sysroot/etc/init"
+  {
+    echo "# MiniDeX: native bridge ARM (bundle pengguna, lihat README)"
+    echo "on early-init"
+    echo "    mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc"
+    echo ""
+    echo "on boot"
+    echo "    setprop persist.sys.nativebridge 1"
+    if [ -d "$sysroot/etc/binfmt_misc" ]; then
+      echo ""
+      echo "on property:ro.enable.native.bridge.exec=1"
+      for reg in "$sysroot"/etc/binfmt_misc/*; do
+        [ -f "$reg" ] || continue
+        echo "    copy /system/etc/binfmt_misc/$(basename "$reg") /proc/sys/fs/binfmt_misc/register"
+      done
+    fi
+  } > "$sysroot/etc/init/nativebridge.rc"
+  chmod 0644 "$sysroot/etc/init/nativebridge.rc"
+}
+
+# --- Pass 2: strip + repack ----------------------------------------------
+echo "[3/5] Strip dan repack tiap partisi ke EROFS (lz4hc,12)..."
+for stage in "$WORK/stage"/*; do
+  [ -d "$stage" ] || continue
+  base="$(basename "$stage")"
+  [ -f "$OUT_DIR/slim_parts/${base}.img" ] && continue
+  strip_tree "$stage"
+  if [ "$base" = "system_a" ] && [ -n "$BRIDGE_DIR" ]; then
+    install_native_bridge
+  fi
+  out_img="$OUT_DIR/slim_parts/${base}.img"
+  if [ "$USE_CONTEXTS" -eq 1 ]; then
+    mkfs.erofs -zlz4hc,12 -T "$SOURCE_DATE_EPOCH" \
+      --mount-point="$(mount_point_for "$base")" \
+      --file-contexts="$CONTEXTS" \
+      "$out_img" "$stage"
+  else
+    mkfs.erofs -zlz4hc,12 -T "$SOURCE_DATE_EPOCH" "$out_img" "$stage"
+  fi
+  echo "  [OK] $base -> $(du -h "$out_img" | cut -f1)"
+done
+
+# --- Susun super RAW -------------------------------------------------------
+echo "[4/5] Menyusun super-slim.img RAW dengan lpmake..."
 TOTAL_BYTES=0
+PART_COUNT=0
 LP_ARGS=""
 for img in "$OUT_DIR/slim_parts"/*.img; do
   [ -f "$img" ] || continue
   name="$(basename "$img" .img)"
   sz="$(stat -c%s "$img")"
   TOTAL_BYTES=$((TOTAL_BYTES + sz))
+  PART_COUNT=$((PART_COUNT + 1))
   LP_ARGS="$LP_ARGS --partition ${name}:readonly:${sz}:main --image ${name}=${img}"
 done
+# Partisi *_b berukuran 0 tetap dicatat (A/B slotselect & OTA).
+for name in $ZERO_PARTS; do
+  LP_ARGS="$LP_ARGS --partition ${name}:readonly:0:main"
+done
 
-# Tambah overhead metadata 64 MiB dan bulatkan ke kelipatan 4 MiB
+# Device: isi + alignment 1 MiB per partisi + metadata (3 slot x 64 KiB
+# + geometry) dibulatkan ke 4 MiB. Grup maksimum = device - 4 MiB awal
+# (bukan sebesar device; itu melanggar ruang metadata).
 ALIGN=$((4 * 1024 * 1024))
-DEV_SIZE=$((((TOTAL_BYTES + 64 * 1024 * 1024) + ALIGN - 1) / ALIGN * ALIGN))
+NEED=$((TOTAL_BYTES + PART_COUNT * 1024 * 1024 + 8 * 1024 * 1024))
+DEV_SIZE=$(((NEED + ALIGN - 1) / ALIGN * ALIGN))
+GROUP_SIZE=$((DEV_SIZE - ALIGN))
 
 # shellcheck disable=SC2086
 lpmake \
   --metadata-size 65536 \
   --super-name super \
-  --metadata-slots 2 \
+  --metadata-slots 3 \
   --device super:"$DEV_SIZE" \
-  --group main:"$DEV_SIZE" \
-  --sparse \
+  --group main:"$GROUP_SIZE" \
   $LP_ARGS \
   --output "$OUT_DIR/super-slim.img"
 
-echo "[4/4] Selesai!"
+# Verifikasi: bukan sparse, metadata terbaca.
+magic="$(od -An -tx1 -N 4 "$OUT_DIR/super-slim.img" | tr -d ' \n')"
+if [ "$magic" = "3aff26ed" ]; then
+  echo "[ERR] Output masih Android sparse; seharusnya RAW" >&2
+  exit 1
+fi
+if command -v lpdump >/dev/null 2>&1; then
+  lpdump "$OUT_DIR/super-slim.img" > "$OUT_DIR/lpdump.txt"
+  echo "  lpdump OK -> $OUT_DIR/lpdump.txt"
+fi
+
+echo "[5/5] Selesai!"
 ls -lh "$SUPER_IMG" "$OUT_DIR/super-slim.img"
+echo "Catatan: super-slim.img adalah RAW (siap --block crosvm/QEMU)."
+echo "vbmeta lama tidak lagi cocok dengan hash partisi baru; boot butuh"
+echo "vbmeta dengan verity/verification dinonaktifkan (flags 3) atau"
+echo "androidboot.veritymode=disabled + verifiedbootstate=orange."

@@ -1,0 +1,186 @@
+name: Boot test super-slim (crosvm Linux + KVM)
+
+# Uji boot sungguhan di runner ubuntu (punya /dev/kvm): unduh crosvm
+# Linux dari release, artifact super-slim dari run Strip, kernel+ramdisk
+# Cuttlefish dari build yang sama, rakit disk GPT
+# (super/userdata/metadata/misc/vbmeta), boot dengan serial log.
+# Sukses hanya bila log memuat zygote/boot_completed; log selalu diunggah.
+
+on:
+  workflow_dispatch:
+    inputs:
+      strip_run_id:
+        description: "Run ID workflow Strip (artifact super-slim-android17)"
+        required: true
+      build_id:
+        description: "Build ID Cuttlefish di ci.android.com"
+        required: false
+        default: "17174557"
+      timeout_seconds:
+        description: "Batas waktu boot (detik)"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cek KVM
+        run: |
+          ls -l /dev/kvm
+          sudo chmod 666 /dev/kvm || true
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd gdisk e2fsprogs unzip curl \
+            libwayland-client0 libx11-6 libcap2 libfdt1 libssl3 \
+            libvirglrenderer1 libepoxy0 libdrm2 libgbm1 || \
+          sudo apt-get install -y -qq zstd gdisk e2fsprogs unzip curl
+
+      - name: Download crosvm Linux release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download v0.1.0-crosvm-linux64 \
+            --repo "${{ github.repository }}" \
+            --pattern 'crosvm-minidex-linux-x86_64.tar.gz' \
+            --pattern 'SHA256SUMS.txt'
+          sha256sum -c SHA256SUMS.txt
+          tar -xzf crosvm-minidex-linux-x86_64.tar.gz
+          chmod +x crosvm-linux-x86_64
+          file crosvm-linux-x86_64
+          ./crosvm-linux-x86_64 --help | head -20
+
+      - name: Download super-slim artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh run download "${{ inputs.strip_run_id }}" \
+            --repo "${{ github.repository }}" \
+            --name super-slim-android17 --dir ./artifact
+          ls -lh artifact/
+          zstd -d artifact/super-slim.img.zst -o super-slim.img
+          python3 - <<'PY'
+          with open('super-slim.img','rb') as f:
+              magic = f.read(4).hex()
+          print('super magic:', magic)
+          assert magic != '3aff26ed', 'super masih sparse, bukan RAW'
+          PY
+          ls -lh super-slim.img
+
+      - name: Download kernel/ramdisk/vbmeta Cuttlefish + otatools
+        run: |
+          BUILD_ID="${{ inputs.build_id || '17174557' }}"
+          BASE="https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_x86_64_only_phone-userdebug/latest/raw"
+          curl -fL -o cf.zip "$BASE/aosp_cf_x86_64_only_phone-img-${BUILD_ID}.zip"
+          mkdir -p cf
+          unzip -oq cf.zip boot.img init_boot.img vendor_boot.img vbmeta.img -d cf
+          rm -f cf.zip
+          curl -fL -o otatools.zip "$BASE/otatools.zip"
+          mkdir -p otatools
+          unzip -oq otatools.zip "bin/unpack_bootimg" "lib64/*" -d otatools
+          chmod +x otatools/bin/*
+          rm -f otatools.zip
+          ls -lh cf/
+
+      - name: Ekstrak kernel + initrd
+        run: |
+          export LD_LIBRARY_PATH="$PWD/otatools/lib64"
+          mkdir -p boot_out init_out vendor_out
+          ./otatools/bin/unpack_bootimg --boot_img cf/boot.img --out boot_out || true
+          ./otatools/bin/unpack_bootimg --boot_img cf/init_boot.img --out init_out || true
+          ./otatools/bin/unpack_bootimg --boot_img cf/vendor_boot.img --out vendor_out || true
+          ls -lhR boot_out init_out vendor_out
+          cp boot_out/kernel ./kernel
+          # initrd = generic ramdisk + vendor ramdisk (frame lz4 berurutan)
+          cat init_out/ramdisk vendor_out/vendor_ramdisk > ./initrd.img
+          ls -lh kernel initrd.img
+          file kernel initrd.img || true
+
+      - name: Rakit disk GPT (super/userdata/metadata/misc/vbmeta)
+        run: |
+          truncate -s 4G userdata.img
+          mkfs.ext4 -q -L userdata userdata.img
+          truncate -s 64M metadata.img
+          mkfs.ext4 -q -L metadata metadata.img
+          truncate -s 1M misc.img
+          SUPER_MB=$(( ($(stat -c%s super-slim.img) + 1048575) / 1048576 ))
+          truncate -s $((SUPER_MB + 4224))M disk.img
+          sgdisk -Z disk.img
+          sgdisk \
+            -n 1:0:+${SUPER_MB}M -t 1:8300 -c 1:super \
+            -n 2:0:+4096M -t 2:8300 -c 2:userdata \
+            -n 3:0:+64M -t 3:8300 -c 3:metadata \
+            -n 4:0:+1M -t 4:8300 -c 4:misc \
+            -n 5:0:+1M -t 5:8300 -c 5:vbmeta_a \
+            -n 6:0:+1M -t 6:8300 -c 6:vbmeta_b \
+            disk.img
+          sgdisk -p disk.img
+          dd if=super-slim.img of=disk.img bs=1M seek=1 conv=notrunc status=none
+          # Offset partisi dari sgdisk (sektor 512)
+          python3 - <<'PY'
+          import subprocess, re
+          out = subprocess.check_output(['sgdisk','-p','disk.img'], text=True)
+          parts = {}
+          for line in out.splitlines():
+              m = re.match(r'\s*(\d+)\s+(\d+)\s+(\d+)\s+.*\s(super|userdata|metadata|misc|vbmeta_a|vbmeta_b)\s*$', line)
+              if m:
+                  parts[m.group(4)] = int(m.group(2))
+          print(parts)
+          with open('parts.env','w') as f:
+              for k,v in parts.items():
+                  f.write(f'{k.upper()}_SECTOR={v}\n')
+          PY
+          . ./parts.env
+          dd if=userdata.img of=disk.img bs=512 seek=$USERDATA_SECTOR conv=notrunc status=none
+          dd if=metadata.img of=disk.img bs=512 seek=$METADATA_SECTOR conv=notrunc status=none
+          dd if=misc.img of=disk.img bs=512 seek=$MISC_SECTOR conv=notrunc status=none
+          dd if=cf/vbmeta.img of=disk.img bs=512 seek=$VBMETA_A_SECTOR conv=notrunc status=none
+          dd if=cf/vbmeta.img of=disk.img bs=512 seek=$VBMETA_B_SECTOR conv=notrunc status=none
+          ls -lh disk.img
+
+      - name: Boot crosvm (serial log)
+        run: |
+          set +e
+          timeout "${{ inputs.timeout_seconds || '300' }}" ./crosvm-linux-x86_64 run \
+            --disable-sandbox \
+            --cpus 4 \
+            --mem 6144 \
+            --serial type=stdout,hardware=serial,num=1 \
+            --block path=disk.img \
+            --rng \
+            --gpu backend=2d,width=1280,height=720 \
+            --params "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.boot_devices=pci0000:00/0000:00:04.0/virtio0/block/vda reboot=t panic=-1" \
+            kernel --initrd initrd.img > boot.log 2>&1
+          echo "crosvm exit: $?" | tee -a boot.log
+          tail -100 boot.log
+
+      - name: Nilai hasil boot
+        run: |
+          echo "== penanda boot =="
+          grep -nE 'init:|zygote|boot_completed|Boot completed|SystemServer|surfaceflinger|avc: denied|Kernel panic|reboot: Restarting' boot.log | head -60 || true
+          if grep -qE 'boot_completed|Boot completed' boot.log; then
+            echo "HASIL: BOOT_COMPLETED tercapai"
+          elif grep -qiE 'zygote64|SystemServer' boot.log; then
+            echo "HASIL: zygote/system_server jalan, boot_completed belum"
+            exit 1
+          else
+            echo "HASIL: Android belum mencapai zygote"
+            exit 1
+          fi
+
+      - name: Upload boot log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-log
+          path: boot.log
+          if-no-files-found: warn

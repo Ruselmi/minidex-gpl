@@ -8,9 +8,18 @@ on:
         required: false
         default: "17174557"
       strip_webview:
-        description: "Hapus product/app/webview (204 MB) untuk target ~500 MB"
+        description: "Hapus product/app/webview (~204 MB). Aplikasi WebView akan gagal."
         required: false
-        default: "true"
+        type: boolean
+        default: false
+      native_bridge_url:
+        description: "URL bundle native bridge ARM (.tar.gz/.zip, layout system/). Kosong = tanpa translasi."
+        required: false
+        default: ""
+      native_bridge_sha256:
+        description: "SHA-256 bundle native bridge (wajib bila URL diisi)"
+        required: false
+        default: ""
 
 jobs:
   strip:
@@ -19,6 +28,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Lint shell script
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck -s sh scripts/strip-android-image.sh
+          sh -n scripts/strip-android-image.sh
+
       - name: Free disk space on runner
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
@@ -26,54 +42,107 @@ jobs:
 
       - name: Install image tools
         run: |
-          sudo apt-get update
           sudo apt-get install -y erofs-utils android-sdk-libsparse-utils curl unzip zstd
+          mkfs.erofs --help 2>&1 | grep -E 'file-contexts|mount-point' || \
+            echo "WARN: mkfs.erofs tanpa --file-contexts/--mount-point"
 
-      - name: Install lpunpack & lpmake from otatools.zip
+      - name: Install lpunpack/lpmake/lpdump from otatools.zip
         run: |
           BUILD_ID="${{ inputs.build_id || '17174557' }}"
           OTA_URL="https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_x86_64_only_phone-userdebug/latest/raw/otatools.zip"
           mkdir -p ./otatools
           curl -fL -o otatools.zip "$OTA_URL"
-          unzip -oq otatools.zip "bin/lpunpack" "bin/lpmake" "bin/simg2img" "lib64/*" -d ./otatools
+          unzip -oq otatools.zip "bin/lpunpack" "bin/lpmake" "bin/lpdump" "bin/simg2img" "lib64/*" -d ./otatools
           chmod +x ./otatools/bin/*
           rm -f otatools.zip
           ls -lh ./otatools/bin/
-          which mkfs.erofs
 
-      - name: Download & unsparse Cuttlefish super.img
+      - name: Download & unsparse Cuttlefish super.img, cek vbmeta
         run: |
           BUILD_ID="${{ inputs.build_id || '17174557' }}"
           URL="https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_x86_64_only_phone-userdebug/latest/raw/aosp_cf_x86_64_only_phone-img-${BUILD_ID}.zip"
           mkdir -p ./in
           curl -fL -o cf.zip "$URL"
-          unzip -oq cf.zip super.img -d ./in
+          unzip -oq cf.zip super.img vbmeta.img -d ./in || unzip -oq cf.zip super.img -d ./in
           rm -f cf.zip
-          if [ -x ./otatools/bin/simg2img ]; then
-            LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/simg2img ./in/super.img ./in/super.raw.img || cp ./in/super.img ./in/super.raw.img
-          else
-            simg2img ./in/super.img ./in/super.raw.img || cp ./in/super.img ./in/super.raw.img
-          fi
+          LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/simg2img ./in/super.img ./in/super.raw.img
           rm -f ./in/super.img
-          ls -lh ./in/super.raw.img
+          ls -lh ./in/
+          if [ -f ./in/vbmeta.img ]; then
+            python3 - <<'PY'
+          import struct
+          with open('in/vbmeta.img','rb') as f:
+              h = f.read(256)
+          assert h[:4] == b'AVB0', 'bukan vbmeta'
+          flags, = struct.unpack('>I', h[120:124])
+          print(f'vbmeta flags={flags} '
+                f'(verity_disabled={bool(flags & 1)}, '
+                f'verification_disabled={bool(flags & 2)})')
+          if flags & 3 != 3:
+              print('WARN: vbmeta menegakkan verity/verification; hash partisi '
+                    'hasil strip tidak akan cocok. Boot butuh vbmeta flags 3 '
+                    'atau androidboot.veritymode=disabled.')
+          PY
+          fi
+
+      - name: Download native bridge bundle (opsional, dari pengguna)
+        if: inputs.native_bridge_url != ''
+        run: |
+          if [ -z "${{ inputs.native_bridge_sha256 }}" ]; then
+            echo "native_bridge_sha256 wajib diisi bila URL diberikan" >&2
+            exit 1
+          fi
+          curl -fL -o native-bridge-bundle "${{ inputs.native_bridge_url }}"
+          echo "${{ inputs.native_bridge_sha256 }}  native-bridge-bundle" | sha256sum -c -
 
       - name: Run strip-android-image.sh
         run: |
           chmod +x scripts/strip-android-image.sh
-          STRIP_WV=1
-          if [ "${{ inputs.strip_webview || 'true' }}" = "false" ]; then
-            STRIP_WV=0
+          STRIP_WV=0
+          if [ "${{ inputs.strip_webview }}" = "true" ]; then
+            STRIP_WV=1
           fi
-          sudo env "PATH=$PWD/otatools/bin:$PATH" "LD_LIBRARY_PATH=$PWD/otatools/lib64" "STRIP_WEBVIEW=$STRIP_WV" ./scripts/strip-android-image.sh ./in/super.raw.img ./out
+          BUNDLE=""
+          if [ -f native-bridge-bundle ]; then
+            # Ekstensi menentukan cara ekstrak di script.
+            case "${{ inputs.native_bridge_url }}" in
+              *.zip) mv native-bridge-bundle native-bridge-bundle.zip; BUNDLE="$PWD/native-bridge-bundle.zip" ;;
+              *.tar) mv native-bridge-bundle native-bridge-bundle.tar; BUNDLE="$PWD/native-bridge-bundle.tar" ;;
+              *)     mv native-bridge-bundle native-bridge-bundle.tar.gz; BUNDLE="$PWD/native-bridge-bundle.tar.gz" ;;
+            esac
+          fi
+          sudo env "PATH=$PWD/otatools/bin:$PATH" \
+            "LD_LIBRARY_PATH=$PWD/otatools/lib64" \
+            "STRIP_WEBVIEW=$STRIP_WV" \
+            "NATIVE_BRIDGE_BUNDLE=$BUNDLE" \
+            "NATIVE_BRIDGE_SHA256=${{ inputs.native_bridge_sha256 }}" \
+            ./scripts/strip-android-image.sh ./in/super.raw.img ./out
+
+      - name: Verify super-slim.img (RAW, metadata, partisi)
+        run: |
+          python3 - <<'PY'
+          with open('out/super-slim.img','rb') as f:
+              magic = f.read(4).hex()
+          print('magic awal:', magic)
+          assert magic != '3aff26ed', 'output masih Android sparse!'
+          print('OK: output RAW, bukan sparse')
+          PY
+          LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/lpdump ./out/super-slim.img | tee ./out/lpdump.txt
+          ls -lh ./out/super-slim.img
 
       - name: Compress super-slim.img with zstd -19
         run: |
           sudo zstd -19 -T0 --rm ./out/super-slim.img -o ./out/super-slim.img.zst
-          ls -lh ./out/super-slim.img.zst
+          cd out && sha256sum super-slim.img.zst > SHA256SUMS.txt && cat SHA256SUMS.txt
+          ls -lh ./super-slim.img.zst
 
-      - name: Upload super-slim.img.zst artifact
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: super-slim-android17
-          path: ./out/super-slim.img.zst
+          path: |
+            ./out/super-slim.img.zst
+            ./out/SHA256SUMS.txt
+            ./out/lpdump.txt
           compression-level: 0
+          if-no-files-found: error
