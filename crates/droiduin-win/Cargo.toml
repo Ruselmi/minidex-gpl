@@ -16,6 +16,7 @@ dex2class = { version = "0.4.8", path = "../dex2class" }
 jni = "0.21"
 libloading = "0.9"
 platform = { version = "0.4.8", path = "../platform" }
+png = "0.18"
 prefix = { version = "0.4.8", path = "../prefix" }
 settings = { version = "0.4.8", path = "../settings" }
 win32-host = { version = "0.4.8", path = "../win32-host" }

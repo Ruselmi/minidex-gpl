@@ -431,16 +431,55 @@ extern "system" fn native_get_size_configurations(
 }
 
 extern "system" fn native_decode_image(
-    _env: JNIEnv<'_>,
+    mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    _ptr: jlong,
-    _cookie: jint,
-    _file_name: JString<'_>,
-    _req_w: jint,
-    _req_h: jint,
-    _out_size: JIntArray<'_>,
+    ptr: jlong,
+    cookie: jint,
+    file_name: JString<'_>,
+    _in_density: jint,
+    _target_density: jint,
+    out_size: JIntArray<'_>,
 ) -> jlong {
-    0
+    if ptr == 0 || file_name.is_null() {
+        return 0;
+    }
+    let Ok(name) = env.get_string(&file_name).map(String::from) else {
+        return 0;
+    };
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    let idx = if cookie > 0 { (cookie - 1) as usize } else { 0 };
+    let Some(apk_path) = assets.apk_paths.get(idx).filter(|p| !p.is_empty()) else {
+        return 0;
+    };
+    let Ok(file) = File::open(apk_path) else {
+        return 0;
+    };
+    let Ok(mut zip) = ZipArchive::new(file) else {
+        return 0;
+    };
+    let Ok(mut entry) = zip.by_name(&name) else {
+        return 0;
+    };
+    let mut bytes = Vec::with_capacity(entry.size() as usize);
+    if entry.read_to_end(&mut bytes).is_err() {
+        return 0;
+    }
+    let Some(bmp) = crate::bitmap_jni::decode_png(&bytes) else {
+        return 0;
+    };
+    if !out_size.is_null() {
+        let chunk_len = bmp.nine_patch.as_ref().map(|c| c.len() as jint).unwrap_or(0);
+        let row = [
+            bmp.width as jint,
+            bmp.height as jint,
+            jint::from(bmp.opaque()),
+            chunk_len,
+            0,
+            bmp.config,
+        ];
+        write_value_row(&env, &out_size, &row);
+    }
+    bmp.into_handle()
 }
 
 fn with_tables<R>(

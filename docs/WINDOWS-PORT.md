@@ -369,7 +369,29 @@ jalur Linux:
     attach(com.aster.music.MainActivity): ATTACHED OK
   W/RemoteBroadcasts: Receiver for com.aster.music.action.TOGGLE_PLAYBACK not visible outside this process
   W/RemoteBroadcasts: Receiver for com.rushtune.MUSIC_ALARM not visible outside this process
-  ## Tahap 5j — selesai di branch ini (`^attr-private` + `AppContainer` spawn + `DisplayList` text/oval/path)
+  ## Tahap 5k — selesai di branch ini (`bitmap_jni.rs` PNG + 9-patch `npTc` + `AssetManager.nativeDecodeImage`)
+
+1. **`crates/droiduin-win/Cargo.toml`**: tambah dependensi `png = "0.18"` (sudah
+   ada di `Cargo.lock`, tanpa unduhan jaringan).
+2. **`crates/droiduin-win/src/bitmap_jni.rs`**:
+   - Parser & serializer chunk `npTc` 9-patch murni Rust (`find_nine_patch`).
+   - Decoder PNG ke `RGBA8888` (`decode_png`).
+   - Registrasi 19/19 native method `android/graphics/Bitmap` (`nCreate`, `nFree`,
+     `nRetain`, `nReconfigure`, `nCopy`, `nGetPixel`/`nSetPixel`,
+     `nGetPixels`/`nSetPixels`, `nErase`, `nNinePatchChunk`,
+     `nCopyPixelsTo`/`nCopyPixelsFrom`, `nReadDirect`/`nWriteDirect`, dll).
+3. **`crates/droiduin-win/src/resources.rs`**:
+   - `AssetManager.nativeDecodeImage` membuka PNG dari APK via `zip::ZipArchive`,
+     decode via `bitmap_jni::decode_png()`, mengisi `outInfo[6]`, dan
+     mengembalikan handle `WinBitmap`.
+4. **Verifikasi akhir:**
+   - `cargo test` 8 crate: **`368 passed, 0 failed, 3 ignored`**.
+   - Bundel portabel: `target/dist/droiduin-windows-x86_64.zip` (**`74.76 MB`**).
+   - Catatan berikutnya: `NinePatchDrawable.inflate` memanggil
+     `BitmapFactory.decodeResource` (lewat `AssetManager.nativeOpenAsset` /
+     `BitmapFactory`), yang akan menjadi hook JNI berikutnya.
+
+## Tahap 5j — selesai di branch ini (`^attr-private` + `AppContainer` spawn + `DisplayList` text/oval/path)
 
 1. **`crates/droiduin-win/src/resources.rs`**:
    - Tambah fallback `private_attr()` (`package:^attr-private/entry`) pada

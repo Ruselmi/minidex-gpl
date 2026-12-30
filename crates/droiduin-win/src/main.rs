@@ -6,6 +6,7 @@
 //! - `inspect <apk>`: parse `AndroidManifest.xml`, verify APK signature, list DEX & `.so` ABIs.
 //! - `translate <apk> [--out <jar>]`: translate all `classes*.dex` into a JVM `.jar`.
 
+mod bitmap_jni;
 mod display_jni;
 mod elf_loader;
 mod graphics_jni;
@@ -1110,6 +1111,7 @@ fn register_native_loader(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error
     packages_jni::register(env).map_err(|e| format!("packages_jni::register: {e} ({})", java_exc_summary(env)))?;
     display_jni::register(env).map_err(|e| format!("display_jni::register: {e} ({})", java_exc_summary(env)))?;
     graphics_jni::register(env).map_err(|e| format!("graphics_jni::register: {e} ({})", java_exc_summary(env)))?;
+    bitmap_jni::register(env).map_err(|e| format!("bitmap_jni::register: {e} ({})", java_exc_summary(env)))?;
     Ok(())
 }
 
@@ -1331,7 +1333,7 @@ fn cmd_run_jvm(
     let targets: Vec<String> = manifest.launchers.iter().take(2).cloned().collect();
     if fw_jar.is_some() {
         register_native_loader(&mut env)?;
-        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, BinderTransport, AssetManager, XmlBlock, InstalledPackages, Bridge, DisplayList)");
+        println!("[run-jvm] registered Windows JNI hooks (NativeLoader, ClassJar, MessageQueue, BinderTransport, AssetManager, XmlBlock, InstalledPackages, Bridge, DisplayList, Bitmap)");
         let prefix_data_dir = pfx.root.join("data");
         let _ = fs::create_dir_all(&prefix_data_dir);
         let pfx_data_j = env.new_string(prefix_data_dir.display().to_string())?;
