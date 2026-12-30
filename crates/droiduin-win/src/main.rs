@@ -1284,6 +1284,30 @@ fn cmd_run_jvm(
                         let _ = fs::create_dir_all(&data_dir);
                         let pkg_j = env.new_string(pkg)?;
                         let apk_j = env.new_string(apk_path.display().to_string())?;
+                        let fw_res_path = pfx.system_framework().join("framework-res.apk");
+                        let fw_res_obj: JObject<'_> = if fw_res_path.is_file() {
+                            env.new_string(fw_res_path.display().to_string())?.into()
+                        } else {
+                            JObject::null()
+                        };
+                        let metrics = env.new_object("android/util/DisplayMetrics", "()V", &[])?;
+                        let _ = env.set_field(&metrics, "widthPixels", "I", JValue::Int(405));
+                        let _ = env.set_field(&metrics, "heightPixels", "I", JValue::Int(720));
+                        let _ = env.set_field(&metrics, "density", "F", JValue::Float(1.25));
+                        let _ = env.set_field(&metrics, "densityDpi", "I", JValue::Int(200));
+                        let _ = env.set_field(&metrics, "scaledDensity", "F", JValue::Float(1.25));
+                        let _ = env.set_field(&metrics, "xdpi", "F", JValue::Float(200.0));
+                        let _ = env.set_field(&metrics, "ydpi", "F", JValue::Float(200.0));
+                        let shared_res = env.new_object(
+                            "droiduin/app/ContextImpl$SharedResources",
+                            "(Ljava/lang/String;Ljava/lang/String;Landroid/util/DisplayMetrics;)V",
+                            &[
+                                JValue::Object(&JObject::from(apk_j)),
+                                JValue::Object(&fw_res_obj),
+                                JValue::Object(&metrics),
+                            ],
+                        )?;
+                        let apk_j2 = env.new_string(apk_path.display().to_string())?;
                         let data_j = env.new_string(data_dir.display().to_string())?;
                         let data_file = env.new_object(
                             "java/io/File",
@@ -1295,11 +1319,11 @@ fn cmd_run_jvm(
                             "(Ljava/lang/String;Ljava/lang/String;Ljava/io/File;Ljava/lang/ClassLoader;Landroid/os/Looper;Ldroiduin/app/ContextImpl$SharedResources;)V",
                             &[
                                 JValue::Object(&JObject::from(pkg_j)),
-                                JValue::Object(&JObject::from(apk_j)),
+                                JValue::Object(&JObject::from(apk_j2)),
                                 JValue::Object(&data_file),
                                 JValue::Object(&app_loader),
                                 JValue::Object(looper),
-                                JValue::Object(&JObject::null()),
+                                JValue::Object(&shared_res),
                             ],
                         );
                         match ctx_res {

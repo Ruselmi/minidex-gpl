@@ -248,6 +248,19 @@ jalur Linux:
   ```
 - **Hook berikutnya (Tahap 5d):** instansiasi `ContextImpl$SharedResources` (dengan `framework-res.apk` + APK RushTune) agar `Activity.attach(...)` lulus penuh dan `MainActivity.onCreate(null)` benar-benar dieksekusi.
 
+## Tahap 5d — selesai di branch ini (`DisplayMetrics` + `SharedResources`)
+
+- **`crates/droiduin-win/src/main.rs`**:
+  - Membangun `android/util/DisplayMetrics` (`405×720`, `density=1.25`, `densityDpi=200`)
+    dan `droiduin/app/ContextImpl$SharedResources` lalu meneruskannya ke `ContextImpl`.
+  - Otomatis memakai `%LOCALAPPDATA%\Droiduin\system\framework\framework-res.apk`
+    jika tersedia.
+- **Hasil uji nyata (`droiduin-win run-jvm ... --lib-dir D:\cargo\target\release`):**
+  ```text
+  attach(com.aster.music.MainActivity): NEXT HOOK (java.lang.IllegalStateException: no framework-res.apk: droiduin.framework_res is not set)
+  ```
+- **Asset berikutnya:** build & release `framework-res.apk` lewat GitHub Actions (`framework/res/build.sh`) ke Release `v0.4.8-droiduin-framework`, lalu unduh ke `%LOCALAPPDATA%\Droiduin\system\framework\framework-res.apk`.
+
 ## Tahap berikutnya (urutan kerja)
 
 1. **Lapisan `platform`** di crate utama: pisahkan IPC (named pipe),
