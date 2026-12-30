@@ -22,8 +22,11 @@
 //! The ABI properties follow ARM translation ([`init`]'s `arm`): this device's ABI alone
 //! without it, and with it usable `x86_64,arm64-v8a` ([`WITH_ARM`]), x86_64 first, as an x86
 //! Android device with a native bridge lists them: stores then deliver x86_64 builds where an
-//! app has them. They are the same in every process, as on Android: a process whose app runs
-//! through the arm64 bridge differs only in `Build.CPU_ABI` and `os.arch`, which the
+//! app has them. An app whose native code all runs through the arm64 bridge is told
+//! `arm64-v8a` alone ([`Device::arm_only`]), unlike on Android, where the lists are the same
+//! in every process: apps built for ARM only turn their native code off when the list names
+//! an x86 ABI (TikTok's Cronet, without which its feed stays empty). `ro.product.cpu.abi`
+//! stays the device's; `Build.CPU_ABI` and `os.arch` are ARM's in such a process, which the
 //! framework sets as ART's native bridge does (`droiduin.app_abi`, `crate::run`).
 
 use std::{
@@ -70,13 +73,15 @@ pub(crate) struct Device {
     profile: Option<&'static Profile>,
     /// Whether ARM translation is usable (`crate::arm64_bridge::installed`).
     arm: bool,
+    /// Whether the app's native code all runs through the bridge ([`Device::arm_only`]).
+    arm_only: bool,
 }
 
 /// This process's device ([`init`]).
 static DEVICE: OnceLock<Device> = OnceLock::new();
 
 /// `ro.product.cpu.abilist` and `abilist64` with ARM translation usable (the bridge exists for
-/// x86_64 hosts only).
+/// x86_64 hosts only), but for an app it runs whole ([`Device::arm_only`]).
 const WITH_ARM: &str = "x86_64,arm64-v8a";
 
 /// The app's VM, which [`from_vm`] asks.
@@ -163,10 +168,11 @@ const PARTITIONS: &[&str] = &[
     "bootimage",
 ];
 
-/// Fixes the identity for this process, and whether ARM translation is usable (`arm`:
-/// `crate::arm64_bridge::installed`); later calls keep the first.
-pub(crate) fn init(identity: Identity, arm: bool) {
-    let _ = DEVICE.set(Device::new(identity, arm));
+/// Fixes the identity for this process, whether ARM translation is usable (`arm`:
+/// `crate::arm64_bridge::installed`), and whether it runs all the app's native code
+/// (`arm_only`: `crate::arm64_bridge::ForApp::whole`); later calls keep the first.
+pub(crate) fn init(identity: Identity, arm: bool, arm_only: bool) {
+    let _ = DEVICE.set(Device::new(identity, arm).arm_only(arm_only));
     if let Some(p) = identity.profile() {
         eprintln!("I/droiduin: device identity: {} ({})", p.name, p.id);
     }
@@ -196,14 +202,29 @@ impl Device {
         Device {
             profile: identity.profile(),
             arm,
+            arm_only: false,
+        }
+    }
+
+    /// This device as an app sees it whose native code all runs through the arm64 bridge
+    /// (`whole`: `crate::arm64_bridge::ForApp::whole`): its ABI lists are `arm64-v8a` alone.
+    pub(crate) fn arm_only(self, whole: bool) -> Device {
+        Device {
+            arm_only: whole,
+            ..self
         }
     }
 
     /// The value of system property `name`, never one of [`FROM_VM`].
     fn property(self, name: &str) -> Option<&'static str> {
         let name = plain(name).unwrap_or(name);
-        if self.arm && matches!(name, "ro.product.cpu.abilist" | "ro.product.cpu.abilist64") {
-            return Some(WITH_ARM);
+        if matches!(name, "ro.product.cpu.abilist" | "ro.product.cpu.abilist64") {
+            if self.arm_only {
+                return Some(crate::arm64_bridge::ABI);
+            }
+            if self.arm {
+                return Some(WITH_ARM);
+            }
         }
         self.profile
             .and_then(|p| p.property(name))
@@ -477,6 +498,26 @@ mod tests {
         assert_eq!(get(own, "ro.hardware.egl"), None);
         for name in FROM_VM {
             assert_eq!(get(own, name), None, "{name}");
+        }
+    }
+
+    /// The ABI lists: the host's ABI alone without ARM translation, both with it, and
+    /// `arm64-v8a` alone for an app that runs through it whole.
+    #[test]
+    fn abi_lists() {
+        let own = |arm| Device::new(Identity::Droiduin, arm);
+        for (device, list) in [
+            (own(false), ABI),
+            (own(true), WITH_ARM),
+            (own(true).arm_only(false), WITH_ARM),
+            (own(true).arm_only(true), "arm64-v8a"),
+        ] {
+            let all = device.properties();
+            let get = |k: &str| all.iter().find(|(n, _)| n == k).map(|&(_, v)| v);
+            assert_eq!(get("ro.product.cpu.abilist"), Some(list));
+            assert_eq!(get("ro.product.cpu.abilist64"), Some(list));
+            assert_eq!(get("ro.product.cpu.abilist32"), None);
+            assert_eq!(get("ro.product.cpu.abi"), Some(ABI));
         }
     }
 

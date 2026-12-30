@@ -20,7 +20,7 @@ public class Build {
     public static final String BOOTLOADER = getString("ro.bootloader", UNKNOWN);
     public static final String BRAND = getString("ro.product.brand", "droiduin");
     // As ART's native bridge resets them for an app it runs (the launcher's droiduin.app_abi,
-    // when the arm64 bridge runs all this app's native code); the ABI lists stay the device's.
+    // when the arm64 bridge runs all this app's native code).
     @Deprecated public static final String CPU_ABI = System.getProperty("droiduin.app_abi",
             getString("ro.product.cpu.abi", "x86_64"));
     @Deprecated public static final String CPU_ABI2 =
@@ -43,7 +43,7 @@ public class Build {
     public static final String SOC_MODEL = getString("ro.soc.model", UNKNOWN);
     public static final String[] SUPPORTED_32_BIT_ABIS = {};
     // As AOSP: from the ABI list properties (the host's, then arm64-v8a when ARM translation
-    // is usable).
+    // is usable; arm64-v8a alone when it runs all this app's native code).
     public static final String[] SUPPORTED_64_BIT_ABIS = getStringList("ro.product.cpu.abilist64", "x86_64");
     public static final String[] SUPPORTED_ABIS = getStringList("ro.product.cpu.abilist", "x86_64");
     public static final String TAGS = getString("ro.build.tags", "release-keys");
