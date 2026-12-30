@@ -33,8 +33,9 @@
 //! alone. How the run ended is recorded for the hub (`supervisor::finish`), with whether it
 //! kept a log (a run without one leaves an earlier run's log in place). A `--log` run
 //! also moves into a systemd scope of the app's own, unless the desktop already gave it one
-//! (`app_scope`), so the app is not charged to (or stopped with) whatever started it. A run
-//! without `--log` (from a terminal) stays in its caller's cgroup.
+//! (`app_scope`), so the app is not charged to (or stopped with) whatever started it. Every
+//! run's memory and tasks are capped, in that unit or, without `--log` (from a terminal), in
+//! a scope made for it (`sandbox::limits`).
 //!
 //! Full logs (`--verbose`, an inherited `DROIDUIN_VERBOSE=1`, or the hub's Full logs switches,
 //! for all apps or this one, read here so desktop entries need no flag: `app_log::full_for`)
@@ -391,6 +392,9 @@ pub fn run(args: &[String]) -> Result<()> {
     if let Some(scope) = scope {
         scope.finish();
     }
+    // In the cgroup it stays in: the processes it starts, and the app's cgroup namespace,
+    // take this one's.
+    sandbox::limits::apply(&manifest.package);
     // In the app's scope, before anything of the app starts (`app_log`).
     if let Some(file) = log_file {
         crate::app_log::start(file, verbose());

@@ -87,6 +87,9 @@
 //! Android's storage paths (`/storage/emulated/0`, `/sdcard`); `/data/media` is closed, as
 //! on Android 11 and later.
 //!
+//! Before any of this, with the sandbox or without, the run's memory and number of tasks are
+//! capped, by the cgroup it is in ([`limits`]).
+//!
 //! The sandbox fails closed: when it can't be set up (no unprivileged user namespaces, a
 //! kernel that can't hide the host's network interfaces, any step of building the view), an
 //! app without Full access is not started ([`refusal`]: `run` exits with that error and
@@ -102,6 +105,7 @@ mod enter;
 mod exposed;
 mod host;
 mod identity;
+pub(crate) mod limits;
 mod mounts;
 pub(crate) mod net;
 pub(crate) mod paths;
