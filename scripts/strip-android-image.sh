@@ -625,13 +625,21 @@ for stage in "$WORK/stage"/*; do
     install_native_bridge
   fi
   out_img="$OUT_DIR/slim_parts/${base}.img"
+  # zstd-19 satu thread sangat lambat (run 52728991531 >18 menit belum
+  # selesai); pakai --workers bila mkfs.erofs mendukungnya.
+  WORKERS=""
+  if mkfs.erofs --help 2>&1 | grep -q -- '--workers'; then
+    WORKERS="--workers=$(nproc 2>/dev/null || echo 4)"
+  fi
   if [ "$USE_CONTEXTS" -eq 1 ]; then
-    mkfs.erofs -z"$EROFS_COMPRESS" -T "$SOURCE_DATE_EPOCH" \
+    # shellcheck disable=SC2086
+    mkfs.erofs -z"$EROFS_COMPRESS" $WORKERS -T "$SOURCE_DATE_EPOCH" \
       --mount-point="$(mount_point_for "$base")" \
       --file-contexts="$CONTEXTS" \
       "$out_img" "$stage"
   else
-    mkfs.erofs -z"$EROFS_COMPRESS" -T "$SOURCE_DATE_EPOCH" "$out_img" "$stage"
+    # shellcheck disable=SC2086
+    mkfs.erofs -z"$EROFS_COMPRESS" $WORKERS -T "$SOURCE_DATE_EPOCH" "$out_img" "$stage"
   fi
   echo "  [OK] $base -> $(du -h "$out_img" | cut -f1)"
 done
