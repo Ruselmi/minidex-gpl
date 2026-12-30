@@ -91,7 +91,8 @@ jobs:
           BASE="https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_x86_64_only_phone-userdebug/latest/raw"
           curl -fL -o cf.zip "$BASE/aosp_cf_x86_64_only_phone-img-${BUILD_ID}.zip"
           mkdir -p cf
-          unzip -oq cf.zip boot.img init_boot.img vendor_boot.img vbmeta.img -d cf
+          unzip -l cf.zip | head -40
+          unzip -oq cf.zip boot.img init_boot.img vendor_boot.img vbmeta.img vbmeta_system.img vbmeta_system_dlkm.img vbmeta_vendor_dlkm.img -d cf || unzip -oq cf.zip boot.img init_boot.img vendor_boot.img vbmeta.img -d cf
           rm -f cf.zip
           curl -fL -o otatools.zip "$BASE/otatools.zip"
           mkdir -p otatools
@@ -151,6 +152,12 @@ jobs:
             -n 10:0:+16M -t 10:8300 -c 10:init_boot_b \
             -n 11:0:+32M -t 11:8300 -c 11:vendor_boot_a \
             -n 12:0:+32M -t 12:8300 -c 12:vendor_boot_b \
+            -n 13:0:+1M -t 13:8300 -c 13:vbmeta_system_a \
+            -n 14:0:+1M -t 14:8300 -c 14:vbmeta_system_b \
+            -n 15:0:+1M -t 15:8300 -c 15:vbmeta_system_dlkm_a \
+            -n 16:0:+1M -t 16:8300 -c 16:vbmeta_system_dlkm_b \
+            -n 17:0:+1M -t 17:8300 -c 17:vbmeta_vendor_dlkm_a \
+            -n 18:0:+1M -t 18:8300 -c 18:vbmeta_vendor_dlkm_b \
             disk.img
           sgdisk -p disk.img
           python3 - <<'PY'
@@ -171,6 +178,17 @@ jobs:
           dd('misc.img', 'misc')
           for n in ('vbmeta_a','vbmeta_b'):
               dd('cf/vbmeta.img', n)
+          import os
+          for src, names in (('cf/vbmeta_system.img', ('vbmeta_system_a','vbmeta_system_b')),
+                             ('cf/vbmeta_system_dlkm.img', ('vbmeta_system_dlkm_a','vbmeta_system_dlkm_b')),
+                             ('cf/vbmeta_vendor_dlkm.img', ('vbmeta_vendor_dlkm_a','vbmeta_vendor_dlkm_b'))):
+              if os.path.exists(src):
+                  # flags=3 juga untuk chained vbmeta
+                  with open(src,'r+b') as f:
+                      import struct; f.seek(120); f.write(struct.pack('>I',3))
+                  for n in names: dd(src, n)
+              else:
+                  print('TIDAK ADA', src)
           dd('cf/boot.img', 'boot_a'); dd('cf/boot.img', 'boot_b')
           dd('cf/init_boot.img', 'init_boot_a'); dd('cf/init_boot.img', 'init_boot_b')
           dd('cf/vendor_boot.img', 'vendor_boot_a'); dd('cf/vendor_boot.img', 'vendor_boot_b')
