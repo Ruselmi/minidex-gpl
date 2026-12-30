@@ -28,9 +28,9 @@ minidex-gpl/
 ### Otomatis via GitHub Actions (disarankan)
 
 1. Buka tab **Actions** → **Strip Android 17 Image** → **Run workflow**.
-2. Unduh artifact `super-slim-android17-complete`
-   (`super-slim-complete.img.zst` + `SHA256SUMS.txt` + `lpdump.txt`).
-3. Dekompresi: `zstd -d super-slim-complete.img.zst` → image
+2. Unduh artifact `super-slim-android17-ultralight`
+   (`super-slim-ultralight.img.zst` + `SHA256SUMS.txt` + `lpdump.txt`).
+3. Dekompresi: `zstd -d super-slim-ultralight.img.zst` → image
    adalah image **RAW** (bukan Android sparse), siap dipakai sebagai
    block device crosvm/QEMU atau ditulis ke partisi `super`.
 
@@ -39,12 +39,24 @@ minidex-gpl/
 ```sh
 chmod +x scripts/strip-android-image.sh
 ./scripts/strip-android-image.sh /path/to/super.raw.img ./out
-# profil: PROFILE=complete (default) | PROFILE=minimal
+# profil: PROFILE=ultralight (default) | complete | minimal
 ```
 
 ### Profil
 
-- **`PROFILE=complete` (default)** — Android 17 x86_64 super minimal
+- **`PROFILE=ultralight` (default, keputusan 2026-12-30)** — Android 17
+  x86_64 ultra light: **WebView dihapus** (modul opsional belakangan),
+  aplikasi bawaan/font non-whitelist/OAT/media besar dibuang, EROFS
+  **zstd level 19**, dan HAL alternatif minimalis dijaga: kamera V4L2
+  (webcam/gambar uji), GNSS, Wi-Fi (virtio crosvm) + wpa_supplicant,
+  vibrator, sensor multihal, keymint/gatekeeper nonsecure, audio,
+  graphics composer ranchu, light/power/health/thermal. HAL berat
+  dibuang: Bluetooth, NFC, UWB, threadnetwork, IR, rild/telephony,
+  contexthub, secure element, identity, weaver, cas, dll (fragmen
+  VINTF + init rc-nya ikut dibersihkan). Target ±450–550 MB terukur
+  di artifact `.zst`; angka pasti dari workflow, bukan perkiraan.
+  Output: `super-slim-ultralight.img`.
+- **`PROFILE=complete`** — Android 17 x86_64 super minimal
   tapi lengkap: aplikasi bawaan UI dibuang, font whitelist, OAT
   dibuang, WebView dipertahankan, dan **seluruh HAL dijaga**: kamera
   emulasi + V4L2, Bluetooth, GNSS/GPS, Wi-Fi + wpa_supplicant, NFC,
@@ -157,4 +169,9 @@ Perbandingan jujur:
   artifact hasil strip GSI Google jangan dipublikasikan.
 
 Jalur utama tetap Cuttlefish sampai GSI terbukti boot
-(`boot_completed`) dan lebih kecil.
+(`boot_completed`) dan lebih kecil. URL unduhan GSI resmi Google
+berada di balik persetujuan lisensi di halaman rilis (SHA-256
+x86_64 non-GMS Android 17 QPR1 `CP3A.260905.010`:
+`81e37ae9e9280497c92fbda758b998a7dfab91ab9de000021622afa868a43b70`),
+jadi workflow tidak mengunduhnya otomatis; berikan `gsi_url` +
+`gsi_sha256` sendiri, atau pakai GSI build AOSP CI.

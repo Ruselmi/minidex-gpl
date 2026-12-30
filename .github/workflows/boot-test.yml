@@ -21,9 +21,10 @@ on:
         required: false
         type: choice
         options:
+          - ultralight
           - complete
           - minimal
-        default: complete
+        default: ultralight
       timeout_seconds:
         description: "Batas waktu boot (detik)"
         required: false

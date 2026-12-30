@@ -25,27 +25,42 @@ set -eu
 
 SUPER_IMG="${1:-super.img}"
 OUT_DIR="${2:-./out}"
-# PROFILE=complete (default, keputusan Rayhan): Android 17 x86_64 super
+# PROFILE=ultralight (default, keputusan Rayhan 2026-12-30): Android 17
+# x86_64 ultra light — WebView dihapus, HAL stub minimalis dijaga
+# (kamera V4L2, GNSS, Wi-Fi virtio, vibrator, sensor, keymint/
+# gatekeeper nonsecure, audio, composer), HAL berat (BT/NFC/UWB/
+# thread/IR/rild/contexthub/secure-element/dll) dibuang, EROFS zstd-19.
+# PROFILE=complete: Android 17 x86_64 super
 # minimal tapi lengkap — aplikasi bawaan/font/OAT tetap dirampingkan,
 # tetapi seluruh HAL dijaga (kamera emulasi+V4L2, Bluetooth, GNSS,
 # Wi-Fi+wpa_supplicant, NFC, UWB, vibrator, sensor/contexthub,
 # keymint/gatekeeper, audio, graphics composer, radio/telephony).
 # PROFILE=minimal: HAL hardware di atas ikut dibuang (paling kecil,
 # fitur kamera/BT/GPS/Wi-Fi/NFC tidak tersedia untuk aplikasi).
-PROFILE="${PROFILE:-complete}"
+PROFILE="${PROFILE:-ultralight}"
 case "$PROFILE" in
-  complete|minimal) ;;
-  *) echo "[ERR] PROFILE harus complete atau minimal" >&2; exit 1 ;;
+  ultralight|complete|minimal) ;;
+  *) echo "[ERR] PROFILE harus ultralight, complete, atau minimal" >&2; exit 1 ;;
 esac
 # WebView: dipertahankan di complete (banyak aplikasi membutuhkannya),
 # dibuang di minimal kecuali STRIP_WEBVIEW diatur eksplisit.
-if [ -z "${STRIP_WEBVIEW:-}" ]; then
+if [ "$PROFILE" = "ultralight" ]; then
+  # Keputusan Rayhan: WebView DIHAPUS di ultra light (modul opsional
+  # belakangan), tidak bisa ditimpa STRIP_WEBVIEW=0.
+  STRIP_WEBVIEW=1
+elif [ -z "${STRIP_WEBVIEW:-}" ]; then
   if [ "$PROFILE" = "complete" ]; then STRIP_WEBVIEW=0; else STRIP_WEBVIEW=1; fi
 fi
-if [ "$PROFILE" = "complete" ]; then
-  OUT_NAME="super-slim-complete.img"
-else
-  OUT_NAME="super-slim.img"
+case "$PROFILE" in
+  complete) OUT_NAME="super-slim-complete.img" ;;
+  ultralight) OUT_NAME="super-slim-ultralight.img" ;;
+  *) OUT_NAME="super-slim.img" ;;
+esac
+# Kompresi EROFS: ultralight zstd level 19 (paling kecil; kernel harus
+# mendukung CONFIG_EROFS_FS_ZIP_ZSTD, dibuktikan boot-test), profil lain
+# lz4hc,12 yang aman. Bisa ditimpa EROFS_COMPRESS=lz4hc,12 bila perlu.
+if [ -z "${EROFS_COMPRESS:-}" ]; then
+  if [ "$PROFILE" = "ultralight" ]; then EROFS_COMPRESS="zstd,19"; else EROFS_COMPRESS="lz4hc,12"; fi
 fi
 # SYSTEM_IMG_OVERRIDE: path system.img GSI x86_64 (RAW) untuk mengganti
 # system_a Cuttlefish; vendor/odm/dlkm/boot/vbmeta tetap dari Cuttlefish.
@@ -174,7 +189,7 @@ strip_tree() {
   #    Di complete seluruh HAL dijaga agar aplikasi yang butuh
   #    kamera/Bluetooth/GNSS/Wi-Fi/NFC/UWB/vibrator/sensor/keymint/
   #    gatekeeper/audio/composer/radio tidak gagal fitur.
-  if [ "$PROFILE" = "minimal" ]; then
+  if [ "$PROFILE" != "complete" ]; then
   #    Tetap simpan: light, ranchu composer, gatekeeper.nonsecure,
   #    keymint.rust_nonsecure, gralloc, vulkan.pastel, power, memtrack,
   #    thermal, boot, health, input.config, drm.clearkey, tethering.
@@ -211,6 +226,15 @@ strip_tree() {
     com.android.hardware.wifi.apex \
     com.google.cf.wifi.apex
   do
+    if [ "$PROFILE" = "ultralight" ]; then
+      # HAL stub minimalis yang DIJAGA: kamera V4L2 (webcam/gambar uji),
+      # GNSS (koordinat tetap dari emulasi), Wi-Fi (virtio crosvm),
+      # vibrator (no-op). Sensor multihal/keymint/gatekeeper nonsecure/
+      # audio/composer ranchu memang tidak ada di daftar buang ini.
+      case "$apex" in
+        *camera.provider.hal.v4l2*|*hardware.gnss*|*hardware.wifi*|*cf.wifi*|*wpa_supplicant*|*hardware.vibrator*) continue ;;
+      esac
+    fi
     rm -f "$ROOT/apex/$apex" "$ROOT/vendor/apex/$apex"
   done
 
@@ -219,7 +243,7 @@ strip_tree() {
   # 2b. Fragmen VINTF untuk HAL yang dibuang harus ikut dibuang,
   #     kalau tidak hwservicemanager/vintf check melihat HAL terdeklarasi
   #     tanpa implementasi. Hanya di vendor/odm, bukan system.
-  if [ "$PROFILE" = "minimal" ]; then
+  if [ "$PROFILE" != "complete" ]; then
   for vdir in "$ROOT/etc/vintf/manifest" "$ROOT/vendor/etc/vintf/manifest" \
               "$ROOT/odm/etc/vintf/manifest"; do
     [ -d "$vdir" ] || continue
@@ -229,6 +253,9 @@ strip_tree() {
                secure_element confirmationui cas tetheroffload \
                rebootescrow authsecret dumpstate npu.cf ir-service \
                wifi-service wifi.supplicant; do
+      if [ "$PROFILE" = "ultralight" ]; then
+        case "$pat" in gnss|camera.provider|vibrator|wifi-service|wifi.supplicant|wpa_supplicant) continue ;; esac
+      fi
       find "$vdir" -maxdepth 1 -type f -iname "*${pat}*.xml" -delete 2>/dev/null || true
     done
   done
@@ -238,7 +265,7 @@ strip_tree() {
   # 3. Init RC layanan hardware virtual (hanya minimal; complete menjaga
   #    sensor/face/fingerprint/GNSS/Bluetooth/NFC tetap hidup) yang memicu crash loop.
   #    Dibatasi ke vendor/odm etc/init supaya RC sistem tidak ikut terhapus.
-  if [ "$PROFILE" = "minimal" ]; then
+  if [ "$PROFILE" != "complete" ]; then
   for idir in "$ROOT/etc/init" "$ROOT/vendor/etc/init" "$ROOT/odm/etc/init"; do
     [ -d "$idir" ] || continue
     # Hanya proses bila ini partisi vendor/odm (punya build.prop vendor
@@ -261,6 +288,10 @@ strip_tree() {
       nfc \
       webrtc_operator
     do
+      if [ "$PROFILE" = "ultralight" ]; then
+        # Sensor diam + GNSS tetap hidup sebagai stub.
+        case "$pat" in android.hardware.sensors-service-multihal|gnss) continue ;; esac
+      fi
       find "$idir" -maxdepth 1 -type f -iname "*${pat}*.rc" -delete 2>/dev/null || true
     done
   done
@@ -271,7 +302,16 @@ strip_tree() {
   #    Peringatan: config_webview_packages.xml tetap menunjuk paket ini;
   #    aplikasi yang memakai WebView akan gagal. Default sekarang 0.
   if [ "$STRIP_WEBVIEW" = "1" ]; then
-    rm -rf "$ROOT/app/webview" "$ROOT/product/app/webview" "$ROOT/system/app/webview"
+    rm -rf "$ROOT/app/webview" "$ROOT/product/app/webview" "$ROOT/system/app/webview" \
+           "$ROOT/system_ext/app/webview" "$ROOT/product/priv-app/webview"
+    for pdir in "$ROOT/app" "$ROOT/priv-app" "$ROOT/product/app" \
+                "$ROOT/product/priv-app" "$ROOT/system/app" \
+                "$ROOT/system/priv-app" "$ROOT/system_ext/app" \
+                "$ROOT/system_ext/priv-app"; do
+      [ -d "$pdir" ] || continue
+      find "$pdir" -maxdepth 1 \( -iname '*webview*' -o -iname 'Trichrome*' \) \
+        -exec rm -rf {} + 2>/dev/null || true
+    done
   fi
 
   # 5. Whitelist font: simpan Roboto, emoji, simbol, mono, jam.
@@ -328,6 +368,25 @@ strip_tree() {
       done
       rm -rf "$rdir/priv-app/ImsServiceEntitlement" \
              "$rdir/priv-app/QualifiedNetworksService"
+    fi
+    if [ "$PROFILE" = "ultralight" ]; then
+      # Aplikasi bawaan non-inti (launcher+Settings+provider inti dijaga).
+      for xapp in 'Browser*' 'QuickSearchBox' 'Music' 'Email' 'DeskClock' \
+                  'Gallery*' 'PhotoPicker' 'PrintSpooler' 'WallpaperPicker*' \
+                  'NfcNci' 'Bluetooth' 'CellBroadcast*' 'Tag' 'SimAppDialog' \
+                  'CarrierDefaultApp'; do
+        # EmergencyInfo/ManagedProvisioning/provider inti TIDAK dibuang:
+        # membuangnya memicu crash loop system_server (lihat langkah 1).
+        for pdir in "$rdir/app" "$rdir/priv-app"; do
+          if [ -d "$pdir" ]; then
+            find "$pdir" -maxdepth 1 -name "$xapp" -exec rm -rf {} + 2>/dev/null || true
+          fi
+        done
+      done
+      rm -rf "$rdir/priv-app/ImsServiceEntitlement" \
+             "$rdir/priv-app/QualifiedNetworksService" \
+             "$rdir/media/audio/ringtones" "$rdir/media/audio/alarms" \
+             "$rdir/media/audio/notifications"
     fi
   done
 }
@@ -556,7 +615,7 @@ install_native_bridge() {
 }
 
 # --- Pass 2: strip + repack ----------------------------------------------
-echo "[3/5] Strip dan repack tiap partisi ke EROFS (lz4hc,12)..."
+echo "[3/5] Strip dan repack tiap partisi ke EROFS ($EROFS_COMPRESS)..."
 for stage in "$WORK/stage"/*; do
   [ -d "$stage" ] || continue
   base="$(basename "$stage")"
@@ -567,12 +626,12 @@ for stage in "$WORK/stage"/*; do
   fi
   out_img="$OUT_DIR/slim_parts/${base}.img"
   if [ "$USE_CONTEXTS" -eq 1 ]; then
-    mkfs.erofs -zlz4hc,12 -T "$SOURCE_DATE_EPOCH" \
+    mkfs.erofs -z"$EROFS_COMPRESS" -T "$SOURCE_DATE_EPOCH" \
       --mount-point="$(mount_point_for "$base")" \
       --file-contexts="$CONTEXTS" \
       "$out_img" "$stage"
   else
-    mkfs.erofs -zlz4hc,12 -T "$SOURCE_DATE_EPOCH" "$out_img" "$stage"
+    mkfs.erofs -z"$EROFS_COMPRESS" -T "$SOURCE_DATE_EPOCH" "$out_img" "$stage"
   fi
   echo "  [OK] $base -> $(du -h "$out_img" | cut -f1)"
 done

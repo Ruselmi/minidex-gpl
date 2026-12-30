@@ -8,13 +8,14 @@ on:
         required: false
         default: "17174557"
       profile:
-        description: "complete = HAL lengkap dijaga (kamera/BT/GNSS/Wi-Fi/NFC/UWB/sensor/keymint/audio/composer/telephony); minimal = HAL dibuang, paling kecil"
+        description: "ultralight = WebView hapus + HAL stub minimalis (default); complete = HAL lengkap; minimal = HAL dibuang"
         required: false
         type: choice
         options:
+          - ultralight
           - complete
           - minimal
-        default: complete
+        default: ultralight
       strip_webview:
         description: "Hapus webview (~204 MB). Kosong = ikut profil (complete: simpan, minimal: hapus)."
         required: false
@@ -172,7 +173,7 @@ jobs:
           sudo env "PATH=$PWD/otatools/bin:$PATH" \
             "SYSTEM_IMG_OVERRIDE=$GSI_SYS" \
             "LD_LIBRARY_PATH=$PWD/otatools/lib64" \
-            "PROFILE=${{ inputs.profile || 'complete' }}" \
+            "PROFILE=${{ inputs.profile || 'ultralight' }}" \
             "STRIP_WEBVIEW=$STRIP_WV" \
             "NATIVE_BRIDGE_BUNDLE=$BUNDLE" \
             "NATIVE_BRIDGE_SHA256=${{ inputs.native_bridge_sha256 }}" \
@@ -180,6 +181,7 @@ jobs:
 
       - name: Verify super-slim.img (RAW, metadata, partisi)
         run: |
+          sudo chown -R "$(id -u):$(id -g)" ./out
           python3 - <<'PY'
           import glob
           img = glob.glob('out/super-slim*.img')[0]
@@ -193,12 +195,12 @@ jobs:
           IMG=$(ls ./out/super-slim*.img)
           python3 scripts/lpdump.py "$IMG" | tee ./out/lpdump.txt
           ls -lh "$IMG"
-          echo "PROFILE=${{ inputs.profile || 'complete' }} IMAGE=$IMG SIZE=$(stat -c%s "$IMG")" >> "$GITHUB_STEP_SUMMARY"
+          echo "PROFILE=${{ inputs.profile || 'ultralight' }} IMAGE=$IMG SIZE=$(stat -c%s "$IMG")" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Compress image with zstd -19
         run: |
           IMG=$(ls ./out/super-slim*.img)
-          sudo zstd -19 -T0 --rm "$IMG" -o "$IMG.zst"
+          zstd -19 -T0 --rm "$IMG" -o "$IMG.zst"
           cd out && sha256sum super-slim*.img.zst > SHA256SUMS.txt && cat SHA256SUMS.txt
           ls -lh ./super-slim*.img.zst
           echo "ZST_SIZE=$(stat -c%s "$IMG.zst")" >> "$GITHUB_STEP_SUMMARY"
@@ -206,7 +208,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: super-slim-android17-${{ inputs.profile || 'complete' }}
+          name: super-slim-android17-${{ inputs.profile || 'ultralight' }}
           path: |
             ./out/super-slim*.img.zst
             ./out/SHA256SUMS.txt
