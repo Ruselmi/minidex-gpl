@@ -392,9 +392,9 @@ strip_tree() {
           fi
         done
       done
+      # TeleService DIJAGA: dibutuhkan system_server (langkah 1).
       rm -rf "$rdir/priv-app/ImsServiceEntitlement" \
              "$rdir/priv-app/QualifiedNetworksService" \
-             "$rdir/priv-app/TeleService" \
              "$rdir/media/audio/ringtones" "$rdir/media/audio/alarms" \
              "$rdir/media/audio/notifications"
       # APEX sistem non-inti (bukan bootclasspath inti; art/i18n/media/
@@ -406,20 +406,17 @@ strip_tree() {
       # APEX system_ext non-inti: VNDK lama, compos, biometrik virtual.
       for apex in com.android.vndk.v31.apex com.android.vndk.v32.apex \
                   com.android.vndk.v33.apex com.android.vndk.v34.apex \
-                  com.android.compos.apex \
                   com.android.hardware.biometrics.face.virtual.apex \
                   com.android.hardware.biometrics.fingerprint.virtual.apex; do
         rm -f "$ROOT/apex/$apex" "$ROOT/system/apex/$apex" "$rdir/apex/$apex"
       done
-      for apex in com.android.virt.apex com.android.bt.apex \
-                  com.android.cellbroadcast.apex com.android.adservices.apex \
-                  com.android.healthfitness.apex \
-                  com.android.ondevicepersonalization.apex \
-                  com.android.nfcservices.apex com.android.webapp.apex \
-                  com.android.apex.cts.shim.apex com.android.uwb.apex \
-                  com.android.threadnetwork.apex; do
-        rm -f "$ROOT/apex/$apex" "$ROOT/system/apex/$apex" "$rdir/apex/$apex"
-      done
+      # APEX sistem lain (virt/bt/cellbroadcast/adservices/
+      # healthfitness/ondevicepersonalization/nfcservices/webapp/
+      # uwb/threadnetwork/compos) TIDAK dibuang: jar framework-nya
+      # dirujuk static init SystemServiceRegistry; membuangnya ->
+      # NoClassDefFoundError saat preload zygote, zygote loop
+      # (bukti logcat run 52765785059). Pengecilan lewat isi APEX
+      # menyusul, bukan hapus APEX utuh.
     fi
   done
 }

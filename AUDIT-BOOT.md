@@ -51,3 +51,14 @@ Crash-loop HAL host lain di run yang sama: sensors multihal
 (/dev/hvc9), confirmationui (/dev/hvc8), light, oemlock, nfc,
 bt_hci, seriallogging -> di-stop via minidex-host-hal.rc.
 netd/media/audioserver restart mengikuti restart zygote.
+
+## Zygote loop berikutnya (run 52765785059)
+Setelah stdio_to_kmsg dibuang + HAL host di-stop (crash-loop HAL
+berhenti terbukti), zygote masih loop: preload
+android.app.SystemServiceRegistry ExceptionInInitializerError /
+NoClassDefFoundError boot class loader. Penyebab: ultralight
+membuang APEX sistem virt/bt/cellbroadcast/adservices/
+healthfitness/ondevicepersonalization/nfcservices/webapp/uwb/
+threadnetwork/compos yang jar framework-nya dirujuk
+SystemServiceRegistry. Diperbaiki: APEX itu dijaga lagi,
+TeleService juga dijaga.
