@@ -22,7 +22,7 @@ jobs:
             build-essential pkg-config libssl-dev libcap-dev libfdt-dev \
             libwayland-dev libx11-dev libxext-dev wayland-protocols \
             protobuf-compiler clang libclang-dev cmake ninja-build \
-            libvirglrenderer-dev libepoxy-dev libdrm-dev libgbm-dev
+            libepoxy-dev libdrm-dev libgbm-dev
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -33,12 +33,12 @@ jobs:
           cd crosvm
           git submodule update --init --depth 1
 
-      - name: Build trimmed Linux crosvm (KVM + X11/Wayland + virglrenderer)
+      - name: Build trimmed Linux crosvm (KVM + X11/Wayland + 2D GPU)
         working-directory: crosvm
         run: |
           cargo build --profile chromeos --bin crosvm \
             --no-default-features \
-            --features "x,gpu,virgl_renderer,net,balloon,pvclock,android-sparse,audio,default-no-sandbox"
+            --features "x,gpu,net,balloon,pvclock,android-sparse,audio,default-no-sandbox"
           strip target/chromeos/crosvm || true
           ls -lh target/chromeos/crosvm
           ./target/chromeos/crosvm --help >/dev/null
@@ -68,7 +68,7 @@ jobs:
             crosvm-minidex-linux-x86_64.tar.gz SHA256SUMS.txt \
             --repo "${{ github.repository }}" \
             --title "crosvm Linux x86_64 (KVM trimmed)" \
-            --notes "Trimmed Linux x86_64 ELF crosvm binary (KVM, X11/Wayland, virglrenderer, virtio-net, virtio-snd, balloon, pvclock, android-sparse)." \
+            --notes "Trimmed Linux x86_64 ELF crosvm binary (KVM, X11/Wayland, 2D virtio-gpu, virtio-net, virtio-snd, balloon, pvclock, android-sparse)." \
           || gh release upload v0.1.0-crosvm-linux64 \
             crosvm-minidex-linux-x86_64.tar.gz SHA256SUMS.txt \
             --repo "${{ github.repository }}" \
