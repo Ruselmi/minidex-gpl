@@ -24,6 +24,22 @@ on:
           - "true"
           - "false"
         default: ""
+      source:
+        description: "cuttlefish = system Cuttlefish; gsi = system GSI x86_64 non-GMS + vendor/boot Cuttlefish"
+        required: false
+        type: choice
+        options:
+          - cuttlefish
+          - gsi
+        default: cuttlefish
+      gsi_url:
+        description: "URL system.img GSI x86_64 non-GMS (zip berisi system.img atau .img langsung). Wajib bila source=gsi."
+        required: false
+        default: ""
+      gsi_sha256:
+        description: "SHA-256 berkas GSI (wajib bila source=gsi)"
+        required: false
+        default: ""
       native_bridge_url:
         description: "URL bundle native bridge ARM (.tar.gz/.zip, layout system/). Kosong = tanpa translasi."
         required: false
@@ -58,13 +74,13 @@ jobs:
           mkfs.erofs --help 2>&1 | grep -E 'file-contexts|mount-point' || \
             echo "WARN: mkfs.erofs tanpa --file-contexts/--mount-point"
 
-      - name: Install lpunpack/lpmake/lpdump from otatools.zip
+      - name: Install lpunpack/lpmake from otatools.zip
         run: |
           BUILD_ID="${{ inputs.build_id || '17174557' }}"
           OTA_URL="https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_x86_64_only_phone-userdebug/latest/raw/otatools.zip"
           mkdir -p ./otatools
           curl -fL -o otatools.zip "$OTA_URL"
-          unzip -oq otatools.zip "bin/lpunpack" "bin/lpmake" "bin/lpdump" "bin/simg2img" "lib64/*" -d ./otatools
+          unzip -oq otatools.zip "bin/lpunpack" "bin/lpmake" "bin/simg2img" "lib64/*" -d ./otatools
           chmod +x ./otatools/bin/*
           rm -f otatools.zip
           ls -lh ./otatools/bin/
@@ -107,6 +123,30 @@ jobs:
           curl -fL -o native-bridge-bundle "${{ inputs.native_bridge_url }}"
           echo "${{ inputs.native_bridge_sha256 }}  native-bridge-bundle" | sha256sum -c -
 
+      - name: Download GSI system image (bila source=gsi)
+        if: inputs.source == 'gsi'
+        run: |
+          if [ -z "${{ inputs.gsi_url }}" ] || [ -z "${{ inputs.gsi_sha256 }}" ]; then
+            echo "gsi_url dan gsi_sha256 wajib diisi untuk source=gsi" >&2
+            echo "GSI resmi: https://developer.android.com/about/versions/17/gsi-release-notes" >&2
+            echo "Perhatian lisensi: biner GSI Google hanya untuk pengujian" >&2
+            echo "aplikasi; jangan redistribusikan artifact hasil strip." >&2
+            exit 1
+          fi
+          curl -fL -o gsi-download "${{ inputs.gsi_url }}"
+          echo "${{ inputs.gsi_sha256 }}  gsi-download" | sha256sum -c -
+          mkdir -p gsi
+          if unzip -l gsi-download >/dev/null 2>&1; then
+            unzip -oq gsi-download -d gsi
+            SYS=$(find gsi -name system.img | head -n 1)
+          else
+            SYS=gsi-download
+          fi
+          test -n "$SYS"
+          # Unsparse bila perlu
+          LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/simg2img "$SYS" gsi-system.raw.img || cp "$SYS" gsi-system.raw.img
+          ls -lh gsi-system.raw.img
+
       - name: Run strip-android-image.sh
         run: |
           chmod +x scripts/strip-android-image.sh
@@ -125,7 +165,12 @@ jobs:
               *)     mv native-bridge-bundle native-bridge-bundle.tar.gz; BUNDLE="$PWD/native-bridge-bundle.tar.gz" ;;
             esac
           fi
+          GSI_SYS=""
+          if [ "${{ inputs.source }}" = "gsi" ]; then
+            GSI_SYS="$PWD/gsi-system.raw.img"
+          fi
           sudo env "PATH=$PWD/otatools/bin:$PATH" \
+            "SYSTEM_IMG_OVERRIDE=$GSI_SYS" \
             "LD_LIBRARY_PATH=$PWD/otatools/lib64" \
             "PROFILE=${{ inputs.profile || 'complete' }}" \
             "STRIP_WEBVIEW=$STRIP_WV" \
@@ -146,7 +191,7 @@ jobs:
           print('OK: output RAW, bukan sparse')
           PY
           IMG=$(ls ./out/super-slim*.img)
-          LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/lpdump "$IMG" | tee ./out/lpdump.txt
+          python3 scripts/lpdump.py "$IMG" | tee ./out/lpdump.txt
           ls -lh "$IMG"
           echo "PROFILE=${{ inputs.profile || 'complete' }} IMAGE=$IMG SIZE=$(stat -c%s "$IMG")" >> "$GITHUB_STEP_SUMMARY"
 

@@ -47,6 +47,9 @@ if [ "$PROFILE" = "complete" ]; then
 else
   OUT_NAME="super-slim.img"
 fi
+# SYSTEM_IMG_OVERRIDE: path system.img GSI x86_64 (RAW) untuk mengganti
+# system_a Cuttlefish; vendor/odm/dlkm/boot/vbmeta tetap dari Cuttlefish.
+SYSTEM_IMG_OVERRIDE="${SYSTEM_IMG_OVERRIDE:-}"
 NATIVE_BRIDGE_BUNDLE="${NATIVE_BRIDGE_BUNDLE:-}"
 NATIVE_BRIDGE_SHA256="${NATIVE_BRIDGE_SHA256:-}"
 SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1704067200}"
@@ -343,7 +346,12 @@ for img in "$WORK/parts"/*.img; do
   mnt="$WORK/mnt/$base"
   stage="$WORK/stage/$base"
   mkdir -p "$mnt" "$stage"
-  if mount -o ro,loop "$img" "$mnt" 2>/dev/null; then
+  src_img="$img"
+  if [ "$base" = "system_a" ] && [ -n "$SYSTEM_IMG_OVERRIDE" ]; then
+    echo "  [GSI] system_a diganti dari $SYSTEM_IMG_OVERRIDE"
+    src_img="$SYSTEM_IMG_OVERRIDE"
+  fi
+  if mount -o ro,loop "$src_img" "$mnt" 2>/dev/null; then
     cp -a --preserve=all "$mnt/." "$stage/"
     umount "$mnt"
   else
@@ -360,6 +368,36 @@ for img in "$WORK/parts"/*.img; do
     esac
   fi
 done
+
+# --- GSI: cek VINTF + product/system_ext bawaan GSI ----------------------
+if [ -n "$SYSTEM_IMG_OVERRIDE" ]; then
+  echo "  [GSI] compatibility matrix GSI:"
+  grep -h -m 5 -E 'level|version' \
+    "$WORK/stage/system_a/system/etc/vintf/compatibility_matrix.xml" \
+    2>/dev/null | head -5 || echo "    (tidak ditemukan)"
+  echo "  [GSI] manifest vendor Cuttlefish:"
+  grep -h -m 5 -E 'level|target-level' \
+    "$WORK/stage/vendor_a/etc/vintf/manifest.xml" 2>/dev/null | head -5 || true
+  grep -rh -m 3 'ro.vendor.build.version\|ro.board.api_level\|ro.vndk.version' \
+    "$WORK/stage/vendor_a/build.prop" "$WORK/stage/vendor_a/etc/build.prop" \
+    2>/dev/null || true
+  grep -rh -m 3 'ro.build.version.sdk\|ro.build.version.release' \
+    "$WORK/stage/system_a/system/build.prop" \
+    "$WORK/stage/system_a/system/etc/build.prop" 2>/dev/null || true
+  # Bila GSI membawa product/system_ext sendiri, partisi Cuttlefish
+  # product/system_ext dibuang (jadi 0 byte di metadata) agar tidak
+  # bentrok versi dengan system GSI dan ukuran turun.
+  if [ -d "$WORK/stage/system_a/system/product" ]; then
+    echo "  [GSI] product bawaan GSI ada; product_a Cuttlefish dibuang"
+    rm -rf "$WORK/stage/product_a"
+    ZERO_PARTS="$ZERO_PARTS product_a"
+  fi
+  if [ -d "$WORK/stage/system_a/system/system_ext" ]; then
+    echo "  [GSI] system_ext bawaan GSI ada; system_ext_a Cuttlefish dibuang"
+    rm -rf "$WORK/stage/system_ext_a"
+    ZERO_PARTS="$ZERO_PARTS system_ext_a"
+  fi
+fi
 
 # --- Gabungkan file_contexts dari image asli -----------------------------
 CONTEXTS="$WORK/file_contexts.merged"

@@ -129,3 +129,32 @@ tanggung jawab penyedia bundle; selalu pin SHA-256-nya.
   hasil strip dengan crosvm Linux + KVM di runner, kernel/ramdisk
   Cuttlefish dari build yang sama, dan mengunggah serial log.
   Sukses hanya dihitung bila log mencapai `boot_completed`.
+
+## Opsi GSI (system GSI + vendor Cuttlefish)
+
+Workflow Strip punya input `source=gsi`: `system_a` diganti
+`system.img` GSI x86_64 non-GMS dari URL + SHA-256 yang kamu berikan,
+sedangkan vendor/odm/dlkm (HAL lengkap profil `complete`), boot, dan
+vbmeta tetap dari file Cuttlefish. Script mencetak compatibility
+matrix GSI vs manifest vendor (cek VINTF), dan membuang partisi
+product/system_ext Cuttlefish bila GSI membawanya sendiri.
+
+Perbandingan jujur:
+
+- **Cuttlefish utuh** — system/vendor/product/system_ext satu build,
+  VINTF pasti cocok, risiko boot paling rendah. Ukuran complete lebih
+  besar karena product/system_ext ikut.
+- **GSI** — system generik Treble, berpotensi lebih kecil (product/
+  system_ext Cuttlefish bisa dibuang), tetapi risiko: VINTF/HAL
+  Cuttlefish (ranchu composer, gralloc, keymint nonsecure, HAL
+  emulasi) belum tentu memenuhi compatibility matrix GSI, sepolicy
+  plat GSI vs vendor Cuttlefish bisa bentrok, dan fitur khusus
+  Cuttlefish hilang.
+- **Lisensi** — biner GSI resmi Google (termasuk non-GMS) dilisensikan
+  hanya untuk pengujian aplikasi, bukan untuk dimodifikasi/
+  didistribusikan ulang. Untuk repo GPL, jalur bersihnya adalah GSI
+  hasil build AOSP sendiri (`gsi_x86_64-userdebug`) atau AOSP CI;
+  artifact hasil strip GSI Google jangan dipublikasikan.
+
+Jalur utama tetap Cuttlefish sampai GSI terbukti boot
+(`boot_completed`) dan lebih kecil.
