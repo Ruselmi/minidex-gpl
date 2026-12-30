@@ -675,7 +675,7 @@ write_fstab
 # saat strip; default mati agar boot bersih/cepat).
 if [ "${MINIDEX_LOGCAT:-0}" = "1" ]; then
   cat > "$WORK/stage/vendor_a/etc/init/minidex-logcat.rc" <<'EOF'
-service minidex_logcat /system/bin/logcat -v brief
+service minidex_logcat /system/bin/logcat -b main,system,crash -v brief
     class core
     user root
     group log readproc

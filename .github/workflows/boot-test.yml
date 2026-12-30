@@ -253,7 +253,9 @@ jobs:
             --serial type=stdout,hardware=serial,num=1 \
             --block path=disk.img,pci-address=00:04.0 \
             --gpu backend=2d,width=1280,height=720 \
-            --params "console=ttyS0 loglevel=8 ignore_loglevel printk.devkmsg=on earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 androidboot.lcd_density=320 androidboot.hardware.egl=emulation androidboot.hardware.gralloc=ranchu androidboot.hardware.hwcomposer=ranchu androidboot.hardware.vulkan=pastel androidboot.opengles.version=196608 androidboot.setupwizard_mode=DISABLED androidboot.cpuvulkan.version=0 androidboot.boot_devices=pci0000:00/0000:00:04.0 reboot=t panic=-1" \
+            --vsock cid=3 \
+            --net tap-name=cvd-mtap-01,mac=00:1a:11:00:00:01 \
+            --params "console=ttyS0 loglevel=8 ignore_loglevel printk.devkmsg=on earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 androidboot.lcd_density=320 androidboot.serialno=MINIDEX0001 androidboot.ddr_size=6144MB androidboot.setupwizard_mode=DISABLED androidboot.enable_bootanimation=0 androidboot.enable_confirmationui=0 androidboot.serialconsole=0 androidboot.fstab_suffix=cf.ext4.none androidboot.wifi_impl=virt_wifi androidboot.hw_timeout_multiplier=3 androidboot.hypervisor.version=cf-crosvm androidboot.hypervisor.vm.supported=1 androidboot.hypervisor.protected_vm.supported=0 androidboot.cuttlefish_service_bluetooth_checker=false androidboot.audio.tinyalsa.ignore_output=true androidboot.audio.tinyalsa.simulate_input=true androidboot.cpuvulkan.version=4206592 androidboot.hardware.gralloc=minigbm androidboot.hardware.hwcomposer=ranchu androidboot.hardware.hwcomposer.display_finder_mode=drm androidboot.hardware.hwcomposer.display_framebuffer_format=rgba androidboot.hardware.egl=angle androidboot.hardware.vulkan=pastel androidboot.opengles.version=196609 androidboot.hardware.guest_disable_renderer_preload=false androidboot.vendor.apex.com.android.hardware.keymint=com.android.hardware.keymint.rust_nonsecure androidboot.vendor.apex.com.android.hardware.gatekeeper=com.android.hardware.gatekeeper.nonsecure androidboot.vendor.apex.com.android.hardware.weaver=none androidboot.vendor.apex.com.android.hardware.strongbox=none androidboot.vendor.apex.com.android.hardware.graphics.composer=com.android.hardware.graphics.composer.ranchu androidboot.boot_devices=pci0000:00/0000:00:04.0 reboot=t panic=-1" \
             kernel --initrd initrd.img > boot.log 2>&1
           echo "crosvm exit: $?" | tee -a boot.log
           tail -100 boot.log
@@ -271,14 +273,14 @@ jobs:
               if first is None: first=t
               if second is None and 'init second stage started' in line: second=t
               if zygote is None and "starting service 'zygote'" in line: zygote=t
-              if completed is None and re.search(r'boot_completed|Boot completed',line): completed=t
+              if completed is None and re.search(r'sys\.boot_completed=1|Boot completed|boot_progress_enable_screen',line) and 'monitoring' not in line: completed=t
           print(f'kernel_awal={first} second_stage={second} zygote_systemserver={zygote} boot_completed={completed}')
           if completed is not None and first is not None:
               print(f'WAKTU_BOOT_DETIK={completed-first:.1f}')
           PY
           echo "== penanda boot =="
           grep -nE 'init:|zygote|boot_completed|Boot completed|SystemServer|surfaceflinger|avc: denied|Kernel panic|reboot: Restarting' boot.log | head -60 || true
-          if grep -qE 'boot_completed|Boot completed' boot.log; then
+          if grep -qE 'Boot completed|boot_progress_enable_screen' boot.log; then
             echo "HASIL: BOOT_COMPLETED tercapai"
           elif grep -q "starting service 'zygote'" boot.log; then
             echo "HASIL: service zygote distart init, boot_completed belum (cek apakah zygote exit loop)"
