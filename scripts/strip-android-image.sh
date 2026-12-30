@@ -623,6 +623,8 @@ for stage in "$WORK/stage"/*; do
   base="$(basename "$stage")"
   [ -f "$OUT_DIR/slim_parts/${base}.img" ] && continue
   strip_tree "$stage"
+  echo "  [SIZE] $base subdir terbesar:"
+  du -sh "$stage"/* "$stage"/system/* 2>/dev/null | sort -rh | head -15 | sed 's/^/    /' || true
   if [ "$base" = "system_a" ] && [ -n "$BRIDGE_DIR" ]; then
     install_native_bridge
   fi
