@@ -695,15 +695,71 @@ extern "system" fn native_retrieve_attributes(
     let _ = env.set_int_array_region(&out_indices, 0, &indices);
 }
 
+pub(crate) fn read_asset_remaining(asset: jlong) -> Option<Vec<u8>> {
+    if asset == 0 {
+        return None;
+    }
+    let stream = unsafe { &mut *(asset as usize as *mut WinAssetStream) };
+    let out = stream.bytes.get(stream.pos..)?.to_vec();
+    stream.pos = stream.bytes.len();
+    Some(out)
+}
+
 extern "system" fn native_open_asset(
-    _env: JNIEnv<'_>,
+    mut env: JNIEnv<'_>,
     _cls: JClass<'_>,
-    _ptr: jlong,
-    _cookie: jint,
-    _path: JString<'_>,
+    ptr: jlong,
+    cookie: jint,
+    path: JString<'_>,
 ) -> jlong {
+    if ptr == 0 || path.is_null() {
+        return 0;
+    }
+    let Ok(name) = env.get_string(&path).map(String::from) else {
+        return 0;
+    };
+    let assets = unsafe { &*(ptr as usize as *const WinAssets) };
+    let idx_list: Vec<usize> = if cookie > 0 {
+        vec![(cookie - 1) as usize]
+    } else {
+        (0..assets.apk_paths.len()).collect()
+    };
+    let mut found = Vec::new();
+    let alt = format!("assets/{name}");
+    for idx in idx_list {
+        let Some(apk_path) = assets.apk_paths.get(idx).filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        let Ok(file) = File::open(apk_path) else {
+            continue;
+        };
+        let Ok(mut zip) = ZipArchive::new(file) else {
+            continue;
+        };
+        let mut got = false;
+        if let Ok(mut entry) = zip.by_name(&name) {
+            if entry.read_to_end(&mut found).is_ok() {
+                got = true;
+            } else {
+                found.clear();
+            }
+        }
+        if !got && let Ok(mut entry) = zip.by_name(&alt) {
+            if entry.read_to_end(&mut found).is_ok() {
+                got = true;
+            } else {
+                found.clear();
+            }
+        }
+        if got {
+            break;
+        }
+    }
+    if found.is_empty() {
+        return 0;
+    }
     let stream = Box::new(WinAssetStream {
-        bytes: Box::new([]),
+        bytes: found.into_boxed_slice(),
         pos: 0,
     });
     Box::into_raw(stream) as usize as jlong

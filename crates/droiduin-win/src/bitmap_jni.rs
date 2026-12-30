@@ -9,7 +9,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use jni::objects::{
-    JByteArray, JByteBuffer, JClass, JFloatArray, JIntArray,
+    JByteArray, JByteBuffer, JClass, JFloatArray, JIntArray, JObject, JValue,
 };
 use jni::sys::{jboolean, jbyteArray, jint, jlong};
 use jni::{JNIEnv, NativeMethod};
@@ -551,6 +551,197 @@ pub fn register(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error::Error>> 
             m!("nCopyPixelsFrom", "(J[B)V", n_copy_pixels_from),
             m!("nReadDirect", "(JLjava/nio/ByteBuffer;)V", n_read_direct),
             m!("nWriteDirect", "(JLjava/nio/ByteBuffer;)V", n_write_direct),
+        ],
+    )?;
+    register_factory(env)?;
+    Ok(())
+}
+
+fn decode_into_info(env: &JNIEnv<'_>, bytes: &[u8], info: &JIntArray<'_>) -> jlong {
+    let mut bounds_only = false;
+    if !info.is_null() {
+        let mut req = [0i32; 4];
+        if env.get_array_length(info).unwrap_or(0) >= 4
+            && env.get_int_array_region(info, 0, &mut req).is_ok()
+        {
+            bounds_only = (req[3] & 1) != 0;
+        }
+    }
+    let Some(bmp) = decode_png(bytes) else {
+        return 0;
+    };
+    if !info.is_null() {
+        let chunk_len = bmp.nine_patch.as_ref().map(|c| c.len() as jint).unwrap_or(0);
+        let row = [
+            bmp.width as jint,
+            bmp.height as jint,
+            jint::from(bmp.opaque()),
+            chunk_len,
+            1,
+            bmp.config,
+            0, // MIME_TYPES[0] = "image/png"
+        ];
+        let room = env.get_array_length(info).unwrap_or(0).max(0) as usize;
+        let _ = env.set_int_array_region(info, 0, &row[..room.min(row.len())]);
+    }
+    if bounds_only {
+        0
+    } else {
+        bmp.into_handle()
+    }
+}
+
+extern "system" fn bf_n_decode(
+    env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    data: JByteArray<'_>,
+    offset: jint,
+    length: jint,
+    _color_space: JFloatArray<'_>,
+    _reuse: jlong,
+    info: JIntArray<'_>,
+    _out_color_space: JFloatArray<'_>,
+) -> jlong {
+    if data.is_null() || offset < 0 || length <= 0 {
+        return 0;
+    }
+    let Ok(all) = env.convert_byte_array(&data) else {
+        return 0;
+    };
+    let start = offset as usize;
+    let end = start.saturating_add(length as usize).min(all.len());
+    if start >= end {
+        return 0;
+    }
+    decode_into_info(&env, &all[start..end], &info)
+}
+
+extern "system" fn bf_n_decode_fd(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _fd: JObject<'_>,
+    _keep_offset: jboolean,
+    _color_space: JFloatArray<'_>,
+    _reuse: jlong,
+    _info: JIntArray<'_>,
+    _out_color_space: JFloatArray<'_>,
+) -> jlong {
+    0
+}
+
+extern "system" fn bf_n_decode_fd_range(
+    _env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    _fd: JObject<'_>,
+    _offset: jlong,
+    _length: jlong,
+    _color_space: JFloatArray<'_>,
+    _reuse: jlong,
+    _info: JIntArray<'_>,
+    _out_color_space: JFloatArray<'_>,
+) -> jlong {
+    0
+}
+
+extern "system" fn bf_n_decode_stream(
+    mut env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    stream: JObject<'_>,
+    storage: JByteArray<'_>,
+    _color_space: JFloatArray<'_>,
+    _reuse: jlong,
+    info: JIntArray<'_>,
+    _out_color_space: JFloatArray<'_>,
+) -> jlong {
+    if stream.is_null() {
+        return 0;
+    }
+    let buf = if !storage.is_null() && env.get_array_length(&storage).unwrap_or(0) > 0 {
+        storage
+    } else if let Ok(b) = env.new_byte_array(16 * 1024) {
+        b
+    } else {
+        return 0;
+    };
+    let cap = env.get_array_length(&buf).unwrap_or(0).max(0) as usize;
+    let mut chunk = vec![0i8; cap];
+    let mut all = Vec::new();
+    let buf_obj = JObject::from(buf);
+    loop {
+        let read_rc = env
+            .call_method(&stream, "read", "([B)I", &[JValue::Object(&buf_obj)])
+            .and_then(|v| v.i());
+        match read_rc {
+            Ok(n) if n > 0 => {
+                let n = (n as usize).min(chunk.len());
+                if env
+                    .get_byte_array_region(JByteArray::from(env.new_local_ref(&buf_obj).unwrap()), 0, &mut chunk[..n])
+                    .is_ok()
+                {
+                    all.extend(chunk[..n].iter().map(|&b| b as u8));
+                } else {
+                    break;
+                }
+            }
+            Ok(_) => break,
+            Err(_) => {
+                let _ = env.exception_clear();
+                break;
+            }
+        }
+    }
+    if all.is_empty() {
+        return 0;
+    }
+    decode_into_info(&env, &all, &info)
+}
+
+extern "system" fn bf_n_decode_asset(
+    env: JNIEnv<'_>,
+    _cls: JClass<'_>,
+    asset: jlong,
+    _color_space: JFloatArray<'_>,
+    _reuse: jlong,
+    info: JIntArray<'_>,
+    _out_color_space: JFloatArray<'_>,
+) -> jlong {
+    let Some(bytes) = crate::resources::read_asset_remaining(asset) else {
+        return 0;
+    };
+    decode_into_info(&env, &bytes, &info)
+}
+
+fn register_factory(env: &mut JNIEnv<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    macro_rules! m {
+        ($name:literal, $sig:literal, $f:expr) => {
+            NativeMethod {
+                name: $name.into(),
+                sig: $sig.into(),
+                fn_ptr: $f as *mut c_void,
+            }
+        };
+    }
+    let cls = env.find_class("android/graphics/BitmapFactory")?;
+    env.register_native_methods(
+        cls,
+        &[
+            m!("nDecode", "([BII[FJ[I[F)J", bf_n_decode),
+            m!(
+                "nDecodeFd",
+                "(Ljava/io/FileDescriptor;Z[FJ[I[F)J",
+                bf_n_decode_fd
+            ),
+            m!(
+                "nDecodeFdRange",
+                "(Ljava/io/FileDescriptor;JJ[FJ[I[F)J",
+                bf_n_decode_fd_range
+            ),
+            m!(
+                "nDecodeStream",
+                "(Ljava/io/InputStream;[B[FJ[I[F)J",
+                bf_n_decode_stream
+            ),
+            m!("nDecodeAsset", "(J[FJ[I[F)J", bf_n_decode_asset),
         ],
     )?;
     Ok(())
