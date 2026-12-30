@@ -345,9 +345,10 @@ wait-log "^D/Shop: clear" 60000
 wait-exit 30000
 STEPS
 cage clear "$t/steps-clear" $client --component $client.ClearActivity
-check "clear" "D/Keys: started
-D/Keys: clear from $caller
-D/Shop: cleared" "$(grep -e '^D/Keys: ' -e '^D/Shop: ' "$t/clear.log")"
+# Two processes write to this log: only the order of each one's own lines is fixed.
+check "clear: the app" "D/Shop: cleared" "$(grep '^D/Shop: ' "$t/clear.log")"
+check "clear: the provider" "D/Keys: started
+D/Keys: clear from $caller" "$(grep '^D/Keys: ' "$t/clear.log")"
 
 # 7. The provider disabled (the Hub's switch): nothing binds it any more.
 sed -i '/^credential_service/d' "$DROIDUIN_ROOT/data/system/settings.toml"
