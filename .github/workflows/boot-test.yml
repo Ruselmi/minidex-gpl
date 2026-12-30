@@ -66,7 +66,7 @@ jobs:
           tar -xzf crosvm-minidex-linux-x86_64.tar.gz
           chmod +x crosvm-linux-x86_64
           file crosvm-linux-x86_64
-          ./crosvm-linux-x86_64 --help | head -20
+          ./crosvm-linux-x86_64 run --help | head -80
 
       - name: Download super-slim artifact
         env:
@@ -165,7 +165,6 @@ jobs:
             --mem 6144 \
             --serial type=stdout,hardware=serial,num=1 \
             --block path=disk.img \
-            --rng \
             --gpu backend=2d,width=1280,height=720 \
             --params "console=ttyS0 earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.boot_devices=pci0000:00/0000:00:04.0/virtio0/block/vda reboot=t panic=-1" \
             kernel --initrd initrd.img > boot.log 2>&1
