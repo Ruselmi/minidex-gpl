@@ -15,6 +15,7 @@ Every app runs in a sandbox of its own (`crates/droiduin/src/sandbox/`), set up 
   - with photos, media and files set to **Allow**, the folders you share (by default Downloads, Documents, Pictures, Music and Videos). See [the limits](#what-is-not-isolated).
 - **Machine identity:** the app has its own machine ID and host name, and can't see your user name, other users, installed packages, system logs or hardware serials.
 - **System calls:** a seccomp filter (`sandbox/syscalls.rs`) refuses calls such as mounting, kernel keyrings, `bpf`, `perf_event_open`, `userfaultfd` and loading kernel modules. It is a blocklist modeled on Android's, not an allowlist. The network filter also refuses `io_uring`.
+- **Resource limits:** on systemd desktops, each app runs in a user scope (`sandbox/limits.rs`) with per-app memory caps (`MemoryHigh` / `MemoryMax`, scaled from host RAM) and a task cap (`TasksMax`, 4096 by default) so a runaway app doesn't freeze your desktop.
 - **Desktop services:** D-Bus goes through a filter that allows only the services an app needs. The file chooser, permission dialogs and similar prompts run outside the sandbox, so the app can't answer them for you.
 - **Web pages:** `WebView` content runs in Chromium's own sandbox, inside the app's. If Chromium's can't be set up, remote pages don't load.
 
@@ -32,11 +33,11 @@ More in [Networking](features.md#networking).
 
 ### Droiduin's own helpers
 
-Some helpers outside the app sandbox read data an app controls. `droiduin confine` (`sandbox/confine.rs`) runs these without network access and with your home folder hidden: drawing an APK's icons, building an app's startup (AOT) cache, and re-encoding images an app hands to the desktop.
+Some helpers outside the app sandbox read data an app controls. `droiduin confine` (`sandbox/confine.rs`) runs these without network access and with your home folder hidden: translating an APK's DEX code (`dex2class`), drawing an APK's icons, building an app's startup (AOT) cache, and re-encoding images an app hands to the desktop.
 
 Two limits:
 
-- The rest of an install, including reading the APK and translating its code, runs as an ordinary program with your access.
+- Reading the APK's manifest, verifying its signatures and extracting its files during install still run as an ordinary program with your access.
 - Where user namespaces aren't available, these helpers run unconfined, with a warning.
 
 ### Full access
