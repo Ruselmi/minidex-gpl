@@ -1,7 +1,17 @@
 //! The key that seals an app's Android Keystore file at rest (`droiduin.security.Keystore`,
 //! its `DKS2` format): 32 random bytes per app and prefix, kept in the desktop's keyring
 //! through the freedesktop Secret Service D-Bus API, where account secrets live too
-//! (`system`'s broker).
+//! (`system`'s broker). Where there is no Secret Service, or with `DROIDUIN_KEYRING=tpm`, the
+//! key is sealed to the machine's TPM 2.0 instead (`tpm`), in [`TPM_FILE`] of the app's
+//! `data/app/<pkg>`, which its sandbox can't write.
+//!
+//! An app's key has one place, chosen when it is made ([`obtain`]):
+//! 1. the TPM file, when there is one. While the TPM doesn't open it, no other key takes its
+//!    place;
+//! 2. the TPM, with `DROIDUIN_KEYRING=tpm`, unless the Keystore is sealed already: its key is
+//!    then in the keyring;
+//! 3. the Secret Service;
+//! 4. the TPM, when no Secret Service answers and the Keystore is not sealed yet.
 //!
 //! The sandbox has no way to the Secret Service, so `run` asks for the key on the host, before
 //! it enters the sandbox ([`fetch`]). The app's processes fork from there and inherit it in
@@ -15,8 +25,9 @@
 //! `droiduin-prefix=<prefix root>` and `package`, and the key in hexadecimal as its value.
 //!
 //! No key (the Keystore file then stays as it is: plaintext, or sealed and unreadable):
-//! - without a Secret Service, with `DROIDUIN_KEYRING=file`, or under `DROIDUIN_HOST=none`
-//!   (tests) unless `DROIDUIN_KEYRING_BUS=<address>` names the bus to use;
+//! - without a Secret Service and a usable TPM, with `DROIDUIN_KEYRING=file`, or under
+//!   `DROIDUIN_HOST=none` (tests, which never use the TPM) unless
+//!   `DROIDUIN_KEYRING_BUS=<address>` names the bus to use;
 //! - while the keyring is locked and the app's Keystore is not sealed yet: only an app that
 //!   needs its key back is worth a password prompt when it starts;
 //! - when the Keystore is sealed but the keyring has no key for it: a new one could not open
@@ -25,8 +36,10 @@
 //! Spec: <https://specifications.freedesktop.org/secret-service-spec/latest/>.
 
 use std::{
-    env, fs,
-    io::{self, Read as _},
+    env,
+    ffi::OsStr,
+    fs,
+    io::{self, Read as _, Write as _},
     os::unix::fs::OpenOptionsExt as _,
     path::Path,
     sync::Mutex,
@@ -35,6 +48,8 @@ use std::{
 
 use dbus_lite::{Arg, Connection, Value};
 use prefix::Prefix;
+
+use crate::tpm::{self, Tpm};
 
 const SERVICE: &str = "org.freedesktop.secrets";
 const SERVICE_PATH: &str = "/org/freedesktop/secrets";
@@ -50,6 +65,11 @@ const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const FILE: &str = ".droiduin_keystore";
 const SEALED_MAGIC: &[u8; 4] = b"DKS2";
 
+/// The key sealed to the TPM, in the app's `data/app/<pkg>`.
+const TPM_FILE: &str = ".droiduin_keystore.tpm";
+/// More than any such file has.
+const TPM_FILE_MAX: u64 = 4096;
+
 pub(crate) type Key = [u8; 32];
 
 static KEY: Mutex<Option<Key>> = Mutex::new(None);
@@ -58,7 +78,13 @@ static KEY: Mutex<Option<Key>> = Mutex::new(None);
 /// starts. On the host, before the sandbox.
 pub(crate) fn fetch(prefix: &Prefix, package: &str) {
     let sealed = is_sealed(&prefix.data_dir(package).join(FILE));
-    let key = Keyring::open(prefix, package).and_then(|mut k| k.key(sealed));
+    let key = obtain(
+        &prefix.app_dir(package).join(TPM_FILE),
+        sealed,
+        TpmUse::from_env(),
+        || Keyring::open(prefix, package),
+        Tpm::open,
+    );
     match key {
         Ok(key) => *KEY.lock().unwrap() = Some(key),
         Err(e) if sealed => eprintln!(
@@ -68,6 +94,131 @@ pub(crate) fn fetch(prefix: &Prefix, package: &str) {
             eprintln!("I/droiduin: {package}'s Android Keystore is not sealed: {e}");
         }
         Err(_) => {}
+    }
+}
+
+/// When a key is sealed to the TPM.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TpmUse {
+    Never,
+    WithoutKeyring,
+    Preferred,
+}
+
+impl TpmUse {
+    fn from_env() -> TpmUse {
+        let (keyring, host) = (
+            env::var_os("DROIDUIN_KEYRING"),
+            env::var_os("DROIDUIN_HOST"),
+        );
+        TpmUse::chosen(keyring.as_deref(), host.as_deref())
+    }
+
+    fn chosen(keyring: Option<&OsStr>, host: Option<&OsStr>) -> TpmUse {
+        let is = |v: Option<&OsStr>, name: &str| v.is_some_and(|v| v == name);
+        if is(keyring, "file") || is(host, "none") {
+            TpmUse::Never
+        } else if is(keyring, "tpm") {
+            TpmUse::Preferred
+        } else {
+            TpmUse::WithoutKeyring
+        }
+    }
+}
+
+/// The app's key, from where it is kept or made in the place the module's documentation gives.
+/// `file`: its TPM file; `sealed`: its Keystore needs the key it was sealed with, so none is
+/// made.
+fn obtain(
+    file: &Path,
+    sealed: bool,
+    tpm_use: TpmUse,
+    keyring: impl FnOnce() -> io::Result<Keyring>,
+    tpm: impl Fn() -> Result<Tpm, tpm::Error>,
+) -> io::Result<Key> {
+    if let Some(blob) = read_tpm_file(file)? {
+        if tpm_use == TpmUse::Never {
+            return Err(io::Error::other(
+                "it is sealed to the TPM, which DROIDUIN_KEYRING=file and DROIDUIN_HOST=none \
+                 turn off",
+            ));
+        }
+        return Ok(tpm()?.unseal(&blob)?);
+    }
+    if tpm_use == TpmUse::Preferred && !sealed {
+        match create_in_tpm(file, &tpm) {
+            Ok(key) => return Ok(key),
+            // There is a file after all, which the next start goes by: no key from elsewhere.
+            Err(e) if read_tpm_file(file)?.is_some() => return Err(e),
+            Err(e) => eprintln!("W/droiduin: DROIDUIN_KEYRING=tpm: {e}; using the keyring"),
+        }
+    }
+    match keyring() {
+        Ok(mut keyring) => keyring.key(sealed),
+        Err(e) if sealed || tpm_use != TpmUse::WithoutKeyring => Err(e),
+        Err(e) => create_in_tpm(file, &tpm).map_err(|t| io::Error::other(format!("{e}; {t}"))),
+    }
+}
+
+/// Makes a key and keeps it at `file`, sealed to the TPM.
+fn create_in_tpm(file: &Path, tpm: impl Fn() -> Result<Tpm, tpm::Error>) -> io::Result<Key> {
+    let mut tpm = tpm()?;
+    let key = random()?;
+    let blob = tpm.seal(&key)?;
+    // Data is about to depend on it.
+    if tpm.unseal(&blob)? != key {
+        return Err(io::Error::other("the TPM gave another key back"));
+    }
+    match write_tpm_file(file, &blob) {
+        Ok(()) => Ok(key),
+        // Another start of the app was first: its key is the one.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let blob = read_tpm_file(file)?.ok_or(io::ErrorKind::NotFound)?;
+            Ok(tpm.unseal(&blob)?)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The TPM file's content; `None` only when there is no such file.
+fn read_tpm_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let mut blob = Vec::new();
+    match file {
+        Ok(f) => f.take(TPM_FILE_MAX).read_to_end(&mut blob)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(blob))
+}
+
+/// Writes the TPM file whole and to the disk, never over one that is there (`AlreadyExists`).
+fn write_tpm_file(path: &Path, blob: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension(format!("tpm.{}.tmp", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let written = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(blob)?;
+            f.sync_all()
+        })
+        .and_then(|()| {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            Ok(renameat_with(CWD, &tmp, CWD, path, RenameFlags::NOREPLACE)?)
+        });
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return written;
+    }
+    match path.parent() {
+        Some(dir) => fs::File::open(dir)?.sync_all(),
+        None => Ok(()),
     }
 }
 
@@ -90,10 +241,11 @@ pub(crate) fn get() -> Option<Key> {
     *KEY.lock().unwrap()
 }
 
-/// Deletes `package`'s key, once its Keystore file is gone. Best effort, and never a prompt: a
-/// key left behind (no keyring now, or a locked one) opens nothing, and serves the app again
-/// if it comes back.
+/// Deletes `package`'s key, from the TPM file and the keyring, once its Keystore file is gone.
+/// Best effort, and never a prompt: a key left behind (no keyring now, or a locked one) opens
+/// nothing, and serves the app again if it comes back.
 pub(crate) fn forget(prefix: &Prefix, package: &str) {
+    forget_tpm_file(&prefix.app_dir(package).join(TPM_FILE));
     if disabled() {
         return;
     }
@@ -101,6 +253,15 @@ pub(crate) fn forget(prefix: &Prefix, package: &str) {
         && crate::run::verbose()
     {
         eprintln!("I/droiduin: {package}'s Keystore key not deleted from the keyring: {e}");
+    }
+}
+
+fn forget_tpm_file(file: &Path) {
+    match fs::remove_file(file) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            eprintln!("W/droiduin: {}: {e}", file.display());
+        }
+        _ => {}
     }
 }
 
@@ -406,6 +567,7 @@ mod tests {
     use std::{io::BufRead as _, path::PathBuf, process, sync::mpsc, thread};
 
     use super::*;
+    use crate::tpm::tests::{fake, unavailable};
 
     #[test]
     fn hex_round_trips() {
@@ -443,8 +605,8 @@ mod tests {
     }
 
     impl Bus {
-        fn start() -> Option<Bus> {
-            let dir = test_dir("bus");
+        fn start(name: &str) -> Option<Bus> {
+            let dir = test_dir(name);
             let conf = dir.join("bus.conf");
             let listen = dir.display();
             let text = format!(
@@ -573,7 +735,7 @@ mod tests {
 
     #[test]
     fn keys_live_in_the_secret_service() {
-        let Some(bus) = Bus::start() else {
+        let Some(bus) = Bus::start("bus") else {
             eprintln!("skip: no dbus-daemon");
             return;
         };
@@ -616,5 +778,162 @@ mod tests {
         assert!(key("/p", "a.b", true).is_err());
         assert!(key("/p", "a.c", true).is_ok());
         assert_ne!(key("/p", "a.b", false).unwrap(), first);
+    }
+
+    fn no_keyring() -> io::Result<Keyring> {
+        Err(io::Error::other("no Secret Service"))
+    }
+
+    fn unasked() -> io::Result<Keyring> {
+        panic!("the keyring was asked")
+    }
+
+    fn untouched() -> Result<Tpm, tpm::Error> {
+        panic!("the TPM was opened")
+    }
+
+    const ALL: [TpmUse; 3] = [TpmUse::Never, TpmUse::WithoutKeyring, TpmUse::Preferred];
+
+    #[test]
+    fn the_environment_chooses_the_tpm() {
+        let chosen = |keyring: Option<&str>, host: Option<&str>| {
+            TpmUse::chosen(keyring.map(OsStr::new), host.map(OsStr::new))
+        };
+        assert_eq!(chosen(None, None), TpmUse::WithoutKeyring);
+        assert_eq!(chosen(Some("tpm"), None), TpmUse::Preferred);
+        assert_eq!(chosen(Some("file"), None), TpmUse::Never);
+        assert_eq!(chosen(None, Some("none")), TpmUse::Never);
+        assert_eq!(chosen(Some("tpm"), Some("none")), TpmUse::Never);
+    }
+
+    #[test]
+    fn without_a_keyring_the_tpm_seals_the_key() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = test_dir("tpm-fallback");
+        let file = dir.join(TPM_FILE);
+        let fallback = TpmUse::WithoutKeyring;
+
+        // Neither, or the TPM turned off: no key, and nothing written.
+        assert!(obtain(&file, false, fallback, no_keyring, unavailable).is_err());
+        assert!(obtain(&file, false, TpmUse::Never, no_keyring, untouched).is_err());
+        // A sealed Keystore's key is in the keyring that is away: never a new one.
+        for tpm_use in ALL {
+            assert!(obtain(&file, true, tpm_use, no_keyring, untouched).is_err());
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        let key = obtain(&file, false, fallback, no_keyring, || Ok(fake(1))).unwrap();
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "no temporary file");
+
+        // From then on it is the app's key, with or without a keyring.
+        for (sealed, tpm_use) in [
+            (false, fallback),
+            (true, fallback),
+            (true, TpmUse::Preferred),
+        ] {
+            let again = obtain(&file, sealed, tpm_use, unasked, || Ok(fake(1)));
+            assert_eq!(again.unwrap(), key);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_tpm_file_that_does_not_open_is_kept() {
+        let dir = test_dir("tpm-closed");
+        let file = dir.join(TPM_FILE);
+        let key = create_in_tpm(&file, || Ok(fake(1))).unwrap();
+        let blob = fs::read(&file).unwrap();
+        for sealed in [false, true] {
+            for tpm_use in [TpmUse::WithoutKeyring, TpmUse::Preferred] {
+                assert!(obtain(&file, sealed, tpm_use, unasked, unavailable).is_err());
+                // Another TPM, or this one cleared.
+                assert!(obtain(&file, sealed, tpm_use, unasked, || Ok(fake(2))).is_err());
+            }
+            assert!(obtain(&file, sealed, TpmUse::Never, unasked, untouched).is_err());
+        }
+        assert_eq!(fs::read(&file).unwrap(), blob);
+
+        // Of two starts that make a key at once, the second takes the first's.
+        assert_eq!(create_in_tpm(&file, || Ok(fake(1))).unwrap(), key);
+        assert_eq!(fs::read(&file).unwrap(), blob);
+
+        // Nor does the keyring step in when that one's file does not open.
+        fs::remove_file(&file).unwrap();
+        let raced = || {
+            fs::write(&file, &blob).unwrap();
+            Ok(fake(2))
+        };
+        assert!(obtain(&file, false, TpmUse::Preferred, unasked, raced).is_err());
+        assert_eq!(fs::read(&file).unwrap(), blob);
+
+        // Damaged, or not a plain file: not the same as none.
+        fs::write(&file, &blob[..blob.len() - 1]).unwrap();
+        let fallback = TpmUse::WithoutKeyring;
+        assert!(obtain(&file, false, fallback, unasked, || Ok(fake(1))).is_err());
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("/nonexistent", &file).unwrap();
+        assert!(obtain(&file, false, fallback, unasked, untouched).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn keyring_keys_stay_in_the_keyring() {
+        let Some(bus) = Bus::start("bus-tpm") else {
+            eprintln!("skip: no dbus-daemon");
+            return;
+        };
+        let fake_service = std::sync::Arc::new(Mutex::new(Fake::default()));
+        let (ready, started) = mpsc::channel();
+        let served = (bus.address.clone(), fake_service.clone());
+        thread::spawn(move || serve(&served.0, &served.1, ready));
+        started.recv().unwrap();
+        let keyring = || Keyring::on(Connection::open(&bus.address).unwrap(), "/p", "a.b");
+        let dir = test_dir("tpm-keyring");
+        let file = dir.join(TPM_FILE);
+
+        // By default the keyring comes first, for new and existing apps.
+        let key = obtain(&file, false, TpmUse::WithoutKeyring, keyring, untouched).unwrap();
+        for tpm_use in ALL {
+            // A sealed Keystore keeps its key, whatever is preferred now.
+            assert_eq!(
+                obtain(&file, true, tpm_use, keyring, untouched).unwrap(),
+                key
+            );
+        }
+        // A locked keyring is not a missing one.
+        fake_service.lock().unwrap().locked = true;
+        assert!(obtain(&file, false, TpmUse::WithoutKeyring, keyring, untouched).is_err());
+        fake_service.lock().unwrap().locked = false;
+        // Preferred, but there is none.
+        let preferred = TpmUse::Preferred;
+        assert_eq!(
+            obtain(&file, false, preferred, keyring, unavailable).unwrap(),
+            key
+        );
+        assert!(!file.exists());
+
+        // Preferred: a new key for a Keystore not sealed yet, which stays the app's.
+        let in_tpm = obtain(&file, false, preferred, unasked, || Ok(fake(1))).unwrap();
+        assert_ne!(in_tpm, key);
+        let default = TpmUse::WithoutKeyring;
+        assert_eq!(
+            obtain(&file, true, default, unasked, || Ok(fake(1))).unwrap(),
+            in_tpm
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn forgetting_a_key_removes_its_tpm_file() {
+        let root = test_dir("tpm-forget");
+        let file = root.join(TPM_FILE);
+        fs::write(&file, "DTPM1").unwrap();
+        fs::write(root.join("base.apk"), "").unwrap();
+        forget_tpm_file(&file);
+        assert!(!file.exists() && root.join("base.apk").exists());
+        forget_tpm_file(&file);
+        fs::remove_dir_all(&root).unwrap();
     }
 }
