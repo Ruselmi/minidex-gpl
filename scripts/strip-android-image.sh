@@ -93,7 +93,11 @@ strip_tree() {
     com.android.hardware.rebootescrow.apex \
     com.android.hardware.authsecret.apex \
     com.android.hardware.input.processor.apex \
-    com.android.hardware.dumpstate.apex
+    com.android.hardware.dumpstate.apex \
+    com.google.emulated.camera.provider.hal.apex \
+    com.google.cf.wpa_supplicant.apex \
+    com.android.hardware.wifi.apex \
+    com.google.cf.wifi.apex
   do
     rm -f "$ROOT/apex/$apex" "$ROOT/vendor/apex/$apex"
   done
@@ -167,11 +171,47 @@ strip_tree() {
         com.android.rkpd* \
         com.android.devicelock* \
         com.android.nfcservices* \
-        com.android.profiling*
+        com.android.profiling* \
+        com.android.appsearch* \
+        com.android.compos* \
+        com.android.scheduling* \
+        com.android.crashrecovery* \
+        com.android.nfc* \
+        com.android.wifi* \
+        com.android.tethering*
       do
         rm -rf "$adir/$sapex"
       done
     fi
+  done
+
+  # 7. Tahap 3 (Ekstrem): Hapus OAT app/priv-app, data suara/hiphenasi, & app telepon/backup
+  #    (Tetap simpan /system/framework/*.art/*.oat & /system/usr/icu untuk boot zygote!)
+  for rdir in "$ROOT" "$ROOT/system" "$ROOT/system_ext" "$ROOT/product"; do
+    rm -rf "$rdir/usr/hyphen-data" "$rdir/usr/srec" "$rdir/tts" "$rdir/media"
+    for pdir in "$rdir/app" "$rdir/priv-app"; do
+      if [ -d "$pdir" ]; then
+        rm -rf "$pdir"/*/oat
+      fi
+    done
+    for xapp in \
+      BackupRestoreConfirmation \
+      CallLogBackup \
+      BlockedNumberProvider \
+      CalendarProvider \
+      CellBroadcast* \
+      TelephonyProvider \
+      Tag \
+      SimAppDialog \
+      CarrierDefaultApp \
+      WallpaperBackup \
+      LiveWallpapers* \
+      BasicDreams \
+      PhotoTable \
+      EasterEgg
+    do
+      rm -rf "$rdir/app/$xapp" "$rdir/priv-app/$xapp"
+    done
   done
 }
 
@@ -190,6 +230,10 @@ for img in "$WORK/parts"/*.img; do
     cp -a "$mnt/." "$stage/"
     umount "$mnt"
     strip_tree "$stage"
+    if [ "$base" = "system_a" ]; then
+      echo "  [AUDIT] Top 15 consumers di system_a:"
+      du -sm "$stage"/system/* "$stage"/system/apex/* 2>/dev/null | sort -rn | head -n 15 || true
+    fi
     out_img="$OUT_DIR/slim_parts/${base}.img"
     mkfs.erofs -zlz4hc,12 "$out_img" "$stage"
     echo "  [OK] $base -> $(du -h "$out_img" | cut -f1)"
