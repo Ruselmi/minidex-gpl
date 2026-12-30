@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mem: [6144, 3072, 2048, 1536]
+        mem: [6144, 3072, 2048, 1536, 1024]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -275,7 +275,7 @@ jobs:
             kernel --initrd initrd.img > crosvm.log 2>&1 &
           CROSVM_PID=$!
           echo "crosvm pid=$CROSVM_PID mem=$MEM"
-          rss() { awk '/VmRSS/{print $2}' /proc/$CROSVM_PID/status 2>/dev/null; }
+          rss() { P=$(pgrep -P $CROSVM_PID crosvm-linux-x8 2>/dev/null | head -1); [ -z "$P" ] && P=$(pgrep -f 'crosvm-linux-x86_64 run' | head -1); awk '/VmRSS/{print $2}' /proc/$P/status 2>/dev/null; }
           adb start-server || true
           BOOTED=0; PEAK_RSS=0
           for i in $(seq 1 55); do
