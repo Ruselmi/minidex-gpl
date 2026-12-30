@@ -138,37 +138,8 @@ strip_tree() {
     fi
   done
 
-  # 6. Tahap 2+3+4+5: Hapus /system/apex non-inti (fix wildcard via find -name)
-  for adir in "$ROOT/apex" "$ROOT/system/apex" "$ROOT/system_ext/apex"; do
-    if [ -d "$adir" ]; then
-      for sapex in \
-        'com.android.adservices*' \
-        'com.android.ondevicepersonalization*' \
-        'com.android.healthfitness*' \
-        'com.android.cellbroadcast*' \
-        'com.android.btservices*' \
-        'com.android.bt*' \
-        'com.android.uwb*' \
-        'com.android.virt*' \
-        'com.android.rkpd*' \
-        'com.android.devicelock*' \
-        'com.android.nfcservices*' \
-        'com.android.profiling*' \
-        'com.android.appsearch*' \
-        'com.android.compos*' \
-        'com.android.scheduling*' \
-        'com.android.crashrecovery*' \
-        'com.android.nfc*' \
-        'com.android.wifi*' \
-        'com.android.neuralnetworks*' \
-        'com.android.sdksandbox*' \
-        'com.android.ipsec*' \
-        'com.android.telephony*'
-      do
-        find "$adir" -maxdepth 1 -name "$sapex" -exec rm -rf {} + 2>/dev/null || true
-      done
-    fi
-  done
+  # 6. Pertahankan seluruh /system/apex/* agar BOOTCLASSPATH & SystemServiceRegistry
+  #    di zygote64 tidak melempar NoClassDefFoundError saat preload.
 
   # 7. Tahap 3 (Ekstrem): Hapus OAT app/priv-app, data suara/hiphenasi, & app telepon/backup
   #    (Tetap simpan /system/framework/*.art/*.oat & /system/usr/icu untuk boot zygote!)
