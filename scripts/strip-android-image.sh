@@ -647,6 +647,31 @@ install_native_bridge() {
   chmod 0644 "$sysroot/etc/init/nativebridge.rc"
 }
 
+# Fstab default untuk boot HAL/vold (ReadDefaultFstab mencari
+# /vendor/etc/fstab.<hardware>); ramdisk Cuttlefish tidak membawanya
+# karena aslinya dari DT bootloader. Tanpa ini vendor.boot-default
+# abort dan vold menunggu IBootControl selamanya (run 52744097272).
+write_fstab() {
+  for dir in "$WORK/stage/vendor_a/etc" "$WORK/stage/system_a/system/etc"; do
+    [ -d "$dir" ] || continue
+    cat > "$dir/fstab.cutf_cvm" <<'EOF'
+system /system erofs ro wait,slotselect,logical,first_stage_mount
+system_ext /system_ext erofs ro wait,slotselect,logical,first_stage_mount
+product /product erofs ro wait,slotselect,logical,first_stage_mount
+vendor /vendor erofs ro wait,slotselect,logical,first_stage_mount
+odm /odm erofs ro wait,slotselect,logical,first_stage_mount
+vendor_dlkm /vendor_dlkm erofs ro wait,slotselect,logical,first_stage_mount
+system_dlkm /system_dlkm erofs ro wait,slotselect,logical,first_stage_mount
+odm_dlkm /odm_dlkm erofs ro wait,slotselect,logical,first_stage_mount
+/dev/block/by-name/metadata /metadata ext4 noatime,nosuid,nodev,discard wait,formattable,first_stage_mount
+/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,barrier=1,data=ordered,discard wait,check,formattable,quota,reservedsize=128M,checkpoint=fs
+/dev/block/by-name/misc /misc emmc defaults defaults
+EOF
+    chmod 0644 "$dir/fstab.cutf_cvm"
+  done
+}
+write_fstab
+
 # --- Pass 2: strip + repack ----------------------------------------------
 echo "[3/5] Strip dan repack tiap partisi ke EROFS ($EROFS_COMPRESS)..."
 for stage in "$WORK/stage"/*; do
