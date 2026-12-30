@@ -664,7 +664,7 @@ vendor_dlkm /vendor_dlkm erofs ro wait,slotselect,logical,first_stage_mount
 system_dlkm /system_dlkm erofs ro wait,slotselect,logical,first_stage_mount
 odm_dlkm /odm_dlkm erofs ro wait,slotselect,logical,first_stage_mount
 /dev/block/by-name/metadata /metadata ext4 noatime,nosuid,nodev,discard wait,formattable,first_stage_mount
-/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,barrier=1,data=ordered,discard wait,check,formattable,quota,reservedsize=128M,checkpoint=fs
+/dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,barrier=1,data=ordered,discard wait,check,formattable,quota,reservedsize=128M
 /dev/block/by-name/misc /misc emmc defaults defaults
 EOF
     chmod 0644 "$dir/fstab.cutf_cvm"
