@@ -303,6 +303,7 @@ jobs:
             echo "== boot 2 (data persisten, terukur) =="
             BOOTED=0
             rm -f boot.log /tmp/minidex-swipe
+            pkill -f input_server.py || true; sleep 1
             sudo chmod 666 /dev/vhost-vsock /dev/vhost-net 2>/dev/null || true
             adb disconnect vsock:3:5555 >/dev/null 2>&1 || true
             python3 scripts/input_server.py >> input-server.log 2>&1 &
