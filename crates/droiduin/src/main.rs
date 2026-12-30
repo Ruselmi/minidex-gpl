@@ -82,6 +82,7 @@ mod shortcuts;
 mod signers;
 mod stop;
 mod supervisor;
+mod tpm;
 mod translate;
 mod visibility;
 mod webview;
