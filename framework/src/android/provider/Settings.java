@@ -548,7 +548,9 @@ public final class Settings {
 
     /**
      * The value apps see. Keys Android moved from System to Secure or Global, or from Secure
-     * to Global, still read through their old namespace.
+     * to Global, still read through their old namespace; so does INSTALL_NON_MARKET_APPS,
+     * which moved from Global to Secure. The security settings a new device has off
+     * ({@link #offByDefault}) read "0" where the user set none.
      */
     static String stringOf(int ns, String name) {
         // ponytail: any key missing in System falls back to Secure, then Global (not only the
@@ -574,7 +576,34 @@ public final class Settings {
                 v = ime;
             }
         }
+        if (v == null && offByDefault(name)) {
+            if (ns == droiduin.settings.SystemSettings.GLOBAL) {
+                v = droiduin.settings.SystemSettings.get(droiduin.settings.SystemSettings.SECURE,
+                        name);
+            }
+            return v != null ? v : "0";
+        }
         return v;
+    }
+
+    /**
+     * Whether {@code name} is one of the settings that open a device up, which Android's
+     * settings provider (or, for adb, the system server) writes as off on a new user build
+     * device, so apps read them without a default.
+     */
+    private static boolean offByDefault(String name) {
+        if (name == null) {
+            return false;
+        }
+        switch (name) {
+            case Global.ADB_ENABLED:
+            case Global.DEVELOPMENT_SETTINGS_ENABLED:
+            case Secure.ALLOW_MOCK_LOCATION:
+            case Secure.INSTALL_NON_MARKET_APPS:
+                return true;
+            default:
+                return false;
+        }
     }
 
     static int intOf(int ns, String name, int def) {

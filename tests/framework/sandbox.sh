@@ -107,7 +107,10 @@
 #   os.version) are the device's, and the boot id is a stand-in, not the host's, that can't be
 #   written; /data, /data/data, /data/user(/0), /data/app, /data/local and /data/local/tmp
 #   can't be listed (as Android's modes keep an app from it), while the app's own data dir
-#   works by both its paths and another app's can't be opened;
+#   works by both its paths and another app's can't be opened; PATH is Android's, with none of
+#   the host's su, sudo or debuggers in it and a script's tools by name, SELinux reads
+#   enforcing, and the settings that open a device up (adb, developer options, mock
+#   locations, unknown sources) read off unless set;
 # - where setting the sandbox up fails (a user namespace whose limit allows no further one):
 #   the app isn't started (no code of it runs), the error names the cause and Full access,
 #   and its exit record says so for the hub; a run whose errors nobody reads (as from the app
@@ -628,7 +631,7 @@ ${opt:+($opt)}
 /sys/devices(/system(/(cpu|node)(/.*)?)?|/virtual(/net(/.*)?)?)?
 /sys/(kernel(/mm(/(transparent_hugepage|hugepages)(/.*)?)?)?|firmware(/acpi(/platform_profile)?)?)
 /sys/(class|class/(net|drm|power_supply|rfkill)(/.*)?|dev|dev/char(/[0-9]+:[0-9]+)?)
-/sys/(bus|bus/pci|bus/pci/devices(/.*)?|bus/iio(/devices(/iio:device[0-9]+)?)?|fs|fs/cgroup(/.*)?)
+/sys/(bus|bus/pci|bus/pci/devices(/.*)?|bus/iio(/devices(/iio:device[0-9]+)?)?|fs|fs/cgroup(/.*)?|fs/selinux(/enforce)?)
 /sys/module(/nvidia[^/]*(/initstate)?)?
 /dev/(null|zero|full|random|urandom|dri(/.*)?|nvidia.*|shm(/.*)?|fd|stdin|stdout|stderr)
 /run/(user(/[0-9]+)?|systemd(/resolve(/io\.systemd\.Resolve|/[a-z-]*resolv\.conf)?)?)
@@ -647,8 +650,17 @@ proc_paths=$(for p in /proc/cmdline /proc/bootconfig /proc/partitions /proc/disk
     /proc/driver/nvidia-uvm/gpus /proc/driver/nvidia-modeset/dpys; do
     [ -e "$p" ] && echo "$p"; done | paste -sd, -)
 host_boot=$(cat /proc/sys/kernel/random/boot_id)
+settings=$root/data/system/settings.toml
+[ ! -f "$settings" ] || cp "$settings" "$t/settings.kept"
 for answer in allow private; do
     printf '[app."%s"]\nstorage = "%s"\n' "$pkg" $answer > "$root/data/system/permissions.toml"
+    # The settings that open a device up: off unless set (the second run's, each in one
+    # namespace, which both read).
+    on=0
+    rm -f "$settings"
+    [ $answer = allow ] || { on=1
+        printf '[global]\nadb_enabled = "1"\ndevelopment_settings_enabled = "1"\n[secure]\nmock_location = "1"\ninstall_non_market_apps = "1"\n' \
+            > "$settings"; }
     target/debug/droiduin run --framework target/framework -J-Ddroiduin.headless=1 "$apk" \
         --component .MainActivity --extra readable=1 --extra "proc=$proc_paths" \
         > "$t/run-readable-$answer.log" 2>&1 ||
@@ -668,6 +680,14 @@ for answer in allow private; do
     check "$answer: /data dirs" "D/Sandbox: datadirs /data=E13 /data/data=E13 /data/user=E13 \
 /data/user/0=E13 /data/app=E13 /data/local=E13 /data/local/tmp=E13 own=ok own=ok other=E2" \
         "$(grep '^D/Sandbox: datadirs ' "$t/run-readable-$answer.log" || true)"
+    check "$answer: what tamper checks read" "D/Sandbox: posture PATH=/product/bin:\
+/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:\
+/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin found=[]
+D/Sandbox: posture script=d
+D/Sandbox: posture enforce=[1] native=[1] write=E30
+$(for s in adb_enabled development_settings_enabled mock_location install_non_market_apps; do
+    echo "D/Sandbox: posture $s global=$on,$on,$on secure=$on,$on,$on"; done)" \
+        "$(grep '^D/Sandbox: posture ' "$t/run-readable-$answer.log" || true)"
     grep -qx 'D/Sandbox: readable cgroup 0::/' "$t/run-readable-$answer.log" ||
         { echo "FAIL: $answer: the app's cgroup names the host's:" >&2
             grep 'readable cgroup' "$t/run-readable-$answer.log" >&2; fail=1; }
@@ -676,6 +696,8 @@ for answer in allow private; do
     [ -z "$found" ] || { echo "FAIL: $answer: the app can read outside what the view shows:" >&2
         echo "$found" | head -n 50 >&2; fail=1; }
 done
+rm -f "$settings"
+[ ! -f "$t/settings.kept" ] || mv "$t/settings.kept" "$settings"
 
 # "Open with" while the app runs: the second run hands the file to the running sandbox.
 printf 'second-doc' > "$t/home/doc2.txt"

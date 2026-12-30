@@ -76,6 +76,7 @@ public class MainActivity extends Activity {
         if (getIntent().getStringExtra("readable") != null) {
             proc(getIntent().getStringExtra("proc"));
             dataDirs();
+            posture();
             readable();
             finish();
             return;
@@ -1070,6 +1071,45 @@ public class MainActivity extends Activity {
         }
         b.append(" other=").append(nativeList("/data/data/com.example.other"));
         Log.d(TAG, b.toString());
+    }
+
+    /**
+     * What apps check for a tampered device: PATH and which of the host's programs its dirs
+     * hold, a script's tools by name, SELinux's mode, and the settings that open a device up,
+     * by the namespaces apps read them from.
+     */
+    private void posture() {
+        StringBuilder found = new StringBuilder();
+        for (String dir : System.getenv("PATH").split(":")) {
+            for (String tool : new String[] {"su", "sudo", "busybox", "gdb", "strace"}) {
+                if (new File(dir, tool).exists()) {
+                    found.append(' ').append(dir).append('/').append(tool);
+                }
+            }
+        }
+        Log.d(TAG, "posture PATH=" + System.getenv("PATH") + " found=[" + found + "]");
+        Log.d(TAG, "posture script=" + run("sh", "-c",
+                "printf 'a\\nb\\n' | grep b | sed s/b/c/ | tr c d | head -n 1"));
+        String enforce = "/sys/fs/selinux/enforce";
+        Log.d(TAG, "posture enforce=[" + javaRead(enforce) + "] native=[" + nativeRead(enforce)
+                + "] write=" + nativeWrite(enforce, "0"));
+        android.content.ContentResolver cr = getContentResolver();
+        for (String name : new String[] {"adb_enabled", "development_settings_enabled",
+                "mock_location", "install_non_market_apps"}) {
+            String global;
+            String secure;
+            try {
+                global = android.provider.Settings.Global.getString(cr, name) + ","
+                        + android.provider.Settings.Global.getInt(cr, name) + ","
+                        + android.provider.Settings.Global.getInt(cr, name, 7);
+                secure = android.provider.Settings.Secure.getString(cr, name) + ","
+                        + android.provider.Settings.Secure.getInt(cr, name) + ","
+                        + android.provider.Settings.Secure.getInt(cr, name, 7);
+            } catch (android.provider.Settings.SettingNotFoundException e) {
+                global = secure = e.toString();
+            }
+            Log.d(TAG, "posture " + name + " global=" + global + " secure=" + secure);
+        }
     }
 
     /** Trees logged only this deep ({@link #readable}): programs, and the app's own data. */

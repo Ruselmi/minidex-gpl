@@ -41,11 +41,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Android's `PATH` (`init.environ.rc`), then the host's program dirs, which the programs
-/// an app starts (a shell) are found in.
+/// Android's `PATH` (bionic's `_PATH_DEFPATH`), a sandboxed app's: the programs an app starts
+/// by name are the view's `/system/bin` ones (`crate::sandbox`), never the host's others.
 const PATH: &str = "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:\
-/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin:/usr/local/bin:\
-/usr/bin:/bin";
+/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin";
+
+/// The host's program dirs, after [`PATH`] without the sandbox: where no view is built there
+/// is no `/system/bin`, and the programs an app starts (a shell) are found here.
+const HOST_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// Variables kept from the launcher's environment.
 const KEPT: [&str; 23] = [
@@ -132,6 +135,8 @@ pub(crate) struct Dirs {
     pub cache: PathBuf,
     /// `TMPDIR`, or `None` to leave it out.
     pub tmp: Option<PathBuf>,
+    /// `PATH`.
+    path: String,
 }
 
 /// The neutral home the sandbox binds the desktop's settings and the user's fonts under.
@@ -152,6 +157,7 @@ impl Dirs {
             data: xdg("XDG_DATA_HOME", ".local/share"),
             cache,
             tmp: None,
+            path: format!("{PATH}:{HOST_PATH}"),
         }
     }
 
@@ -164,6 +170,7 @@ impl Dirs {
             data: home.join(".local/share"),
             cache,
             tmp: None,
+            path: PATH.to_owned(),
         }
     }
 }
@@ -271,7 +278,7 @@ pub(crate) fn apply(dirs: &Dirs, hidden: &Hidden) {
     if !kept.iter().any(|(n, _)| users_filter(n)) {
         kept.extend(VULKAN_LAYERS.iter().map(|&(n, v)| (n.into(), v.into())));
     }
-    kept.push(("PATH".into(), PATH.into()));
+    kept.push(("PATH".into(), dirs.path.clone().into()));
     kept.push(("XDG_CONFIG_HOME".into(), dirs.config.clone().into()));
     kept.push(("XDG_DATA_HOME".into(), dirs.data.clone().into()));
     kept.push(("XDG_CACHE_HOME".into(), dirs.cache.clone().into()));
@@ -356,6 +363,18 @@ mod tests {
         assert!(hidden.reveals(OsStr::new("/usr/share:/srv/al")));
         assert!(!hidden.reveals(OsStr::new("/usr/share/alsa")));
         assert!(!hidden.reveals(OsStr::new("al")));
+    }
+
+    /// Only a process without the sandbox finds the host's programs by name.
+    #[test]
+    fn a_sandboxed_path_has_no_host_dirs() {
+        let cache = PathBuf::from("/data/app/a/host-cache");
+        let on_host = |path: &str| {
+            path.split(':')
+                .any(|d| HOST_PATH.split(':').any(|h| d == h))
+        };
+        assert!(!on_host(&Dirs::sandboxed(cache.clone()).path));
+        assert!(on_host(&Dirs::host(Path::new("/p"), cache).path));
     }
 
     #[test]
