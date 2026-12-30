@@ -105,11 +105,12 @@ public class Process {
     }
     public static final int myTid() {
         // The Linux thread id, as on Android: /proc/thread-self links to <pid>/task/<tid>.
+        // Fall back to the JVM thread id on non-Linux hosts (Windows).
         try {
             return Integer.parseInt(java.nio.file.Files.readSymbolicLink(
                     java.nio.file.Path.of("/proc/thread-self")).getFileName().toString());
         } catch (java.io.IOException | NumberFormatException e) {
-            throw new IllegalStateException("no /proc/thread-self", e);
+            return (int) Thread.currentThread().threadId();
         }
     }
     public static final int myUid() {

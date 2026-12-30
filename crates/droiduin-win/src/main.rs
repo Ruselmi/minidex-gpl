@@ -1670,6 +1670,48 @@ fn cmd_run_jvm(
                                     "(Landroid/content/Context;)V",
                                     &[JValue::Object(&app)],
                                 );
+                                // Initialize Services & AppThread so Service/MediaController bindings work.
+                                let pkg_pm = env.new_string(pkg)?;
+                                if let Ok(pm) = env
+                                    .call_method(
+                                        &shared_res,
+                                        "packageManager",
+                                        "(Ljava/lang/String;Ljava/io/File;)Ldroiduin/app/ApplicationPackageManager;",
+                                        &[
+                                            JValue::Object(&JObject::from(pkg_pm)),
+                                            JValue::Object(&data_file),
+                                        ],
+                                    )
+                                    .and_then(|v| v.l())
+                                    && !pm.is_null()
+                                {
+                                    if env
+                                        .call_static_method(
+                                            "droiduin/app/Services",
+                                            "init",
+                                            "(Landroid/app/Application;Ldroiduin/app/ContextImpl;Ldroiduin/app/ApplicationPackageManager;)V",
+                                            &[
+                                                JValue::Object(&app),
+                                                JValue::Object(&app_ctx),
+                                                JValue::Object(&pm),
+                                            ],
+                                        )
+                                        .is_err()
+                                    {
+                                        let _ = env.exception_clear();
+                                    }
+                                }
+                                if env
+                                    .call_static_method(
+                                        "droiduin/app/AppThread",
+                                        "init",
+                                        "(Landroid/os/Looper;)V",
+                                        &[JValue::Object(looper)],
+                                    )
+                                    .is_err()
+                                {
+                                    let _ = env.exception_clear();
+                                }
                                 match env.call_method(&app, "onCreate", "()V", &[]) {
                                     Ok(_) => println!("  Application.onCreate(): OK"),
                                     Err(_) => {

@@ -86,7 +86,7 @@ pub fn takes_gpu_buffers() -> io::Result<bool> {
 /// The socket of display `name` (`WAYLAND_DISPLAY`), in runtime dir `dir` unless absolute.
 /// No name is no display: libwayland's default `wayland-0` would be the desktop's socket in
 /// a headless run that shares the user's runtime dir.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 fn socket_path(name: Option<OsString>, dir: Option<OsString>) -> io::Result<PathBuf> {
     let name = name
         .filter(|n| !n.is_empty())
