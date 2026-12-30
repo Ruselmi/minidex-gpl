@@ -33,7 +33,7 @@ final class KeystoreSpi extends KeyStoreSpi {
     @Override
     public Key engineGetKey(String alias, char[] password) {
         Keystore.Entry e = store().entry(alias);
-        return e != null ? e.key() : null;
+        return e != null ? e.handle() : null;
     }
 
     @Override
@@ -82,7 +82,14 @@ final class KeystoreSpi extends KeyStoreSpi {
         }
         int purposes;
         KeyLimits limits;
-        if (param instanceof KeyProtection protection) {
+        if (key instanceof AuthBoundKey) {
+            // Only a new certificate chain: its authorizations can't be changed (AOSP).
+            Keystore.Entry stored = stored(alias, key);
+            key = (PrivateKey) stored.key();
+            purposes = stored.purposes();
+            limits = stored.limits();
+        } else if (param instanceof KeyProtection protection) {
+            checkSecureDevice(protection);
             purposes = protection.getPurposes();
             limits = KeyLimits.imported(key.getAlgorithm(), protection);
         } else if (holds(alias, key)) {
@@ -109,6 +116,14 @@ final class KeystoreSpi extends KeyStoreSpi {
                     + param.getClass().getName() + ". Supported: "
                     + KeyProtection.class.getName());
         }
+        if (key instanceof AuthBoundKey) {
+            stored(alias, key);
+            if (param != null) {
+                throw new KeyStoreException("Modifying KeyStore-backed key using protection "
+                        + "parameters not supported");
+            }
+            return;
+        }
         if (param == null) {
             if (holds(alias, key)) return; // already stored here, as AOSP
             throw new KeyStoreException(
@@ -119,15 +134,35 @@ final class KeystoreSpi extends KeyStoreSpi {
                     "Only secret keys that export their key material are supported");
         }
         KeyProtection protection = (KeyProtection) param;
+        checkSecureDevice(protection);
         store().put(alias, new Keystore.Entry(Keystore.SECRET, System.currentTimeMillis(), key,
                 new Certificate[0], protection.getPurposes(),
                 KeyLimits.imported(key.getAlgorithm(), protection)));
     }
 
+    /** The entry of {@code alias}, which must hold {@code key}, a key of the store. */
+    private static Keystore.Entry stored(String alias, Key key) throws KeyStoreException {
+        Keystore.Entry e = store().entry(alias);
+        if (e == null || !key.equals(e.handle())) {
+            throw new KeyStoreException("Can only replace keys with same alias: " + alias);
+        }
+        return e;
+    }
+
+    /** Refuses a key that needs user authentication on a device without, as generating one. */
+    private static void checkSecureDevice(KeyProtection protection) throws KeyStoreException {
+        if (!protection.isUserAuthenticationRequired()) return;
+        try {
+            KeyGeneration.checkSecureDevice();
+        } catch (IllegalStateException e) {
+            throw new KeyStoreException(e);
+        }
+    }
+
     /** Whether {@code key} is the key stored under {@code alias}. */
     private static boolean holds(String alias, Key key) {
         Keystore.Entry e = store().entry(alias);
-        return e != null && key.equals(e.key());
+        return e != null && key.equals(e.handle());
     }
 
     @Override
@@ -201,17 +236,18 @@ final class KeystoreSpi extends KeyStoreSpi {
         Keystore.Entry e = store().entry(alias);
         if (e == null) return null;
         return switch (e.kind()) {
-            case Keystore.PRIVATE -> new KeyStore.PrivateKeyEntry((PrivateKey) e.key(),
+            case Keystore.PRIVATE -> new KeyStore.PrivateKeyEntry((PrivateKey) e.handle(),
                     e.chain().clone());
-            case Keystore.SECRET -> new KeyStore.SecretKeyEntry((SecretKey) e.key());
+            case Keystore.SECRET -> new KeyStore.SecretKeyEntry((SecretKey) e.handle());
             default -> new KeyStore.TrustedCertificateEntry(e.chain()[0]);
         };
     }
 
     /**
      * Imports an entry. Its {@link KeyProtection} is kept as the key's purposes and
-     * {@link KeyLimits}; the JDK's ciphers enforce none of it. A {@link WrappedKeyEntry} is unwrapped with a key already in
-     * the store ({@link WrappedKeyImport}).
+     * {@link KeyLimits}; of it only user authentication is enforced ({@link AuthBoundKey}). A
+     * {@link WrappedKeyEntry} is unwrapped with a key already in the store
+     * ({@link WrappedKeyImport}).
      */
     @Override
     public void engineSetEntry(String alias, KeyStore.Entry entry,

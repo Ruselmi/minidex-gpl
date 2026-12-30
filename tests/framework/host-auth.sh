@@ -7,9 +7,12 @@
 #     dismissed the prompt or failed, before it resumes. Polkit is asked for Droiduin's own
 #     action (packaging/com.droiduin.policy).
 #  3. A polkit without that action is asked for org.freedesktop.policykit.exec instead.
-# HostAuthTest (tests/framework/units.sh) covers the managers without a runtime, and
-# crates/droiduin/src/host_auth.rs polkit's and fprintd's answers. Skips without dbus-daemon
-# or python3.
+#  4. Keystore keys that need user authentication: refused without polkit; with it, one with a
+#     validity duration works once the credential is confirmed, and one without only for the
+#     operation BiometricPrompt authenticated.
+# HostAuthTest and AuthKeystoreTest (tests/framework/units.sh) cover the managers and the keys
+# without a runtime, and crates/droiduin/src/host_auth.rs polkit's and fprintd's answers. Skips
+# without dbus-daemon or python3.
 set -eu
 cd "$(dirname "$0")/../.."
 for tool in dbus-daemon python3; do
@@ -63,15 +66,15 @@ wait_for() { # wait_for <what> <command...>: up to 10 s
 }
 
 # The fake polkit: polkit.py <bus socket> <known|unknown>. Whether it knows Droiduin's action.
-# The user authenticates at the first prompt, dismisses the second and fails the third, each
-# after a second. Prints "ready", then every check: its action and flags.
+# The user authenticates at the first prompt, dismisses the second, fails the third and
+# authenticates at the fourth, each after a second. Prints "ready", then every check: its action and flags.
 cat > "$t/polkit.py" << 'PY'
 import os, socket, struct, sys, time
 
 OURS = b"com.droiduin.authenticate"
 FAILED = "org.freedesktop.PolicyKit1.Error.Failed"
 # authorized, challenge, a detail
-PROMPTS = [(1, 0, "x"), (0, 0, "polkit.dismissed"), (0, 0, "x")]
+PROMPTS = [(1, 0, "x"), (0, 0, "polkit.dismissed"), (0, 0, "x"), (1, 0, "x")]
 
 
 def pad(b, n):
@@ -185,6 +188,7 @@ run() { # run <log>: runs the app to its end; its lines in $got
     timeout 120 "$d" run --framework target/framework -J-Ddroiduin.headless=1 \
         com.example.hostauth > "$t/$1.log" 2>&1 || fail "$1: the app failed"
     got=$(sed -n 's/^D\/HostAuth: //p' "$t/$1.log")
+    keys=$(sed -n 's/^D\/HostAuthKeys: //p' "$t/$1.log")
 }
 check() { # check <name> <want> <got>
     [ "$2" = "$3" ] || fail "$1: want
@@ -197,6 +201,8 @@ $3"
 run insecure
 check "without polkit" "secure false
 no intent" "$got"
+check "keys without polkit" "timed refused IllegalStateException
+per use refused IllegalStateException" "$keys"
 
 # --- 2. and 3. polkit with and without Droiduin's action --------------------------------------
 dbus-daemon --config-file=tests/hub/bus.conf --address="unix:path=$bus" --nofork \
@@ -222,6 +228,15 @@ resume
 pause
 main loop runs
 result 3 canceled data=null main=true" "$(echo "$got" | sed '/^result 3/q')"
+    check "$policy: keys" "timed created true 60
+per use created true 0
+timed before UserNotAuthenticatedException
+per use before IllegalBlockSizeException < UserNotAuthenticatedException
+timed after ok
+per use after another authentication IllegalBlockSizeException < UserNotAuthenticatedException
+prompt succeeded 1
+per use authenticated ok
+per use again SignatureException < UserNotAuthenticatedException" "$keys"
     kill $polkit
     wait $polkit 2> /dev/null || true
     polkit=
@@ -231,9 +246,10 @@ result 3 canceled data=null main=true" "$(echo "$got" | sed '/^result 3/q')"
     esac
     check "$policy: prompts" "$want
 $want
+$want
 $want" "$(grep ' 1$' "$t/polkit-$policy.log")"
 done
 if grep -q policykit.exec "$t/polkit-known.log"; then
     fail "the fallback action was checked although polkit knows Droiduin's"
 fi
-echo "ok: host-auth (no credential, authenticated, dismissed, failed, both polkit actions)"
+echo "ok: host-auth (no credential, authenticated, dismissed, failed, both polkit actions, keys)"

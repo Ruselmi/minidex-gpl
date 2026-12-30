@@ -108,6 +108,9 @@ public class BiometricPrompt {
             executor.execute(() -> callback.onAuthenticationError(error, message(error)));
             return;
         }
+        // What keystore keys this unlocks: the operation the crypto object is in now.
+        Object operation = crypto == null ? null
+                : droiduin.security.UserAuth.operation(crypto.mCrypto);
         Request request = new Request(usable);
         cancel.setOnCancelListener(request);
         Thread thread = new Thread(() -> {
@@ -118,6 +121,7 @@ public class BiometricPrompt {
                     return;
                 }
                 if (result > 0) {
+                    droiduin.security.UserAuth.authenticated(result, operation);
                     callback.onAuthenticationSucceeded(new AuthenticationResult(crypto, result));
                 } else {
                     callback.onAuthenticationError(-result, message(-result));
@@ -135,7 +139,12 @@ public class BiometricPrompt {
      */
     @droiduin.Internal
     public static boolean confirmDeviceCredential() {
-        return new Request(BiometricManager.Host.CREDENTIAL).run() > 0;
+        int result = new Request(BiometricManager.Host.CREDENTIAL).run();
+        if (result <= 0) {
+            return false;
+        }
+        droiduin.security.UserAuth.authenticated(result, null);
+        return true;
     }
 
     /** AOSP's message for {@code error}. */
@@ -382,7 +391,11 @@ public class BiometricPrompt {
         }
     }
 
-    /** One of the objects it wraps, or an operation handle; handed back on success. */
+    /**
+     * One of the objects it wraps, or an operation handle; handed back on success. That also
+     * unlocks a cipher, signature or MAC with a keystore key that needs user authentication, for
+     * one operation.
+     */
     public static final class CryptoObject {
         private final Object mCrypto;
         private final long mOperationHandle;

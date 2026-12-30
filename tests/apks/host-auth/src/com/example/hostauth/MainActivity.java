@@ -12,7 +12,8 @@ import android.util.Log;
  * Confirms the device credential three times, one after the other, through
  * KeyguardManager.createConfirmDeviceCredentialIntent, then finishes; finishes at once when it
  * returns null. Logs (tag "HostAuth") each result, its own pauses and resumes, and that its main
- * loop runs while the user is asked.
+ * loop runs while the user is asked. {@link Keys} uses keystore keys that need authentication
+ * before, between and after.
  */
 public class MainActivity extends Activity {
     private static final String TAG = "HostAuth";
@@ -25,6 +26,7 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         KeyguardManager km = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
         Log.d(TAG, "secure " + km.isDeviceSecure());
+        Keys.create();
         confirm(1);
     }
 
@@ -45,10 +47,13 @@ public class MainActivity extends Activity {
         Log.d(TAG, "result " + request + " "
                 + (result == RESULT_OK ? "ok" : result == RESULT_CANCELED ? "canceled" : result)
                 + " data=" + data + " main=" + (Looper.myLooper() == Looper.getMainLooper()));
+        if (request == 1) {
+            Keys.useTimed("after");
+        }
         if (request < TIMES) {
             confirm(request + 1);
         } else {
-            finish();
+            Keys.usePerUse(this, this::finish);
         }
     }
 

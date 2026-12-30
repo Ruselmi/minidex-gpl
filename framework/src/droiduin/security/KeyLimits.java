@@ -17,17 +17,27 @@ import java.util.Date;
  * What a keystore key was created for besides its purposes, as its {@link KeyInfo} reports it:
  * digests, paddings and block modes, validity dates and origin. Nothing enforces these (the
  * JDK's ciphers and signatures run on the keys), but apps pick a cipher by them (Microsoft's
- * sign-in library reads the encryption paddings).
+ * sign-in library reads the encryption paddings). Only user authentication is enforced
+ * ({@link AuthBoundKey}); its duration and type are 0 when it isn't required.
  */
 record KeyLimits(int origin, String[] digests, String[] encryptionPaddings,
         String[] signaturePaddings, String[] blockModes, Date start, Date originationEnd,
-        Date consumptionEnd, boolean unlockedDeviceRequired, int maxUsageCount) {
+        Date consumptionEnd, boolean unlockedDeviceRequired, int maxUsageCount,
+        boolean userAuthenticationRequired, int userAuthenticationValidityDurationSeconds,
+        int userAuthenticationType) {
     private static final String[] NONE = {};
     /** Every {@code KeyProperties.PURPOSE_*} bit. */
     private static final int ALL_PURPOSES = KeyProperties.PURPOSE_ENCRYPT
             | KeyProperties.PURPOSE_DECRYPT | KeyProperties.PURPOSE_SIGN
             | KeyProperties.PURPOSE_VERIFY | KeyProperties.PURPOSE_WRAP_KEY
             | KeyProperties.PURPOSE_AGREE_KEY | KeyProperties.PURPOSE_ATTEST_KEY;
+
+    KeyLimits {
+        if (!userAuthenticationRequired) {
+            userAuthenticationValidityDurationSeconds = 0;
+            userAuthenticationType = 0;
+        }
+    }
 
     /** Those of a key of {@code algorithm} generated with {@code spec}. */
     static KeyLimits generated(String algorithm, KeyGenParameterSpec spec) {
@@ -36,7 +46,9 @@ record KeyLimits(int origin, String[] digests, String[] encryptionPaddings,
                 spec.getEncryptionPaddings(), spec.getSignaturePaddings(), spec.getBlockModes(),
                 spec.getKeyValidityStart(), spec.getKeyValidityForOriginationEnd(),
                 spec.getKeyValidityForConsumptionEnd(), spec.isUnlockedDeviceRequired(),
-                spec.getMaxUsageCount());
+                spec.getMaxUsageCount(), spec.isUserAuthenticationRequired(),
+                spec.getUserAuthenticationValidityDurationSeconds(),
+                spec.getUserAuthenticationType());
     }
 
     /** Those of a key of {@code algorithm} imported with {@code protection}. */
@@ -48,7 +60,10 @@ record KeyLimits(int origin, String[] digests, String[] encryptionPaddings,
                 protection.getBlockModes(), protection.getKeyValidityStart(),
                 protection.getKeyValidityForOriginationEnd(),
                 protection.getKeyValidityForConsumptionEnd(),
-                protection.isUnlockedDeviceRequired(), protection.getMaxUsageCount());
+                protection.isUnlockedDeviceRequired(), protection.getMaxUsageCount(),
+                protection.isUserAuthenticationRequired(),
+                protection.getUserAuthenticationValidityDurationSeconds(),
+                protection.getUserAuthenticationType());
     }
 
     /**
@@ -91,7 +106,8 @@ record KeyLimits(int origin, String[] digests, String[] encryptionPaddings,
             }
         }
         return new KeyLimits(origin, digests(algorithm, digests), encryption, signature, modes,
-                null, null, null, false, KeyProperties.UNRESTRICTED_USAGE_COUNT);
+                null, null, null, false, KeyProperties.UNRESTRICTED_USAGE_COUNT,
+                false, 0, 0);
     }
 
     /** An HMAC key has the one digest its algorithm names; others keep {@code given}. */
@@ -103,10 +119,11 @@ record KeyLimits(int origin, String[] digests, String[] encryptionPaddings,
 
     /** The {@link KeyInfo} of {@code entry}, a key with these limits, stored as {@code alias}. */
     KeyInfo info(String alias, Keystore.Entry entry) {
-        // Software keys that need no user authentication: the only ones this keystore makes.
+        // Software keys: the only ones this keystore makes.
         return new KeyInfo(alias, false, origin, size(entry.key()), start, originationEnd,
                 consumptionEnd, entry.purposes() & ALL_PURPOSES, encryptionPaddings,
-                signaturePaddings, digests, blockModes, false, 0, 0, false, false,
+                signaturePaddings, digests, blockModes, userAuthenticationRequired,
+                userAuthenticationValidityDurationSeconds, userAuthenticationType, false, false,
                 unlockedDeviceRequired, false, false, false,
                 KeyProperties.SECURITY_LEVEL_SOFTWARE, maxUsageCount);
     }
@@ -117,6 +134,7 @@ record KeyLimits(int origin, String[] digests, String[] encryptionPaddings,
         return key.getEncoded().length * 8;
     }
 
+    /** All but the user authentication, which has its own part of the file. */
     void write(DataOutputStream out) throws IOException {
         out.writeByte(origin);
         for (String[] list : new String[][] {digests, encryptionPaddings, signaturePaddings,
@@ -134,7 +152,20 @@ record KeyLimits(int origin, String[] digests, String[] encryptionPaddings,
 
     static KeyLimits read(DataInputStream in) throws IOException {
         return new KeyLimits(in.readByte(), strings(in), strings(in), strings(in), strings(in),
-                date(in), date(in), date(in), in.readBoolean(), in.readInt());
+                date(in), date(in), date(in), in.readBoolean(), in.readInt(), false, 0, 0);
+    }
+
+    void writeAuthentication(DataOutputStream out) throws IOException {
+        out.writeBoolean(userAuthenticationRequired);
+        out.writeInt(userAuthenticationValidityDurationSeconds);
+        out.writeInt(userAuthenticationType);
+    }
+
+    /** These limits with the user authentication {@link #writeAuthentication} wrote. */
+    KeyLimits readAuthentication(DataInputStream in) throws IOException {
+        return new KeyLimits(origin, digests, encryptionPaddings, signaturePaddings, blockModes,
+                start, originationEnd, consumptionEnd, unlockedDeviceRequired, maxUsageCount,
+                in.readBoolean(), in.readInt(), in.readInt());
     }
 
     private static String[] strings(DataInputStream in) throws IOException {

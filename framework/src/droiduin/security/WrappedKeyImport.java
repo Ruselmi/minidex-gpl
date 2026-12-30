@@ -61,6 +61,7 @@ final class WrappedKeyImport {
     private static final int UNSUPPORTED_DIGEST = -12;
     private static final int INCOMPATIBLE_DIGEST = -13;
     private static final int UNSUPPORTED_KEY_FORMAT = -17;
+    private static final int KEY_USER_NOT_AUTHENTICATED = -26;
     private static final int VERIFICATION_FAILED = -30;
     private static final int INVALID_ARGUMENT = -38;
     private static final int UNKNOWN_ERROR = -1000;
@@ -101,6 +102,12 @@ final class WrappedKeyImport {
         }
         if ((wrapping.purposes() & KeyProperties.PURPOSE_WRAP_KEY) == 0) {
             throw failure(INCOMPATIBLE_PURPOSE, null);
+        }
+        // Without a validity duration nothing can authenticate this one use.
+        if (wrapping.handle() instanceof AuthBoundKey bound
+                && (bound.authSeconds() <= 0
+                        || !UserAuth.recent(bound.authType(), bound.authSeconds()))) {
+            throw failure(KEY_USER_NOT_AUTHENTICATED, null);
         }
         if (parts.length < 3 || !KeyProperties.ENCRYPTION_PADDING_RSA_OAEP
                 .equalsIgnoreCase(parts[2])) {

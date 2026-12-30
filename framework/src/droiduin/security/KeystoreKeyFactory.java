@@ -19,8 +19,8 @@ import javax.crypto.SecretKeyFactorySpi;
 /**
  * {@code KeyFactory} and {@code SecretKeyFactory} of the {@code AndroidKeyStore} provider: how
  * apps read the {@link KeyInfo} of a key in the store. As on Android they neither create keys
- * nor export the material of private and secret keys. The store's keys are plain JCA keys, so
- * one is recognized by finding it in the store.
+ * nor export the material of private and secret keys. The store's keys are plain JCA keys (but
+ * see {@link AuthBoundKey}), so one is recognized by finding it in the store.
  */
 final class KeystoreKeyFactory {
     private KeystoreKeyFactory() {
