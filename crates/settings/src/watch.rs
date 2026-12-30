@@ -7,6 +7,7 @@
 //! while idle, and it sees the rename that [`Store::save`] does. The directory is watched,
 //! not the file, because each save replaces the file's inode.
 
+#[cfg(target_os = "linux")]
 use std::{
     ffi::OsStr,
     io,
@@ -16,7 +17,19 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+#[cfg(not(target_os = "linux"))]
+use std::{
+    io,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::Duration,
+};
 
+#[cfg(target_os = "linux")]
 use rustix::{
     event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll},
     fs::inotify::{self, CreateFlags, WatchFlags},
@@ -24,15 +37,18 @@ use rustix::{
 
 use crate::{
     effective::{self, Effective},
-    host,
     host::Host,
     permissions::{self, Permissions},
     store::{Namespace, Store},
 };
+#[cfg(target_os = "linux")]
+use crate::host;
+#[cfg(target_os = "linux")]
 use dbus_lite::Connection;
 
 /// Changes arriving within this window are applied together (a desktop theme switch sends
 /// several portal signals).
+#[cfg(target_os = "linux")]
 const COALESCE: Duration = Duration::from_millis(50);
 
 /// Everything the settings say at one moment.
@@ -126,13 +142,19 @@ impl Snapshot {
 
 /// A running watch; dropping it stops the thread.
 pub struct Watcher {
+    #[cfg(target_os = "linux")]
     stop: OwnedFd,
+    #[cfg(not(target_os = "linux"))]
+    stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Watcher {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
         let _ = rustix::io::write(&self.stop, &1u64.to_ne_bytes());
+        #[cfg(not(target_os = "linux"))]
+        self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -145,6 +167,7 @@ impl Drop for Watcher {
 ///
 /// Without a session bus the watch covers the store only; if the bus goes away later, host
 /// values freeze at their last state.
+#[cfg(target_os = "linux")]
 pub fn watch(
     store_path: &Path,
     on_change: impl FnMut(&Snapshot) + Send + 'static,
@@ -207,6 +230,55 @@ pub fn watch(
     ))
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn watch(
+    store_path: &Path,
+    mut on_change: impl FnMut(&Snapshot) + Send + 'static,
+) -> io::Result<(Watcher, Snapshot)> {
+    let dir = store_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let permissions_path = permissions::beside(store_path);
+    let snapshot = Snapshot::build(
+        Store::load(store_path)?,
+        Host::detect(),
+        Permissions::load(&permissions_path)?,
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let store_path = store_path.to_owned();
+    let mut last = snapshot.clone();
+    let thread = thread::Builder::new()
+        .name("settings-watch".into())
+        .spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(100));
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                let store = Store::load(&store_path).unwrap_or_else(|_| last.store.clone());
+                let host = Host::detect();
+                let permissions =
+                    Permissions::load(&permissions_path).unwrap_or_else(|_| last.permissions.clone());
+                let next = Snapshot::build(store, host, permissions);
+                if next != last {
+                    on_change(&next);
+                    last = next;
+                }
+            }
+        })?;
+    Ok((
+        Watcher {
+            stop,
+            thread: Some(thread),
+        },
+        snapshot,
+    ))
+}
+
+#[cfg(target_os = "linux")]
 struct Loop {
     store_path: PathBuf,
     /// The store's and the permissions' file names.
@@ -218,6 +290,7 @@ struct Loop {
     last: Snapshot,
 }
 
+#[cfg(target_os = "linux")]
 impl Loop {
     fn run(mut self, mut on_change: impl FnMut(&Snapshot)) {
         loop {

@@ -8,26 +8,33 @@
 //! header = object id, then size << 16 | opcode; strings are a length including the NUL, padded
 //! to 4 bytes).
 
-use std::{
-    env,
-    ffi::OsString,
-    io,
-    io::{Read, Write},
-    os::unix::net::UnixStream,
-    path::PathBuf,
-    time::Duration,
-};
+#[cfg(unix)]
+use std::env;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::time::Duration;
+#[cfg(any(unix, test))]
+use std::{ffi::OsString, path::PathBuf};
+use std::io;
 
 /// The compositor's answer must come back within this; it normally takes well under 1 ms.
+#[cfg(unix)]
 const TIMEOUT: Duration = Duration::from_secs(1);
 
+#[cfg(unix)]
 const DISPLAY: u32 = 1;
+#[cfg(unix)]
 const REGISTRY: u32 = 2;
+#[cfg(unix)]
 const CALLBACK: u32 = 3;
 
 /// See the module docs. Errors when there is no compositor to ask (no `WAYLAND_DISPLAY`, or
 /// it is only reachable through an inherited `WAYLAND_SOCKET`, which belongs to the process's
 /// real connection).
+#[cfg(unix)]
 pub fn takes_gpu_buffers() -> io::Result<bool> {
     if env::var_os("WAYLAND_SOCKET").is_some() {
         return Err(io::Error::other(
@@ -68,9 +75,18 @@ pub fn takes_gpu_buffers() -> io::Result<bool> {
     }
 }
 
+#[cfg(not(unix))]
+pub fn takes_gpu_buffers() -> io::Result<bool> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Wayland compositor check is Linux-only",
+    ))
+}
+
 /// The socket of display `name` (`WAYLAND_DISPLAY`), in runtime dir `dir` unless absolute.
 /// No name is no display: libwayland's default `wayland-0` would be the desktop's socket in
 /// a headless run that shares the user's runtime dir.
+#[cfg(any(unix, test))]
 fn socket_path(name: Option<OsString>, dir: Option<OsString>) -> io::Result<PathBuf> {
     let name = name
         .filter(|n| !n.is_empty())
@@ -86,6 +102,7 @@ fn socket_path(name: Option<OsString>, dir: Option<OsString>) -> io::Result<Path
 }
 
 /// A `wl_registry.global(name, interface, version)` body names a GPU buffer interface.
+#[cfg(any(unix, test))]
 fn is_gpu_buffer_global(body: &[u8]) -> bool {
     let Some(len) = body.get(4..8) else {
         return false;
@@ -122,6 +139,7 @@ mod tests {
         assert!(!is_gpu_buffer_global(&[0; 6]));
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_display_name_is_no_display() {
         let some = |s: &str| Some(OsString::from(s));

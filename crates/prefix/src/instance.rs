@@ -19,6 +19,7 @@
 //! its exit work runs) adds a second line, `ending` ([`Primary::set_ending`], read by
 //! [`ending`]), so what shows apps as running can follow what the user sees.
 
+#[cfg(unix)]
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
@@ -29,6 +30,15 @@ use std::{
             net::{UnixListener, UnixStream},
         },
     },
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+#[cfg(not(unix))]
+use std::{
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -49,19 +59,31 @@ pub enum Instance {
 
 /// The primary's lock and listening socket.
 pub struct Primary {
+    #[cfg(unix)]
     lock: File,
-    /// The length of the lock file's pid line.
+    #[cfg(unix)]
     pid_line: u64,
+    #[cfg(not(unix))]
+    _lock: File,
+    #[cfg(not(unix))]
+    ending_path: std::path::PathBuf,
+    #[cfg(unix)]
     listener: UnixListener,
+    #[cfg(not(unix))]
+    listener: TcpListener,
 }
 
 /// One message from a later process. Reply with [`Request::reply`].
 pub struct Request {
     pub message: Vec<String>,
+    #[cfg(unix)]
     stream: UnixStream,
+    #[cfg(not(unix))]
+    stream: TcpStream,
 }
 
 /// Becomes the primary for `<dir>/<name>`, or hands `message` to the running one.
+#[cfg(unix)]
 pub fn claim(dir: &Path, name: &str, message: &[String]) -> io::Result<Instance> {
     fs::create_dir_all(dir)?;
     let dir_fd = File::open(dir)?;
@@ -112,6 +134,50 @@ pub fn claim(dir: &Path, name: &str, message: &[String]) -> io::Result<Instance>
     }
 }
 
+/// Becomes the primary for `<dir>/<name>`, or hands `message` to the running one.
+#[cfg(not(unix))]
+pub fn claim(dir: &Path, name: &str, message: &[String]) -> io::Result<Instance> {
+    fs::create_dir_all(dir)?;
+    let lock_path = dir.join(format!("{name}.lock"));
+    let port_path = dir.join(format!("{name}.port"));
+    let pid_path = dir.join(format!("{name}.pid"));
+    let ending_path = dir.join(format!("{name}.ending"));
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                let _ = fs::remove_file(&ending_path);
+                fs::write(&pid_path, format!("{}\n", std::process::id()))?;
+                let listener = TcpListener::bind(("127.0.0.1", 0))?;
+                let port = listener.local_addr()?.port();
+                fs::write(&port_path, format!("{port}\n"))?;
+                return Ok(Instance::Primary(Primary {
+                    _lock: lock,
+                    ending_path,
+                    listener,
+                }));
+            }
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        if let Ok(reply) = forward_tcp(&port_path, message, WAIT) {
+            return Ok(Instance::Forwarded(reply));
+        }
+        if Instant::now() > deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{}: the running instance does not answer", dir.display()),
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Whether a primary holds `<dir>/<name>`, without becoming one or creating anything: a
 /// shared lock tried for a moment (a [`claim`] racing it retries).
 pub fn running(dir: &Path, name: &str) -> bool {
@@ -121,6 +187,7 @@ pub fn running(dir: &Path, name: &str) -> bool {
 
 /// Whether the primary holding `<dir>/<name>` says it is ending ([`Primary::set_ending`]);
 /// false when no one holds it.
+#[cfg(unix)]
 pub fn ending(dir: &Path, name: &str) -> bool {
     let Ok(text) = fs::read(dir.join(format!("{name}.lock"))) else {
         return false;
@@ -129,16 +196,28 @@ pub fn ending(dir: &Path, name: &str) -> bool {
     rest == ENDING && running(dir, name)
 }
 
+#[cfg(not(unix))]
+pub fn ending(dir: &Path, name: &str) -> bool {
+    dir.join(format!("{name}.ending")).is_file() && running(dir, name)
+}
+
 /// Hands `message` to the primary of `<dir>/<name>`, if one listens, and returns its reply,
 /// waiting at most `timeout` for it; never becomes the primary.
+#[cfg(unix)]
 pub fn send(dir: &Path, name: &str, message: &[String], timeout: Duration) -> io::Result<String> {
     let dir_fd = File::open(dir)?;
     let sock = format!("/proc/self/fd/{}/{name}.sock", dir_fd.as_raw_fd());
     forward_within(&sock, message, timeout)
 }
 
+#[cfg(not(unix))]
+pub fn send(dir: &Path, name: &str, message: &[String], timeout: Duration) -> io::Result<String> {
+    forward_tcp(&dir.join(format!("{name}.port")), message, timeout)
+}
+
 /// The pid of the process holding `<dir>/<name>`'s lock, when it has the lock file open
 /// (so a pid reused since is never returned); `None` when no one holds it.
+#[cfg(unix)]
 pub fn holder(dir: &Path, name: &str) -> Option<i32> {
     let path = dir.join(format!("{name}.lock"));
     if !running(dir, name) {
@@ -154,12 +233,46 @@ pub fn holder(dir: &Path, name: &str) -> Option<i32> {
     has_it.then_some(pid)
 }
 
+#[cfg(not(unix))]
+pub fn holder(dir: &Path, name: &str) -> Option<i32> {
+    if !running(dir, name) {
+        return None;
+    }
+    let text = fs::read_to_string(dir.join(format!("{name}.pid"))).ok()?;
+    text.lines().next()?.trim().parse().ok()
+}
+
+#[cfg(unix)]
 fn forward(sock: &str, message: &[String]) -> io::Result<String> {
     forward_within(sock, message, WAIT)
 }
 
+#[cfg(unix)]
 fn forward_within(sock: &str, message: &[String], timeout: Duration) -> io::Result<String> {
     let mut stream = UnixStream::connect(sock)?;
+    stream.set_read_timeout(Some(timeout))?;
+    let mut out = Vec::new();
+    for s in message {
+        out.extend_from_slice(s.as_bytes());
+        out.push(0);
+    }
+    stream.write_all(&out)?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_line(&mut reply)?;
+    if reply.is_empty() {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(reply.trim_end().to_owned())
+}
+
+#[cfg(not(unix))]
+fn forward_tcp(port_path: &Path, message: &[String], timeout: Duration) -> io::Result<String> {
+    let port: u16 = fs::read_to_string(port_path)?
+        .trim()
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad port file"))?;
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(timeout))?;
     let mut out = Vec::new();
     for s in message {
@@ -183,22 +296,43 @@ impl Primary {
     /// (the `run` that waits for the app); this one still says whether the primary is ending
     /// ([`Primary::set_ending`]).
     pub fn reopen(&mut self, dir: &Path, name: &str) -> io::Result<()> {
-        self.lock = File::options()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join(format!("{name}.lock")))?;
+        #[cfg(unix)]
+        {
+            self.lock = File::options()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(dir.join(format!("{name}.lock")))?;
+        }
+        #[cfg(not(unix))]
+        {
+            self.ending_path = dir.join(format!("{name}.ending"));
+        }
         Ok(())
     }
 
     /// Says whether this primary is ending (see the module docs): every process sharing the
     /// lock (a forked child holds it too) writes the same file.
     pub fn set_ending(&self, ending: bool) -> io::Result<()> {
-        use std::os::unix::fs::FileExt as _;
-        self.lock.set_len(self.pid_line)?;
-        if ending {
-            self.lock.write_all_at(ENDING, self.pid_line)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt as _;
+            self.lock.set_len(self.pid_line)?;
+            if ending {
+                self.lock.write_all_at(ENDING, self.pid_line)?;
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            if ending {
+                fs::write(&self.ending_path, ENDING)
+            } else {
+                match fs::remove_file(&self.ending_path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    r => r,
+                }
+            }
+        }
     }
 
     /// Waits for the next message. A connection that sends a malformed message (not UTF-8)
@@ -248,6 +382,7 @@ impl Primary {
 
 /// The listening socket, for a process that only watches it (the app supervisor, while no
 /// app process serves it).
+#[cfg(unix)]
 impl std::os::fd::AsFd for Primary {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.listener.as_fd()
@@ -310,7 +445,17 @@ mod tests {
             panic!("first claim is not the primary");
         };
         // Connects, sends part of a message and never finishes it.
+        #[cfg(unix)]
         let mut stalled = UnixStream::connect(dir.join("app.sock")).unwrap();
+        #[cfg(not(unix))]
+        let mut stalled = {
+            let port: u16 = fs::read_to_string(dir.join("app.port"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            TcpStream::connect(("127.0.0.1", port)).unwrap()
+        };
         stalled.write_all(b"--action").unwrap();
         let start = Instant::now();
         let err = primary.accept_within(Duration::from_millis(100)).err();

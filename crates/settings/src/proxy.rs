@@ -30,9 +30,10 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write as _},
     net::{IpAddr, Ipv6Addr},
-    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
 };
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 
 use crate::store::{is_blank_or_comment, parse_entry, push_quoted};
 
@@ -281,11 +282,11 @@ impl SocksLogin {
         let tmp = PathBuf::from(tmp);
         let _ = fs::remove_file(&tmp);
         let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut file = opts.open(&tmp)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             fs::rename(&tmp, path)
@@ -300,6 +301,7 @@ impl SocksLogin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
@@ -382,8 +384,11 @@ mod tests {
             password: "p\"w\\d".into(),
         };
         SocksLogin::save(&path, Some(&login)).unwrap();
-        let mode = fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert_eq!(SocksLogin::load(&path).unwrap(), Some(login.clone()));
         assert!(!format!("{login:?}").contains("p\\\"w"));
         SocksLogin::save(&path, None).unwrap();

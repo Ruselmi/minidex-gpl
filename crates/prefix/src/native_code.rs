@@ -15,12 +15,23 @@
 //! translates in `lib/arm64/`). [`migrate_flat`] moves such an install's into place.
 
 use std::{
-    ffi::CString,
+    ffi::OsStr,
     fs::{self, File},
     io,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
+
+fn starts_with_dot(name: &OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        name.as_bytes().starts_with(b".")
+    }
+    #[cfg(not(unix))]
+    {
+        name.to_string_lossy().starts_with('.')
+    }
+}
 
 /// The app dir's library dir, Android's `nativeLibraryRootDir`: a dir per instruction set,
 /// and the stamp ([`STAMP`]).
@@ -116,9 +127,24 @@ pub fn migrate_flat(app_dir: &Path, device_isa: &'static str) -> io::Result<bool
         }
         return Ok(false);
     }
-    // flock(LOCK_EX) on the old dir: a run that waited for it finds the new one in its place.
-    let lock = File::open(&lib)?;
-    lock.lock()?;
+    // flock(LOCK_EX) on the old dir (Unix) or a sibling lock file (Windows, where an open
+    // directory handle prevents renaming it).
+    #[cfg(unix)]
+    let _lock = {
+        let lock = File::open(&lib)?;
+        lock.lock()?;
+        lock
+    };
+    #[cfg(not(unix))]
+    let _lock = {
+        let lock = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(app_dir.join(".lib.migrate.lock"))?;
+        lock.lock()?;
+        lock
+    };
     if !is_flat(&lib)? {
         return Ok(false);
     }
@@ -144,7 +170,7 @@ fn is_flat(lib: &Path) -> io::Result<bool> {
     };
     for e in entries {
         let e = e?;
-        if !e.file_type()?.is_dir() && !e.file_name().as_bytes().starts_with(b".") {
+        if !e.file_type()?.is_dir() && !starts_with_dot(&e.file_name()) {
             return Ok(true);
         }
     }
@@ -165,7 +191,7 @@ fn stage_layout(lib: &Path, stage: &Path, isa: &str) -> io::Result<()> {
                 let f = f?;
                 fs::hard_link(f.path(), to.join(f.file_name()))?;
             }
-        } else if name.as_bytes().starts_with(b".") {
+        } else if starts_with_dot(&name) {
             fs::hard_link(e.path(), stage.join(&name))?;
         } else {
             fs::hard_link(e.path(), stage.join(isa).join(&name))?;
@@ -177,24 +203,29 @@ fn stage_layout(lib: &Path, stage: &Path, isa: &str) -> io::Result<()> {
 /// Swaps dirs `a` and `b` in one step where the file system can; else in three renames,
 /// through `a` with the extension `old`.
 fn exchange(a: &Path, b: &Path) -> io::Result<()> {
-    let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other);
-    let (ca, cb) = (c(a)?, c(b)?);
-    // SAFETY: plain syscall on two C strings.
-    let r = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            ca.as_ptr(),
-            libc::AT_FDCWD,
-            cb.as_ptr(),
-            libc::RENAME_EXCHANGE,
-        )
-    };
-    if r == 0 {
-        return Ok(());
-    }
-    let e = io::Error::last_os_error();
-    if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
-        return Err(e);
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other);
+        let (ca, cb) = (c(a)?, c(b)?);
+        // SAFETY: plain syscall on two C strings.
+        let r = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                ca.as_ptr(),
+                libc::AT_FDCWD,
+                cb.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+            return Err(e);
+        }
     }
     let old: PathBuf = a.with_extension("old");
     remove_if_there(&old)?;
@@ -251,7 +282,11 @@ mod tests {
                 if p.is_dir() {
                     todo.push(p);
                 } else {
-                    let rel = p.strip_prefix(dir).unwrap().display().to_string();
+                    let rel = p
+                        .strip_prefix(dir)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
                     out.push((rel, fs::read_to_string(&p).unwrap()));
                 }
             }

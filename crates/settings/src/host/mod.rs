@@ -17,13 +17,16 @@
 
 mod kde;
 mod locale;
+#[cfg(target_os = "linux")]
 mod portal;
 
 use std::{env, path::PathBuf};
 
 use crate::store::{NightMode, TimeFormat};
+#[cfg(target_os = "linux")]
 use dbus_lite::Connection;
 
+#[cfg(target_os = "linux")]
 pub(crate) use portal::{is_setting_changed, subscribe};
 
 /// Host desktop settings. Plain data, so tests and the hub can build one directly.
@@ -48,10 +51,20 @@ impl Host {
         if mocked() {
             return Host::default();
         }
-        Host::detect_with(Connection::session().ok().as_mut())
+        #[cfg(target_os = "linux")]
+        {
+            Host::detect_with(Connection::session().ok().as_mut())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut host = Host::default();
+            host.locales = locale::from_env(|name| env::var(name).ok());
+            host
+        }
     }
 
     /// [`Host::detect`] over an existing bus connection (the watcher reuses its own).
+    #[cfg(target_os = "linux")]
     pub(crate) fn detect_with(conn: Option<&mut Connection>) -> Host {
         if mocked() {
             return Host::default();
@@ -78,6 +91,7 @@ pub(crate) fn mocked() -> bool {
 }
 
 /// `$XDG_CONFIG_HOME`, else `~/.config`.
+#[cfg(target_os = "linux")]
 fn config_dir() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .filter(|d| !d.is_empty())

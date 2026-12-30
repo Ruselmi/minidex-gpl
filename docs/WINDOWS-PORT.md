@@ -45,6 +45,61 @@ tangan APK), `crates/apigen`, dan framework Java `framework/src/android/`
 Belum teruji jalan di Windows asli (VM ini Linux tanpa Windows/Wine) —
 build terverifikasi, perilaku jendela/input menunggu uji di laptop.
 
+## Tahap 2 — selesai di branch ini (Windows MSVC)
+
+Semua fondasi lintas-platform dan sub-crate inti kini ter-build dan lulus
+`cargo test` langsung di Windows (`x86_64-pc-windows-msvc`), tanpa memutus
+jalur Linux:
+
+1. **`crates/platform`** (crate baru, nol dependensi luar):
+   - `default_data_dir()` (`$HOME/.droiduin` vs `%LOCALAPPDATA%\Droiduin`).
+   - `jvm_library_relpath()` (`lib/server/libjvm.so` vs `bin/server/jvm.dll`)
+     dan `java_exe_relpath()` (`bin/java` vs `bin/java.exe`).
+   - `ipc::IpcEndpoint` (Unix socket vs `\\.\pipe\droiduin-<name>`).
+   - `process::{is_pid_alive, terminate_pid, JobObject}` (POSIX `kill` vs
+     Win32 `OpenProcess`/`TerminateProcess`/`CreateJobObjectW` +
+     `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+2. **`crates/prefix`** (port Windows penuh):
+   - `libc` dipindah ke `[target.'cfg(unix)'.dependencies]`.
+   - Default root Windows `%LOCALAPPDATA%\Droiduin` (fallback `%USERPROFILE%\.droiduin`).
+   - `instance.rs`: backend `#[cfg(not(unix))]` berbasis lockfile + loopback
+     TCP (`127.0.0.1:0`) dengan file sidecar `.port`/`.pid`/`.ending`.
+   - `native_code.rs`: lock sibling `.lib.migrate.lock` agar `rename` folder
+     tidak kena `Access is denied` di Windows, fallback 3-rename.
+   - `components.rs`: normalisasi `\` → `/` saat verifikasi `SHA256SUMS`.
+   - `logs.rs` & `last_exit.rs`: guard mode/symlink Unix di `#[cfg(unix)]`.
+3. **`crates/gpu-driver`** & **`crates/settings`**:
+   - `gpu-driver`: `compositor.rs` `UnixStream` + test Unix di-gate.
+   - `settings`: `dbus-lite` dan `rustix` dipindah ke
+     `[target.'cfg(target_os = "linux")'.dependencies]`; `heap::ram_mb()`
+     pakai `GlobalMemoryStatusEx` (FFI `kernel32`); `watch()` pakai polling
+     thread ringan di non-Linux; `documents.rs` terima path absolut `/` maupun
+     path host Windows.
+4. **`crates/win32-host`** (refaktor library API):
+   - Diekspos sebagai library (`src/lib.rs`: `WindowConfig`, `PointerButton`,
+     `HostEvent`, `HostWindow::{create, poll_events, present_bgra, hwnd,
+     dpi_scale, client_size}`, `validate_bgra_buffer`) + binary tipis
+     (`src/main.rs`).
+5. **`crates/droiduin/Cargo.toml`**:
+   - Dependensi Linux (`dbus-lite`, `libc`, `pipewire`, `rustix`,
+     `smithay-client-toolkit`, `wayland-client`, `wayland-egl`, `xkbcommon`)
+     dan fitur `skia-safe` (`egl`, `wayland`, `x11`) di-gate ke
+     `[target.'cfg(target_os = "linux")'.dependencies]`.
+   - Ditambahkan `platform` dan `[target.'cfg(target_os = "windows")'.dependencies]`
+     (`win32-host`).
+
+### Hasil verifikasi Windows MSVC (`x86_64-pc-windows-msvc`)
+
+- `apk`: **51 passed; 0 failed** (2 ignored butuh `framework-res.apk`)
+- `gpu-driver`: **16 passed; 0 failed**
+- `platform`: **5 passed; 0 failed**
+- `prefix`: **44 passed; 0 failed**
+- `settings`: **117 passed; 0 failed**
+- `win32-host`: **3 passed; 0 failed**
+- `apigen --bin apigen`: **13 passed; 0 failed** (`tests/gen.rs` butuh JDK 21)
+- `dex2class`: **81 passed; 7 failed** (hanya `\r\n` vs `\n` dari `java.exe` Windows)
+- Release build: `droiduin-win32-host.exe` **1,224.6 KB**, `apigen.exe` **1,530.9 KB**
+
 ## Tahap berikutnya (urutan kerja)
 
 1. **Lapisan `platform`** di crate utama: pisahkan IPC (named pipe),

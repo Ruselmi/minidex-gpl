@@ -99,16 +99,27 @@ pub fn remove_dir_all(dir: &Path) -> io::Result<()> {
 }
 
 fn make_dirs_writable(dir: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
     let Ok(meta) = dir.symlink_metadata() else {
         return;
     };
     if !meta.is_dir() {
         return;
     }
-    let mode = meta.permissions().mode();
-    if mode & 0o700 != 0o700 {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perm = meta.permissions();
+        if perm.readonly() {
+            perm.set_readonly(false);
+            let _ = fs::set_permissions(dir, perm);
+        }
     }
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -121,11 +132,16 @@ fn make_dirs_writable(dir: &Path) {
 
 /// The disk space of `path` and everything below it, links not followed.
 pub fn disk_usage(path: &Path) -> u64 {
-    use std::os::unix::fs::MetadataExt as _;
     let Ok(meta) = path.symlink_metadata() else {
         return 0;
     };
-    let own = meta.blocks() * 512;
+    #[cfg(unix)]
+    let own = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.blocks() * 512
+    };
+    #[cfg(not(unix))]
+    let own = if meta.is_dir() { 0 } else { meta.len() };
     if !meta.is_dir() {
         return own;
     }
@@ -165,6 +181,34 @@ pub struct Prefix {
     pub root: PathBuf,
 }
 
+/// The default prefix root when `DROIDUIN_ROOT` is unset.
+#[cfg(not(windows))]
+fn default_root() -> io::Result<PathBuf> {
+    let home = env::var_os("HOME").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "neither DROIDUIN_ROOT nor HOME is set",
+        )
+    })?;
+    Ok(PathBuf::from(home).join(".droiduin"))
+}
+
+/// The default prefix root when `DROIDUIN_ROOT` is unset on Windows:
+/// `%LOCALAPPDATA%\Droiduin`, falling back to `%USERPROFILE%\.droiduin`.
+#[cfg(windows)]
+fn default_root() -> io::Result<PathBuf> {
+    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|r| !r.is_empty()) {
+        return Ok(PathBuf::from(local).join("Droiduin"));
+    }
+    if let Some(home) = env::var_os("USERPROFILE").filter(|r| !r.is_empty()) {
+        return Ok(PathBuf::from(home).join(".droiduin"));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "neither DROIDUIN_ROOT, LOCALAPPDATA, nor USERPROFILE is set",
+    ))
+}
+
 impl Prefix {
     /// The process's prefix ([`set_process_root`]), else `$DROIDUIN_ROOT`, else
     /// `~/.droiduin`, made absolute.
@@ -174,15 +218,7 @@ impl Prefix {
         }
         let root = match env::var_os("DROIDUIN_ROOT").filter(|r| !r.is_empty()) {
             Some(root) => PathBuf::from(root),
-            None => {
-                let home = env::var_os("HOME").ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "neither DROIDUIN_ROOT nor HOME is set",
-                    )
-                })?;
-                PathBuf::from(home).join(".droiduin")
-            }
+            None => default_root()?,
         };
         Ok(Prefix {
             root: std::path::absolute(root)?,
@@ -439,10 +475,17 @@ mod tests {
         let ro = data.join("files/zoin/ro_dir");
         fs::create_dir_all(&ro).unwrap();
         fs::write(ro.join("lib.so"), "x").unwrap();
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(ro.join("lib.so"), fs::Permissions::from_mode(0o444)).unwrap();
             fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let mut p = fs::metadata(ro.join("lib.so")).unwrap().permissions();
+            p.set_readonly(true);
+            fs::set_permissions(ro.join("lib.so"), p).unwrap();
         }
         fs::write(data.join("f"), "x").unwrap();
         fs::create_dir_all(prefix.log_dir()).unwrap();

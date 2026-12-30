@@ -18,10 +18,11 @@
 
 use std::{
     fs, io,
-    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
 /// Earlier runs' logs kept beside the current one: `.log.1` (the run before) and `.log.2`.
 pub const KEPT_RUNS: u32 = 2;
@@ -36,11 +37,18 @@ pub fn make_private_dir(dir: &Path) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent)?;
     }
-    match fs::DirBuilder::new().mode(DIR_MODE).create(dir) {
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        r => r?,
+    #[cfg(unix)]
+    {
+        match fs::DirBuilder::new().mode(DIR_MODE).create(dir) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            r => r?,
+        }
+        set_mode(dir, DIR_MODE)
     }
-    set_mode(dir, DIR_MODE)
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
 }
 
 /// Starts a new log at `path`: the earlier ones move up a run (`.log` to `.log.1`, ...),
@@ -61,12 +69,12 @@ pub fn rotate(path: &Path) -> io::Result<fs::File> {
         }
     }
     expire(path, SystemTime::now())?;
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(FILE_MODE)
-        .open(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(FILE_MODE);
+    let file = opts.open(path)?;
+    #[cfg(unix)]
     // `mode` applies only to a file this call creates.
     file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
     Ok(file)
@@ -193,11 +201,17 @@ fn too_old(path: &Path, now: SystemTime) -> bool {
         .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > MAX_AGE))
 }
 
+#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     let meta = fs::metadata(path)?;
     if meta.permissions().mode() & 0o7777 != mode {
         fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
@@ -222,6 +236,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
@@ -240,6 +255,7 @@ mod tests {
     fn rotation_keeps_two_runs_private() {
         let dir = dir("rotate");
         fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         let log = dir.join("a.b.log");
         // An older version's logs: nine runs, world-readable.
@@ -256,6 +272,7 @@ mod tests {
         assert!(!numbered(&log, 3).exists());
         assert!(!numbered(&log, 9).exists());
         assert!(dir.join("a.b.c.log").exists() && dir.join("a.b.log.x").exists());
+        #[cfg(unix)]
         assert_eq!((mode(&dir), mode(&log)), (0o700, 0o600));
 
         // A run a week ago goes at the next rotation.
@@ -266,11 +283,13 @@ mod tests {
         // A crash report, private wherever it came from; it goes with the logs.
         let hs_err = dir.join("hs_err.log");
         fs::write(&hs_err, "SIGSEGV").unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&hs_err, fs::Permissions::from_mode(0o644)).unwrap();
         let report = crash_report(&log);
         assert_eq!(report, dir.join("a.b.crash.txt"));
         keep_crash_report(&hs_err, &report).unwrap();
         assert_eq!(fs::read_to_string(&report).unwrap(), "SIGSEGV");
+        #[cfg(unix)]
         assert_eq!(mode(&report), 0o600);
         assert!(!hs_err.exists());
 
@@ -283,15 +302,19 @@ mod tests {
     #[test]
     fn tidy_applies_retention_and_modes_to_every_log() {
         let dir = dir("tidy");
+        #[cfg(unix)]
         fs::DirBuilder::new()
             .mode(0o755)
             .recursive(true)
             .create(&dir)
             .unwrap();
+        #[cfg(not(unix))]
+        fs::create_dir_all(&dir).unwrap();
         for name in [
             "a.log", "a.log.1", "a.log.2", "a.log.3", "a.log.9", "b.log", "old.log",
         ] {
             fs::write(dir.join(name), "x").unwrap();
+            #[cfg(unix)]
             fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o644)).unwrap();
         }
         age(&dir.join("old.log"), 30);
@@ -301,8 +324,11 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_str().unwrap())
             .collect();
         assert_eq!(names, ["a.log", "a.log.1", "a.log.2", "b.log"]);
-        assert!(left.iter().all(|p| mode(p) == 0o600));
-        assert_eq!(mode(&dir), 0o700);
+        #[cfg(unix)]
+        {
+            assert!(left.iter().all(|p| mode(p) == 0o600));
+            assert_eq!(mode(&dir), 0o700);
+        }
         // Again: nothing changes.
         assert_eq!(tidy(&dir, SystemTime::now()).unwrap(), left);
         fs::remove_dir_all(dir).unwrap();

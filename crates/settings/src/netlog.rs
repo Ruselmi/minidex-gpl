@@ -34,9 +34,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write as _},
     net::IpAddr,
-    os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
 };
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 
 use crate::firewall::Transport;
 
@@ -404,24 +405,44 @@ fn invalid(package: &str) -> io::Error {
 
 /// The directory (made `0700`) locked for writing: held until the file returned closes.
 fn lock(dir: &Path) -> io::Result<File> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nofollow())
-        .open(dir.join(".lock"))?;
-    lock.lock()?;
-    Ok(lock)
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nofollow())
+            .open(dir.join(".lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(".lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
 }
 
 /// `O_NOFOLLOW`: a planted symlink is never written through.
+#[cfg(target_os = "linux")]
 fn nofollow() -> i32 {
     rustix::fs::OFlags::NOFOLLOW.bits() as i32
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn nofollow() -> i32 {
+    0
 }
 
 /// Appends `entries` to `package`'s log in `dir` (see the module docs), compacting the file
@@ -433,12 +454,11 @@ pub fn append(dir: &Path, package: &str, entries: &[Entry], now: u64) -> io::Res
     let path = path(dir, package).ok_or_else(|| invalid(package))?;
     let text: String = entries.iter().map(Entry::line).collect();
     let _lock = lock(dir)?;
-    let mut file = OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(nofollow())
-        .open(&path)?;
+    let mut opts = OpenOptions::new();
+    opts.append(true).create(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(nofollow());
+    let mut file = opts.open(&path)?;
     file.write_all(text.as_bytes())?;
     if file.metadata()?.len() > COMPACT_AT {
         drop(file);
@@ -453,11 +473,11 @@ fn compact(path: &Path, now: u64) -> io::Result<()> {
     let text: String = entries.iter().map(Entry::line).collect();
     let tmp = path.with_extension("log.tmp");
     let _ = fs::remove_file(&tmp);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp)?;
     file.write_all(text.as_bytes())?;
     drop(file);
     fs::rename(&tmp, path)
@@ -521,6 +541,7 @@ pub fn clear(dir: &Path, package: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     fn conn(ip: &str, port: u16, outcome: Outcome) -> Key {
@@ -698,9 +719,13 @@ mod tests {
         f.write_all(b"c\t1\t2").unwrap();
         let out = read(&dir, "org.x", now).unwrap();
         assert_eq!(out, [delta(5, "a.test")]);
+        #[cfg(unix)]
         let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&path), 0o600);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&path), 0o600);
+        }
         assert_eq!(packages(&dir), ["org.x"]);
         assert!(read(&dir, "org.none", now).unwrap().is_empty());
 
@@ -716,6 +741,7 @@ mod tests {
             .collect();
         append(&dir, "org.x", &many, now).unwrap();
         assert!(fs::metadata(&path).unwrap().len() < COMPACT_AT);
+        #[cfg(unix)]
         assert_eq!(mode(&path), 0o600);
         let out = read(&dir, "org.x", now).unwrap();
         assert_eq!(out.len(), MAX_ENTRIES);

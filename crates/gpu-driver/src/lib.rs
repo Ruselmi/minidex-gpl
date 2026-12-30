@@ -518,6 +518,7 @@ mod tests {
         assert_eq!(library_path("{}"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn reads_render_node_drivers() {
         let root = std::env::temp_dir().join(format!("gpu-driver-test-{}", std::process::id()));

@@ -395,12 +395,15 @@ mod tests {
         fs::write(&path, "status 1\nreason boom\n").unwrap();
         assert!(LastExit::read(&path).unwrap().unwrap().logged);
         // A link the app left at the temporary name is replaced, not written through.
-        let victim = dir.join("victim");
-        fs::write(&victim, "mine").unwrap();
-        std::os::unix::fs::symlink(&victim, path.with_extension("tmp")).unwrap();
-        record.write(&path).unwrap();
-        assert_eq!(fs::read_to_string(&victim).unwrap(), "mine");
-        assert_eq!(LastExit::read(&path).unwrap().unwrap().status, 10);
+        #[cfg(unix)]
+        {
+            let victim = dir.join("victim");
+            fs::write(&victim, "mine").unwrap();
+            std::os::unix::fs::symlink(&victim, path.with_extension("tmp")).unwrap();
+            record.write(&path).unwrap();
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "mine");
+            assert_eq!(LastExit::read(&path).unwrap().unwrap().status, 10);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -19,9 +19,10 @@ use std::{
     collections::BTreeSet,
     fs, io,
     io::{BufReader, Read as _},
-    os::unix::fs::PermissionsExt as _,
     path::{Component as PathPart, Path, PathBuf},
 };
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 
 use sha2::{Digest as _, Sha256};
 
@@ -287,8 +288,11 @@ pub(crate) fn unpack(archive: &Path, to: &Path) -> io::Result<String> {
                     fs::create_dir_all(parent)?;
                 }
                 io::copy(&mut entry, &mut fs::File::create(&out)?)?;
-                let mode = entry.header().mode().unwrap_or(0o644) & 0o755 | 0o600;
-                fs::set_permissions(&out, fs::Permissions::from_mode(mode))?;
+                #[cfg(unix)]
+                {
+                    let mode = entry.header().mode().unwrap_or(0o644) & 0o755 | 0o600;
+                    fs::set_permissions(&out, fs::Permissions::from_mode(mode))?;
+                }
             }
             _ => return Err(invalid("a link or special file")),
         }
@@ -322,10 +326,14 @@ pub(crate) fn check(dir: &Path) -> Result<BTreeSet<String>, String> {
     while let Some(d) = dirs.pop() {
         for entry in fs::read_dir(&d).map_err(|e| e.to_string())? {
             let path = entry.map_err(|e| e.to_string())?.path();
-            let name = path.strip_prefix(dir).unwrap_or(&path).to_string_lossy();
+            let name = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
             match fs::symlink_metadata(&path) {
                 Ok(m) if m.is_dir() => dirs.push(path.clone()),
-                Ok(m) if m.is_file() && (name == SUMS || listed.contains(&*name)) => {}
+                Ok(m) if m.is_file() && (name == SUMS || listed.contains(&name)) => {}
                 _ => return Err(format!("{name}: not in {SUMS}")),
             }
         }

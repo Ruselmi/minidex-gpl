@@ -4,6 +4,7 @@
 //! `max_heap`), read at the app's next launch. The choices stop at a quarter of the
 //! machine's RAM, the JVM's own default limit.
 
+#[cfg(not(windows))]
 use std::fs;
 
 /// The limit of apps without their own choice, in MB.
@@ -12,12 +13,49 @@ pub const DEFAULT_MB: u32 = 512;
 /// The limits a user may choose, in MB.
 pub const CHOICES_MB: [u32; 4] = [DEFAULT_MB, 1024, 2048, 4096];
 
-/// The machine's RAM in MB (`MemTotal` in `/proc/meminfo`); `None` when unreadable.
+/// The machine's RAM in MB (`MemTotal` in `/proc/meminfo` on Linux, `GlobalMemoryStatusEx`
+/// on Windows); `None` when unreadable.
+#[cfg(not(windows))]
 pub fn ram_mb() -> Option<u64> {
     let info = fs::read_to_string("/proc/meminfo").ok()?;
     let line = info.lines().find(|l| l.starts_with("MemTotal:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb >> 10)
+}
+
+#[cfg(windows)]
+pub fn ram_mb() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some(status.ull_total_phys >> 20)
 }
 
 /// The largest limit a machine with `ram_mb` allows: a quarter of it, never below the

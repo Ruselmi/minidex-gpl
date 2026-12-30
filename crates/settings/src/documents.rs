@@ -31,13 +31,13 @@ pub struct DocumentGrant {
 impl DocumentGrant {
     /// Whether `key` (an app table's key) names a grant rather than a permission.
     pub(crate) fn is_key(key: &str) -> bool {
-        key.starts_with('/')
+        key.starts_with('/') || Path::new(key).is_absolute()
     }
 
     /// The grant stored under `key` with `value`; `None` when either is malformed.
     pub(crate) fn parse(key: &str, value: &str) -> Option<DocumentGrant> {
         let path = Path::new(key);
-        if !path.is_absolute() {
+        if !key.starts_with('/') && !path.is_absolute() {
             return None;
         }
         let mut words = value.split_whitespace();
