@@ -139,8 +139,8 @@ jobs:
           mkdir -p "$BUNDLE/system/lib64" "$BUNDLE/system/lib" "$BUNDLE/system/bin" "$BUNDLE/system/etc"
           # 1) runtime translator + proxy x86_64
           find "$ROOT/lib64" -maxdepth 1 -type f \
-            \( -name 'libndk_translation*.so' -o -name 'libberberis*.so' -o -name 'libhoudini*.so' \) \
-            -exec cp -a {} "$BUNDLE/system/lib64/" \;
+            \( -name 'libndk_translation*.so' -o -name 'libberberis*.so' -o -name 'libhoudini*.so' -o -name 'libproxy_*' \) \
+            -exec sudo cp -a {} "$BUNDLE/system/lib64/" \;
           # 2) proxy 32-bit bila ada
           find "$ROOT/lib" -maxdepth 1 -type f \
             \( -name 'libndk_translation*.so' -o -name 'libberberis*.so' -o -name 'libhoudini*.so' \) \
