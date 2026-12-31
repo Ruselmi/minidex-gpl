@@ -26,6 +26,12 @@ on:
         type: choice
         options: ["false", "true"]
         default: "false"
+      strip_webview:
+        description: "Hapus WebView (~204 MB). false = simpan WebView (Via/browser butuh ini)"
+        required: false
+        type: choice
+        options: ["false", "true"]
+        default: "false"
 
 jobs:
   build:
@@ -201,10 +207,13 @@ jobs:
         run: |
           chmod +x scripts/strip-android-image.sh
           SHA=$(cut -d' ' -f1 native-bridge-bundle.sha256)
+          STRIP_WV="0"
+          if [ "${{ inputs.strip_webview }}" = "true" ]; then STRIP_WV="1"; fi
           sudo env "PATH=$PWD/otatools/bin:$PATH" \
             "LD_LIBRARY_PATH=$PWD/otatools/lib64" \
             "PROFILE=${{ inputs.profile || 'ultralight' }}" \
             "MINIDEX_LOGCAT=${{ inputs.logcat == 'true' && '1' || '0' }}" \
+            "STRIP_WEBVIEW=$STRIP_WV" \
             "NATIVE_BRIDGE_BUNDLE=$PWD/native-bridge-bundle.tar.gz" \
             "NATIVE_BRIDGE_SHA256=$SHA" \
             ./scripts/strip-android-image.sh ./in/super.raw.img ./out
