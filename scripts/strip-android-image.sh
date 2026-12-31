@@ -44,11 +44,9 @@ case "$PROFILE" in
 esac
 # WebView: dipertahankan di complete (banyak aplikasi membutuhkannya),
 # dibuang di minimal kecuali STRIP_WEBVIEW diatur eksplisit.
-if [ "$PROFILE" = "ultralight" ]; then
-  # Keputusan Rayhan: WebView DIHAPUS di ultra light (modul opsional
-  # belakangan), tidak bisa ditimpa STRIP_WEBVIEW=0.
-  STRIP_WEBVIEW=1
-elif [ -z "${STRIP_WEBVIEW:-}" ]; then
+if [ -z "${STRIP_WEBVIEW:-}" ]; then
+  # Default: WebView dibuang di ultralight/minimal, dipertahankan di complete.
+  # Bisa ditimpa eksplisit (STRIP_WEBVIEW=0) — Via/browser butuh WebView.
   if [ "$PROFILE" = "complete" ]; then STRIP_WEBVIEW=0; else STRIP_WEBVIEW=1; fi
 fi
 case "$PROFILE" in
