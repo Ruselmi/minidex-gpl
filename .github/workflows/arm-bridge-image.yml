@@ -1,0 +1,207 @@
+name: Android 17 + ARM Native Bridge (libndk_translation)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "Build ID Cuttlefish di ci.android.com"
+        required: false
+        default: "17174557"
+      profile:
+        description: "Profil strip (ultralight disarankan)"
+        required: false
+        type: choice
+        options:
+          - ultralight
+          - complete
+          - minimal
+        default: ultralight
+      sdk_image:
+        description: "Paket system image emulator yang membawa libndk_translation"
+        required: false
+        default: "system-images;android-canary-20261007;google_apis_ps16k;x86_64"
+      logcat:
+        description: "Suntik service logcat ke console serial"
+        required: false
+        type: choice
+        options: ["false", "true"]
+        default: "false"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install image tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq erofs-utils android-sdk-libsparse-utils curl unzip zstd \
+            e2fsprogs openjdk-17-jre-headless
+          mkfs.erofs --help 2>&1 | grep -E 'file-contexts|mount-point' || \
+            echo "WARN: mkfs.erofs tanpa --file-contexts/--mount-point"
+
+      - name: Install lpunpack/lpmake from otatools.zip
+        run: |
+          BUILD_ID="${{ inputs.build_id || '17174557' }}"
+          OTA_URL="https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_x86_64_only_phone-userdebug/latest/raw/otatools.zip"
+          mkdir -p ./otatools
+          curl -fL -o otatools.zip "$OTA_URL"
+          unzip -oq otatools.zip "bin/lpunpack" "bin/lpmake" "bin/simg2img" "lib64/*" -d ./otatools
+          chmod +x ./otatools/bin/*
+          rm -f otatools.zip
+          ls -lh ./otatools/bin/
+
+      - name: Install Android emulator system image (sdkmanager)
+        env:
+          SDK_IMAGE: ${{ inputs.sdk_image || 'system-images;android-canary-20261007;google_apis_ps16k;x86_64' }}
+        run: |
+          export ANDROID_HOME="$HOME/android-sdk"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl -fsSL -o cmdtools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q cmdtools.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKM" --sdk_root="$ANDROID_HOME" --list | grep -iE 'ps16k|canary' | head -20 || true
+          "$SDKM" --sdk_root="$ANDROID_HOME" --channel=3 "$SDK_IMAGE" 2>&1 | tail -20 || \
+            "$SDKM" --sdk_root="$ANDROID_HOME" "$SDK_IMAGE"
+          find "$ANDROID_HOME/system-images" -maxdepth 4 -name 'system.img' -exec ls -lh {} \;
+
+      - name: Extract ARM native bridge bundle
+        run: |
+          export ANDROID_HOME="$HOME/android-sdk"
+          SIMG="$PWD/otatools/bin/simg2img"
+          IMG=$(find "$ANDROID_HOME/system-images" -name 'system.img' | head -n 1)
+          test -n "$IMG" || { echo "system.img tidak ditemukan" >&2; exit 1; }
+          echo "system.img: $IMG"
+          MAGIC=$(head -c 4 "$IMG" | od -An -tx1 | tr -d ' \n')
+          echo "magic: $MAGIC"
+          if [ "$MAGIC" = "3aff26ed" ]; then
+            LD_LIBRARY_PATH="$PWD/otatools/lib64" "$SIMG" "$IMG" "$PWD/emulator-system.raw.img"
+          else
+            cp "$IMG" "$PWD/emulator-system.raw.img"
+          fi
+          file "$PWD/emulator-system.raw.img"
+          MNT="$PWD/mnt-emu"
+          mkdir -p "$MNT"
+          sudo mount -o loop,ro "$PWD/emulator-system.raw.img" "$MNT" || \
+            sudo mount -o loop,ro -t ext4 "$PWD/emulator-system.raw.img" "$MNT"
+          echo "--- kandidat bridge di lib64 ---"
+          ls "$MNT/system/lib64" | grep -iE 'ndk|translat|berberis|arm|houdini' || true
+          ls "$MNT/system/lib" | grep -iE 'ndk|translat|berberis|arm|houdini' || true
+          ls -d "$MNT/system/lib64/arm64" "$MNT/system/lib/arm" 2>/dev/null || true
+          echo "--- props referensi ---"
+          grep -E 'native.bridge|ro.product.cpu.abilist|native_bridge|dalvik.vm.isa' \
+            "$MNT/system/build.prop" "$MNT/system/etc/build.prop" 2>/dev/null || true
+
+          BUNDLE="$PWD/bundle"
+          rm -rf "$BUNDLE"
+          mkdir -p "$BUNDLE/system/lib64" "$BUNDLE/system/lib" "$BUNDLE/system/bin" "$BUNDLE/system/etc"
+          # 1) runtime translator + proxy x86_64
+          find "$MNT/system/lib64" -maxdepth 1 -type f \
+            \( -name 'libndk_translation*.so' -o -name 'libberberis*.so' -o -name 'libhoudini*.so' \) \
+            -exec cp -a {} "$BUNDLE/system/lib64/" \;
+          # 2) proxy 32-bit bila ada
+          find "$MNT/system/lib" -maxdepth 1 -type f \
+            \( -name 'libndk_translation*.so' -o -name 'libberberis*.so' -o -name 'libhoudini*.so' \) \
+            -exec cp -a {} "$BUNDLE/system/lib/" \; 2>/dev/null || true
+          # 3) guest libs ARM64 (libc, libm, ...)
+          [ -d "$MNT/system/lib64/arm64" ] && cp -a "$MNT/system/lib64/arm64" "$BUNDLE/system/lib64/"
+          [ -d "$MNT/system/lib/arm" ] && cp -a "$MNT/system/lib/arm" "$BUNDLE/system/lib/"
+          # 4) binfmt_misc register files (bila ada)
+          [ -d "$MNT/system/etc/binfmt_misc" ] && cp -a "$MNT/system/etc/binfmt_misc" "$BUNDLE/system/etc/"
+          # 5) helper/proxy di /system/bin (arm64_*, arm_*, *ndk_translation*, *berberis*)
+          find "$MNT/system/bin" -maxdepth 1 -type f \
+            \( -name 'arm64_*' -o -name 'arm_*' -o -name '*ndk_translation*' -o -name '*berberis*' -o -name '*houdini*' \) \
+            -exec cp -a {} "$BUNDLE/system/bin/" \; 2>/dev/null || true
+          # 6) ld.config.arm64.txt (bila ada)
+          for f in "$MNT/system/etc/ld.config.arm64.txt" "$MNT/system/etc/ld.config.arm.txt"; do
+            [ -f "$f" ] && cp -a "$f" "$BUNDLE/system/etc/"
+          done
+          sudo umount "$MNT"
+
+          echo "--- isi bundle ---"
+          find "$BUNDLE" -maxdepth 4 | head -60
+          du -sh "$BUNDLE"
+          test -f "$BUNDLE/system/lib64/libndk_translation.so" || {
+            echo "libndk_translation.so tidak ada di image emulator" >&2; exit 1; }
+          tar -czf native-bridge-bundle.tar.gz -C "$BUNDLE" system
+          sha256sum native-bridge-bundle.tar.gz | tee native-bridge-bundle.sha256
+          ls -lh native-bridge-bundle.tar.gz
+
+      - name: Upload native bridge bundle (debug)
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-bridge-bundle
+          path: |
+            native-bridge-bundle.tar.gz
+            native-bridge-bundle.sha256
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Download & unsparse Cuttlefish super.img
+        run: |
+          BUILD_ID="${{ inputs.build_id || '17174557' }}"
+          URL="https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_x86_64_only_phone-userdebug/latest/raw/aosp_cf_x86_64_only_phone-img-${BUILD_ID}.zip"
+          mkdir -p ./in
+          curl -fL -o cf.zip "$URL"
+          unzip -oq cf.zip super.img -d ./in
+          rm -f cf.zip
+          LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/simg2img ./in/super.img ./in/super.raw.img
+          rm -f ./in/super.img
+          ls -lh ./in/
+
+      - name: Run strip-android-image.sh dengan native bridge
+        run: |
+          chmod +x scripts/strip-android-image.sh
+          SHA=$(cut -d' ' -f1 native-bridge-bundle.sha256)
+          sudo env "PATH=$PWD/otatools/bin:$PATH" \
+            "LD_LIBRARY_PATH=$PWD/otatools/lib64" \
+            "PROFILE=${{ inputs.profile || 'ultralight' }}" \
+            "MINIDEX_LOGCAT=${{ inputs.logcat == 'true' && '1' || '0' }}" \
+            "NATIVE_BRIDGE_BUNDLE=$PWD/native-bridge-bundle.tar.gz" \
+            "NATIVE_BRIDGE_SHA256=$SHA" \
+            ./scripts/strip-android-image.sh ./in/super.raw.img ./out
+
+      - name: Verify super-slim.img
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" ./out
+          python3 - <<'PY'
+          import glob
+          img = glob.glob('out/super-slim*.img')[0]
+          print('image:', img)
+          with open(img, 'rb') as f:
+              magic = f.read(4).hex()
+          print('magic awal:', magic)
+          assert magic != '3aff26ed', 'output masih Android sparse!'
+          print('OK: output RAW, bukan sparse')
+          PY
+          IMG=$(ls ./out/super-slim*.img)
+          python3 scripts/lpdump.py "$IMG" | tee ./out/lpdump.txt || true
+          ls -lh "$IMG"
+          echo "PROFILE=${{ inputs.profile || 'ultralight' }} IMAGE=$IMG SIZE=$(stat -c%s "$IMG")" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compress image with zstd -19
+        run: |
+          IMG=$(ls ./out/super-slim*.img)
+          zstd -19 -T0 --rm "$IMG" -o "$IMG.zst"
+          cd out && sha256sum super-slim*.img.zst > SHA256SUMS.txt && cat SHA256SUMS.txt
+          ls -lh ./super-slim*.img.zst
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: super-slim-android17-arm-${{ inputs.profile || 'ultralight' }}
+          path: |
+            ./out/super-slim*.img.zst
+            ./out/SHA256SUMS.txt
+            ./out/lpdump.txt
+          compression-level: 0
+          if-no-files-found: error
