@@ -243,8 +243,13 @@ jobs:
           $dllPatterns = 'libslirp*.dll','libglib*.dll','libgobject*.dll',
             'libgio*.dll','libgmodule*.dll','libffi*.dll','libintl*.dll',
             'libiconv*.dll','libpcre*.dll','libz*.dll','zlib*.dll'
-          $dlls = Get-ChildItem 'crosvm/target/chromeos' -Recurse -File -Include $dllPatterns `
-            -ErrorAction SilentlyContinue | Sort-Object Name -Unique
+          $dllRoots = @('crosvm/target/chromeos', "$env:CARGO_HOME/git/checkouts", "$env:CARGO_HOME/registry/src", 'crosvm/third_party')
+          $dlls = foreach ($root in $dllRoots) {
+            if (Test-Path $root) {
+              Get-ChildItem $root -Recurse -File -Include $dllPatterns -ErrorAction SilentlyContinue
+            }
+          }
+          $dlls = $dlls | Sort-Object Name -Unique
           foreach ($dll in $dlls) {
             Copy-Item $dll.FullName (Join-Path 'dist' $dll.Name) -Force
             Write-Host "DLL disertakan: $($dll.Name) ($($dll.Length) bytes)"
