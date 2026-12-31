@@ -59,7 +59,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release download v0.1.0-crosvm-linux64 \
+          gh release download v0.2.0-crosvm-linux64 \
             --repo "${{ github.repository }}" \
             --pattern 'crosvm-minidex-linux-x86_64.tar.gz' \
             --pattern 'SHA256SUMS.txt'
