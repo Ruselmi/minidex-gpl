@@ -94,58 +94,71 @@ jobs:
           sudo kpartx -a -v "$PWD/emulator-system.raw.img"
           LOOP=$(losetup -j "$PWD/emulator-system.raw.img" | head -n 1 | cut -d: -f1)
           echo "loop: $LOOP"
+          PNAME=$(basename "$LOOP")
+          SUPER=""
+          for dev in /dev/mapper/${PNAME}p*; do
+            [ -b "$dev" ] || continue
+            SZ=$(sudo blockdev --getsize64 "$dev")
+            echo "$dev size=$SZ"
+            if [ "$SZ" -gt 1000000000 ]; then SUPER="$dev"; fi
+          done
+          test -n "$SUPER" || { echo "partisi super tidak ditemukan" >&2; exit 1; }
+          mkdir -p lpunpack-out
+          sudo env LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/lpunpack "$SUPER" "$PWD/lpunpack-out"
+          sudo chown -R "$(id -u):$(id -g)" lpunpack-out
+          ls -lh lpunpack-out
+          SYSIMG=$(ls lpunpack-out/system*.img 2>/dev/null | head -n 1)
+          test -n "$SYSIMG" || { echo "system*.img tidak ada di super emulator" >&2; exit 1; }
+          cp "$SYSIMG" sys.raw.img
+          M=$(head -c 4 sys.raw.img | od -An -tx1 | tr -d ' \n')
+          echo "system magic: $M"
+          if [ "$M" = "3aff26ed" ]; then
+            LD_LIBRARY_PATH="$PWD/otatools/lib64" ./otatools/bin/simg2img sys.raw.img sys.unsparse.img
+            mv sys.unsparse.img sys.raw.img
+          fi
+          file sys.raw.img
           MNT="$PWD/mnt-emu"
           mkdir -p "$MNT"
-          for dev in "${LOOP}"p*; do
-            echo "== coba mount $dev"
-            if sudo mount -o rw "$dev" "$MNT" 2>/dev/null; then
-              if [ -d "$MNT/system/lib64" ] || [ -d "$MNT/lib64" ]; then
-                echo "dipakai: $dev"
-                break
-              fi
-              sudo umount "$MNT"
-            fi
-          done
-          # sebagian image pakai layout root langsung (tanpa subdir system/)
-          if [ -d "$MNT/lib64" ] && [ ! -d "$MNT/system" ]; then
-            sudo mkdir -p "$MNT/system"
-            for d in lib64 lib bin etc build.prop; do
-              [ -e "$MNT/$d" ] && sudo mv "$MNT/$d" "$MNT/system/"
-            done
+          if ! sudo mount -o loop,ro sys.raw.img "$MNT" 2>/dev/null; then
+            sudo mount -t erofs -o loop,ro sys.raw.img "$MNT" 2>/dev/null || \
+              fsck.erofs --extract="$MNT" sys.raw.img
           fi
+          ls "$MNT" | head -30
+          if [ -d "$MNT/system/lib64" ]; then ROOT="$MNT/system"; else ROOT="$MNT"; fi
+          echo "ROOT=$ROOT"
           echo "--- kandidat bridge di lib64 ---"
-          ls "$MNT/system/lib64" | grep -iE 'ndk|translat|berberis|arm|houdini' || true
-          ls "$MNT/system/lib" | grep -iE 'ndk|translat|berberis|arm|houdini' || true
-          ls -d "$MNT/system/lib64/arm64" "$MNT/system/lib/arm" 2>/dev/null || true
+          ls "$ROOT/lib64" | grep -iE 'ndk|translat|berberis|arm|houdini' || true
+          ls "$ROOT/lib" | grep -iE 'ndk|translat|berberis|arm|houdini' || true
+          ls -d "$ROOT/lib64/arm64" "$ROOT/lib/arm" 2>/dev/null || true
           echo "--- props referensi ---"
           grep -E 'native.bridge|ro.product.cpu.abilist|native_bridge|dalvik.vm.isa' \
-            "$MNT/system/build.prop" "$MNT/system/etc/build.prop" 2>/dev/null || true
+            "$ROOT/build.prop" "$ROOT/etc/build.prop" 2>/dev/null || true
 
           BUNDLE="$PWD/bundle"
           rm -rf "$BUNDLE"
           mkdir -p "$BUNDLE/system/lib64" "$BUNDLE/system/lib" "$BUNDLE/system/bin" "$BUNDLE/system/etc"
           # 1) runtime translator + proxy x86_64
-          find "$MNT/system/lib64" -maxdepth 1 -type f \
+          find "$ROOT/lib64" -maxdepth 1 -type f \
             \( -name 'libndk_translation*.so' -o -name 'libberberis*.so' -o -name 'libhoudini*.so' \) \
             -exec cp -a {} "$BUNDLE/system/lib64/" \;
           # 2) proxy 32-bit bila ada
-          find "$MNT/system/lib" -maxdepth 1 -type f \
+          find "$ROOT/lib" -maxdepth 1 -type f \
             \( -name 'libndk_translation*.so' -o -name 'libberberis*.so' -o -name 'libhoudini*.so' \) \
             -exec cp -a {} "$BUNDLE/system/lib/" \; 2>/dev/null || true
           # 3) guest libs ARM64 (libc, libm, ...)
-          [ -d "$MNT/system/lib64/arm64" ] && cp -a "$MNT/system/lib64/arm64" "$BUNDLE/system/lib64/"
-          [ -d "$MNT/system/lib/arm" ] && cp -a "$MNT/system/lib/arm" "$BUNDLE/system/lib/"
+          [ -d "$ROOT/lib64/arm64" ] && cp -a "$ROOT/lib64/arm64" "$BUNDLE/system/lib64/"
+          [ -d "$ROOT/lib/arm" ] && cp -a "$ROOT/lib/arm" "$BUNDLE/system/lib/"
           # 4) binfmt_misc register files (bila ada)
-          [ -d "$MNT/system/etc/binfmt_misc" ] && cp -a "$MNT/system/etc/binfmt_misc" "$BUNDLE/system/etc/"
+          [ -d "$ROOT/etc/binfmt_misc" ] && cp -a "$ROOT/etc/binfmt_misc" "$BUNDLE/system/etc/"
           # 5) helper/proxy di /system/bin (arm64_*, arm_*, *ndk_translation*, *berberis*)
-          find "$MNT/system/bin" -maxdepth 1 -type f \
+          find "$ROOT/bin" -maxdepth 1 -type f \
             \( -name 'arm64_*' -o -name 'arm_*' -o -name '*ndk_translation*' -o -name '*berberis*' -o -name '*houdini*' \) \
             -exec cp -a {} "$BUNDLE/system/bin/" \; 2>/dev/null || true
           # 6) ld.config.arm64.txt (bila ada)
-          for f in "$MNT/system/etc/ld.config.arm64.txt" "$MNT/system/etc/ld.config.arm.txt"; do
+          for f in "$ROOT/etc/ld.config.arm64.txt" "$ROOT/etc/ld.config.arm.txt"; do
             [ -f "$f" ] && cp -a "$f" "$BUNDLE/system/etc/"
           done
-          sudo umount "$MNT"
+          sudo umount "$MNT" 2>/dev/null || true
           sudo kpartx -d "$PWD/emulator-system.raw.img" || true
 
           echo "--- isi bundle ---"
