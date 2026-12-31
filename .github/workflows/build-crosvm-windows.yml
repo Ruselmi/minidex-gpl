@@ -1,0 +1,322 @@
+name: Build crosvm Windows x86_64 (WHPX)
+
+# Build ulang crosvm Windows WHPX dari upstream google/crosvm yang di-pin,
+# dengan patch MiniDeX lama (CROSVM_FRAME_OUT BMP flush, NoopWindowManager
+# show/size, disable-sandbox, CROSVM_NO_SLIRP, Cargo deps).
+#
+# Patch diambil dari patches/crosvm-minidex-win64.patch bila ada di repo;
+# bila tidak, diunduh dari asset release v0.1.0-crosvm-win64 lalu dikonversi
+# UTF-16 -> UTF-8 (LF) di runner sebelum di-apply. SHA256 patch dicatat di
+# log, BUILD-INFO.txt, dan release notes agar build bisa diaudit.
+#
+# Fitur ditrim semirip mungkin dengan build Linux
+# (build-crosvm-linux.yml): gpu,net,slirp,balloon,pvclock,android-sparse,
+# audio,qcow,default-no-sandbox, ditambah whpx sebagai pengganti KVM.
+# Yang TIDAK bisa/tidak diambil di Windows:
+#   - x (X11)          : Linux saja.
+#   - haxm             : target kita WHPX saja.
+#   - vulkan_display   : sengaja tidak; display memakai NoopWindowManager
+#                        + CROSVM_FRAME_OUT dari patch (frame BMP ke host).
+#   - crash_report, stats, slirp-debug : di luar kebutuhan trimmed.
+# Catatan risiko: qcow TIDAK termasuk set all-msvc64 upstream (tidak diuji
+# upstream di Windows), dan slirp bergantung pada prebuilt DLL libslirp/glib
+# yang diunduh build.rs net_util. Karena itu build memakai tangga fallback:
+#   1. fitur penuh (termasuk qcow + slirp)
+#   2. tanpa qcow
+#   3. tanpa qcow + slirp
+# Fitur yang benar-benar terpakai dicatat di BUILD-INFO.txt dan release
+# notes; fallback tidak pernah diam-diam.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-crosvm-windows
+  cancel-in-progress: false
+
+env:
+  CROSVM_REPO: https://github.com/google/crosvm.git
+  CROSVM_SHA: 433d0490a4f543a59da8ed12955d125eb9007846
+  RELEASE_TAG: v0.2.0-crosvm-win64
+  PATCH_RELEASE_TAG: v0.1.0-crosvm-win64
+  PATCH_ASSET: crosvm-minidex-win64.patch
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout minidex-gpl (untuk patch vendored bila ada)
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Clone crosvm (pin SHA) + submodules
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # autocrlf WAJIB false: source upstream LF, patch di-apply apa adanya.
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          git clone $env:CROSVM_REPO crosvm
+          if ($LASTEXITCODE -ne 0) { throw "git clone crosvm gagal" }
+          git -C crosvm checkout $env:CROSVM_SHA
+          if ($LASTEXITCODE -ne 0) { throw "checkout SHA pin gagal" }
+          git -C crosvm submodule update --init --depth 1
+          if ($LASTEXITCODE -ne 0) { throw "submodule update gagal" }
+          $head = git -C crosvm rev-parse HEAD
+          Write-Host "crosvm upstream SHA: $head"
+          if ($head -ne $env:CROSVM_SHA) { throw "HEAD $head != pin $env:CROSVM_SHA" }
+
+      - name: Install/check build dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # windows-latest sudah membawa VS2022/MSVC, cmake, ninja, LLVM.
+          # protoc + nasm tidak selalu ada; pasang hanya bila hilang.
+          # (tools/install-deps.ps1 upstream tidak dijalankan: ia bisa
+          # memprompt instalasi Visual Studio, tidak cocok untuk CI.)
+          $missing = @()
+          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) { $missing += 'protoc' }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) { $missing += 'nasm' }
+          if ($missing.Count -gt 0) {
+            Write-Host "choco install: $($missing -join ' ')"
+            choco install -y --no-progress @missing
+            if ($LASTEXITCODE -ne 0) { throw "choco install gagal: $($missing -join ' ')" }
+          }
+          foreach ($tool in 'rustc','cargo','cmake','ninja','protoc','nasm','clang') {
+            $cmd = Get-Command $tool -ErrorAction SilentlyContinue
+            if ($cmd) { Write-Host "$tool -> $($cmd.Source)" }
+            else { Write-Host "::warning::$tool tidak ditemukan di PATH" }
+          }
+          rustc --version; cargo --version
+          # bindgen (dependensi crosvm) butuh libclang.
+          $libclang = 'C:\Program Files\LLVM\bin\libclang.dll'
+          if (Test-Path $libclang) {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "LIBCLANG_PATH diset ke C:\Program Files\LLVM\bin"
+          } else {
+            Write-Host "::warning::libclang.dll tidak ditemukan di path LLVM standar"
+          }
+
+      - name: Ambil patch MiniDeX, konversi UTF-16 -> UTF-8, apply
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vendored = Join-Path $PWD 'patches/crosvm-minidex-win64.patch'
+          $rawPatch = $null
+          $patchSource = $null
+          if (Test-Path $vendored) {
+            $rawPatch = $vendored
+            $patchSource = 'patches/crosvm-minidex-win64.patch (vendored di repo)'
+          } else {
+            New-Item -ItemType Directory -Force patch-dl | Out-Null
+            gh release download $env:PATCH_RELEASE_TAG `
+              --repo "${{ github.repository }}" `
+              --pattern $env:PATCH_ASSET `
+              --dir patch-dl
+            if ($LASTEXITCODE -ne 0) { throw "unduh asset patch dari release $env:PATCH_RELEASE_TAG gagal" }
+            $rawPatch = Join-Path $PWD "patch-dl/$env:PATCH_ASSET"
+            $patchSource = "asset $env:PATCH_ASSET dari release $env:PATCH_RELEASE_TAG"
+          }
+          $rawHash = (Get-FileHash $rawPatch -Algorithm SHA256).Hash.ToLower()
+          Write-Host "Patch source : $patchSource"
+          Write-Host "Patch SHA256 (apa adanya): $rawHash"
+
+          # Konversi encoding: deteksi BOM / byte NUL khas UTF-16.
+          $bytes = [IO.File]::ReadAllBytes($rawPatch)
+          $encodingName = 'utf-8'
+          if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+            $text = [Text.Encoding]::Unicode.GetString($bytes); $encodingName = 'utf-16le (BOM)'
+          } elseif ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+            $text = [Text.Encoding]::BigEndianUnicode.GetString($bytes); $encodingName = 'utf-16be (BOM)'
+          } elseif ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            $text = [Text.Encoding]::UTF8.GetString($bytes); $encodingName = 'utf-8 (BOM)'
+          } else {
+            $sample = [Math]::Min($bytes.Length, 4000)
+            $nulls = 0
+            for ($i = 0; $i -lt $sample; $i++) { if ($bytes[$i] -eq 0) { $nulls++ } }
+            if ($sample -gt 0 -and ($nulls / $sample) -gt 0.1) {
+              $text = [Text.Encoding]::Unicode.GetString($bytes); $encodingName = 'utf-16le (tanpa BOM, terdeteksi dari byte NUL)'
+            } else {
+              $text = [Text.Encoding]::UTF8.GetString($bytes)
+            }
+          }
+          $text = $text.TrimStart([char]0xFEFF)
+          # Normalisasi ke LF agar konteks cocok dengan source upstream.
+          $text = $text -replace "`r`n", "`n" -replace "`r", "`n"
+          if (-not $text.EndsWith("`n")) { $text += "`n" }
+          $utf8Patch = Join-Path $PWD 'patch-utf8.patch'
+          [IO.File]::WriteAllText($utf8Patch, $text, [Text.UTF8Encoding]::new($false))
+          $utf8Hash = (Get-FileHash $utf8Patch -Algorithm SHA256).Hash.ToLower()
+          Write-Host "Encoding asal: $encodingName -> utf-8 (LF), SHA256: $utf8Hash"
+          Write-Host '--- 40 baris pertama patch (diagnostik) ---'
+          Get-Content $utf8Patch -TotalCount 40 | ForEach-Object { Write-Host $_ }
+          Write-Host '--- git apply --stat ---'
+          git -C crosvm apply --stat $utf8Patch
+          if ($LASTEXITCODE -ne 0) { throw 'git apply --stat gagal: patch tidak terbaca sebagai diff' }
+
+          # Apply bertahap, dari yang paling ketat. Mode yang berhasil dicatat.
+          $mode = $null
+          git -C crosvm apply --check -v $utf8Patch
+          if ($LASTEXITCODE -eq 0) {
+            git -C crosvm apply -v $utf8Patch
+            if ($LASTEXITCODE -eq 0) { $mode = 'strict' }
+          }
+          if (-not $mode) {
+            Write-Host '::warning::git apply strict gagal, mencoba --ignore-whitespace'
+            git -C crosvm apply --check --ignore-whitespace -v $utf8Patch
+            if ($LASTEXITCODE -eq 0) {
+              git -C crosvm apply --ignore-whitespace -v $utf8Patch
+              if ($LASTEXITCODE -eq 0) { $mode = 'ignore-whitespace' }
+            }
+          }
+          if (-not $mode) {
+            Write-Host '::warning::git apply --ignore-whitespace gagal, mencoba --3way (konteks upstream mungkin bergeser)'
+            git -C crosvm apply --3way -v $utf8Patch
+            if ($LASTEXITCODE -eq 0) { $mode = '3way' }
+          }
+          if (-not $mode) {
+            git -C crosvm status --porcelain
+            throw 'Patch MiniDeX tidak bisa di-apply ke upstream pin. Perbarui patches/crosvm-minidex-win64.patch secara manual.'
+          }
+          Write-Host "Patch ter-apply dengan mode: $mode"
+          git -C crosvm diff --stat
+          "PATCH_SOURCE=$patchSource" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PATCH_SHA256_RAW=$rawHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PATCH_SHA256_UTF8=$utf8Hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PATCH_APPLY_MODE=$mode" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build trimmed Windows crosvm (WHPX)
+        working-directory: crosvm
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "crosvm upstream SHA: $(git rev-parse HEAD)"
+          # Tangga fallback: qcow tidak diuji upstream di Windows
+          # (di luar all-msvc64); slirp bergantung prebuilt DLL libslirp.
+          $attempts = @(
+            @{ Label = 'penuh (qcow+slirp)';
+               Features = 'whpx,gpu,net,slirp,balloon,pvclock,android-sparse,audio,qcow,default-no-sandbox' },
+            @{ Label = 'tanpa qcow';
+               Features = 'whpx,gpu,net,slirp,balloon,pvclock,android-sparse,audio,default-no-sandbox' },
+            @{ Label = 'tanpa qcow+slirp';
+               Features = 'whpx,gpu,net,balloon,pvclock,android-sparse,audio,default-no-sandbox' }
+          )
+          $used = $null
+          foreach ($attempt in $attempts) {
+            Write-Host "=== Build attempt: $($attempt.Label) ==="
+            Write-Host "features: $($attempt.Features)"
+            # Tanpa --locked: patch mengubah Cargo deps, Cargo.lock upstream
+            # memang harus diperbarui cargo.
+            cargo build --profile chromeos --bin crosvm `
+              --no-default-features --features $attempt.Features
+            if ($LASTEXITCODE -eq 0 -and (Test-Path 'target/chromeos/crosvm.exe')) {
+              $used = $attempt
+              break
+            }
+            Write-Host "::warning::Build '$($attempt.Label)' gagal (exit $LASTEXITCODE)"
+          }
+          if (-not $used) { throw 'Semua attempt build crosvm Windows gagal' }
+          Write-Host "Build sukses: $($used.Label) [$($used.Features)]"
+          Get-Item 'target/chromeos/crosvm.exe' | Format-List Name, Length
+          "FEATURES_USED=$($used.Features)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "FEATURES_LABEL=$($used.Label)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Package zip + SHA256 (exe + DLL slirp/glib + patch + BUILD-INFO)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item 'crosvm/target/chromeos/crosvm.exe' 'dist/crosvm.exe'
+          # slirp di Windows menaut prebuilt libslirp-0.dll + glib dkk yang
+          # diunduh build.rs net_util; DLL itu wajib ikut di samping exe,
+          # kalau tidak exe gagal load di mesin pengguna.
+          $dllPatterns = 'libslirp*.dll','libglib*.dll','libgobject*.dll',
+            'libgio*.dll','libgmodule*.dll','libffi*.dll','libintl*.dll',
+            'libiconv*.dll','libpcre*.dll','libz*.dll','zlib*.dll'
+          $dlls = Get-ChildItem 'crosvm/target/chromeos' -Recurse -File -Include $dllPatterns `
+            -ErrorAction SilentlyContinue | Sort-Object Name -Unique
+          foreach ($dll in $dlls) {
+            Copy-Item $dll.FullName (Join-Path 'dist' $dll.Name) -Force
+            Write-Host "DLL disertakan: $($dll.Name) ($($dll.Length) bytes)"
+          }
+          if ($env:FEATURES_USED -match 'slirp' -and -not $dlls) {
+            Write-Host '::warning::Fitur slirp aktif tapi tidak ada DLL libslirp/glib ditemukan di target; exe mungkin gagal load tanpa DLL itu'
+          }
+          Copy-Item 'patch-utf8.patch' 'dist/crosvm-minidex-win64.patch'
+          @(
+            'crosvm Windows x86_64 (WHPX) - MiniDeX'
+            "upstream repo   : $env:CROSVM_REPO"
+            "upstream SHA    : $env:CROSVM_SHA"
+            'profile         : chromeos'
+            "features        : $env:FEATURES_USED"
+            "features label  : $env:FEATURES_LABEL"
+            "patch source    : $env:PATCH_SOURCE"
+            "patch sha256 raw: $env:PATCH_SHA256_RAW"
+            "patch sha256 utf8: $env:PATCH_SHA256_UTF8"
+            "patch apply mode: $env:PATCH_APPLY_MODE"
+            'runtime env     : CROSVM_FRAME_OUT=<path BMP> untuk frame keluar;'
+            '                  CROSVM_NO_SLIRP=1 untuk mematikan slirp saat runtime'
+          ) | Set-Content 'dist/BUILD-INFO.txt' -Encoding utf8
+
+          # Smoke test dari dist/ persis seperti yang diterima pengguna:
+          # menangkap DLL hilang dan exe korup. WHPX sendiri tidak diuji di
+          # runner (tidak ada jaminan hypervisor tersedia).
+          Write-Host '--- smoke: dist/crosvm.exe --help ---'
+          & '.\dist\crosvm.exe' --help
+          if ($LASTEXITCODE -ne 0) { throw "smoke test crosvm.exe --help gagal (exit $LASTEXITCODE)" }
+
+          Compress-Archive -Path 'dist/*' -DestinationPath 'crosvm-minidex-win64.zip' -Force
+          $zipHash = (Get-FileHash 'crosvm-minidex-win64.zip' -Algorithm SHA256).Hash.ToLower()
+          "$zipHash  crosvm-minidex-win64.zip" | Set-Content 'SHA256SUMS.txt' -Encoding ascii
+          Get-Item 'crosvm-minidex-win64.zip' | Format-List Name, Length
+          Get-Content 'SHA256SUMS.txt'
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: crosvm-minidex-win64
+          path: |
+            crosvm-minidex-win64.zip
+            SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          @(
+            "Trimmed Windows x86_64 crosvm (WHPX, virtio-gpu 2D + input, virtio-net, virtio-snd, balloon, pvclock, android-sparse) dari upstream google/crosvm ``$env:CROSVM_SHA`` dengan patch MiniDeX (CROSVM_FRAME_OUT BMP flush, NoopWindowManager, disable-sandbox, CROSVM_NO_SLIRP)."
+            ''
+            "- Fitur terkompilasi: ``$env:FEATURES_USED`` ($env:FEATURES_LABEL)"
+            "- Patch: $env:PATCH_SOURCE; SHA256 utf8 ``$env:PATCH_SHA256_UTF8``; apply mode ``$env:PATCH_APPLY_MODE``. Patch UTF-8 disertakan di dalam zip."
+            '- DLL libslirp/glib (bila slirp aktif) disertakan di samping crosvm.exe; jangan pisahkan.'
+            '- Runtime: ``CROSVM_FRAME_OUT=<path BMP>`` untuk frame keluar, ``CROSVM_NO_SLIRP=1`` untuk mematikan slirp.'
+            '- Tidak termasuk: x/X11 (Linux saja), haxm, vulkan_display (display via NoopWindowManager + frame-out), crash_report, stats, slirp-debug.'
+            '- Belum teruji boot WHPX di perangkat nyata; smoke CI hanya ``crosvm.exe --help``.'
+          ) | Set-Content 'release-notes.md' -Encoding utf8
+          $title = "crosvm Windows x86_64 v0.2.0 (WHPX trimmed, upstream $($env:CROSVM_SHA.Substring(0,8)))"
+          gh release view $env:RELEASE_TAG --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:RELEASE_TAG crosvm-minidex-win64.zip SHA256SUMS.txt `
+              --repo "${{ github.repository }}" --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload gagal' }
+            gh release edit $env:RELEASE_TAG --repo "${{ github.repository }}" `
+              --title $title --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw 'gh release edit gagal' }
+          } else {
+            gh release create $env:RELEASE_TAG crosvm-minidex-win64.zip SHA256SUMS.txt `
+              --repo "${{ github.repository }}" `
+              --title $title --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create gagal' }
+          }
