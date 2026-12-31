@@ -314,9 +314,9 @@ jobs:
           ./crosvm-linux-x86_64 snapshot take --compress-memory "$PWD/snapshot.bin" /tmp/crosvm.sock; SNAP_RC=$?
           T1=$(date +%s.%N)
           SNAP_S=$(python3 -c "print(f'{$T1-$T0:.1f}')")
-          SNAP_SIZE=$(stat -c%s snapshot.bin 2>/dev/null || echo 0)
+          SNAP_SIZE=$(du -sb snapshot.bin 2>/dev/null | cut -f1); SNAP_SIZE=${SNAP_SIZE:-0}
           echo "snapshot_rc=$SNAP_RC snapshot_detik=$SNAP_S snapshot_byte=$SNAP_SIZE" | tee -a snapshot-result.txt
-          ls -lh snapshot.bin 2>/dev/null || true
+          du -sh snapshot.bin 2>/dev/null; ls -lhR snapshot.bin 2>/dev/null | head -20
           ./crosvm-linux-x86_64 stop /tmp/crosvm.sock; echo "stop_rc=$?"
           for i in $(seq 1 12); do kill -0 $CROSVM_PID 2>/dev/null || break; sleep 2; done
           kill $CROSVM_PID 2>/dev/null; sleep 2; kill -9 $CROSVM_PID 2>/dev/null
