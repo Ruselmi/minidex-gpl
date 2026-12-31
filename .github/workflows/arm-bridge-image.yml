@@ -89,10 +89,30 @@ jobs:
             cp "$IMG" "$PWD/emulator-system.raw.img"
           fi
           file "$PWD/emulator-system.raw.img"
+          sudo apt-get install -y -qq kpartx gdisk >/dev/null
+          sudo sgdisk -p "$PWD/emulator-system.raw.img" || true
+          sudo kpartx -a -v "$PWD/emulator-system.raw.img"
+          LOOP=$(losetup -j "$PWD/emulator-system.raw.img" | head -n 1 | cut -d: -f1)
+          echo "loop: $LOOP"
           MNT="$PWD/mnt-emu"
           mkdir -p "$MNT"
-          sudo mount -o loop,ro "$PWD/emulator-system.raw.img" "$MNT" || \
-            sudo mount -o loop,ro -t ext4 "$PWD/emulator-system.raw.img" "$MNT"
+          for dev in "${LOOP}"p*; do
+            echo "== coba mount $dev"
+            if sudo mount -o rw "$dev" "$MNT" 2>/dev/null; then
+              if [ -d "$MNT/system/lib64" ] || [ -d "$MNT/lib64" ]; then
+                echo "dipakai: $dev"
+                break
+              fi
+              sudo umount "$MNT"
+            fi
+          done
+          # sebagian image pakai layout root langsung (tanpa subdir system/)
+          if [ -d "$MNT/lib64" ] && [ ! -d "$MNT/system" ]; then
+            sudo mkdir -p "$MNT/system"
+            for d in lib64 lib bin etc build.prop; do
+              [ -e "$MNT/$d" ] && sudo mv "$MNT/$d" "$MNT/system/"
+            done
+          fi
           echo "--- kandidat bridge di lib64 ---"
           ls "$MNT/system/lib64" | grep -iE 'ndk|translat|berberis|arm|houdini' || true
           ls "$MNT/system/lib" | grep -iE 'ndk|translat|berberis|arm|houdini' || true
@@ -126,6 +146,7 @@ jobs:
             [ -f "$f" ] && cp -a "$f" "$BUNDLE/system/etc/"
           done
           sudo umount "$MNT"
+          sudo kpartx -d "$PWD/emulator-system.raw.img" || true
 
           echo "--- isi bundle ---"
           find "$BUNDLE" -maxdepth 4 | head -60
