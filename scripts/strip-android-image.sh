@@ -573,7 +573,10 @@ append_abilist() {
   if [ -n "$current" ]; then
     set_prop "$file" "$key" "$current,$abi"
   else
-    set_prop "$file" "$key" "$abi"
+    # Kunci tidak didefinisikan di propfile ini (mungkin di partisi lain):
+    # jangan menulis nilai tunggal — itu menimpa abilist asli (x86_64 hilang
+    # -> PackageManager gagal scan APK ber-lib x86_64, error -113).
+    return 0
   fi
 }
 
