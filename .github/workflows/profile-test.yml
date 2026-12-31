@@ -315,6 +315,12 @@ jobs:
             adb -s vsock:3:5555 shell screencap -p /data/local/tmp/lock.png && adb -s vsock:3:5555 pull /data/local/tmp/lock.png lock.png
             touch /tmp/minidex-swipe; sleep 6
             adb -s vsock:3:5555 shell screencap -p /data/local/tmp/home.png && adb -s vsock:3:5555 pull /data/local/tmp/home.png home.png
+            # layar bisa tertidur/hitam sesaat: bangunkan + swipe ulang + foto lagi
+            if [ "$(stat -c%s home.png 2>/dev/null || echo 0)" -lt 50000 ]; then
+              adb -s vsock:3:5555 shell input keyevent 224; sleep 2
+              touch /tmp/minidex-swipe; sleep 6
+              adb -s vsock:3:5555 shell screencap -p /data/local/tmp/home.png && adb -s vsock:3:5555 pull /data/local/tmp/home.png home.png
+            fi
             ls -lh lock.png home.png
             echo "idle 120 detik..."
             for i in $(seq 1 24); do sleep 5; R=$(rss); echo "idle $((i*5))s rss_kb=$R"; done
