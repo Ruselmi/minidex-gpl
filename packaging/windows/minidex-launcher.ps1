@@ -1,11 +1,15 @@
 # MiniDeX launcher (Windows): crosvm WHPX + Android 17 ultralight.
+param([string]$Profile = $(if ($env:MINIDEX_PROFILE) { $env:MINIDEX_PROFILE } else { "normal" }))
 $ErrorActionPreference = "Stop"
+$Mem = switch ($Profile) { "hemat" {1536} "normal" {2048} "game" {1536} default { Write-Error "Profil tidak dikenal: $Profile (hemat|normal|game)"; exit 2 } }
+if ($env:MINIDEX_MEM) { $Mem = [int]$env:MINIDEX_MEM }
 $DataDir = Join-Path $env:LOCALAPPDATA "MiniDeX"
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Crosvm = Get-ChildItem -Path $Here -Recurse -Filter "crosvm*.exe" | Select-Object -First 1
 
 if ($args -contains "--check") {
+  Write-Host "profil: $Profile (mem ${Mem}MB, cpus 4, 1280x720)"
   Write-Host "crosvm: $($Crosvm.FullName)"
   $whpx = Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -ErrorAction SilentlyContinue
   Write-Host "Windows Hypervisor Platform: $($whpx.State)"
@@ -32,14 +36,11 @@ $Disk = Join-Path $DataDir "disk.img"
 $Kernel = Join-Path $DataDir "kernel"
 $Initrd = Join-Path $DataDir "initrd.img"
 if ((Test-Path $Disk) -and (Test-Path $Kernel) -and (Test-Path $Initrd)) {
-  Write-Host "Menjalankan Android 17 ultralight via crosvm (WHPX) ..."
-  & $Crosvm.FullName run --cpus 4 --mem 6144 --block "path=$Disk" `
-    --gpu "displays=[{width=1280,height=720}]" `
-    --input "multi-touch[path=$DataDir\touch.sock,width=1280,height=720]" `
-    --input "keyboard[path=$DataDir\keyboard.sock]" `
-    --input "mouse[path=$DataDir\mouse.sock]" `
-    $Kernel --initrd $Initrd
-  exit $LASTEXITCODE
+  Write-Host "Menjalankan Android 17 ultralight via crosvm (WHPX, profil $Profile, mem ${Mem}MB) ..."
+  $proc = Start-Process -FilePath $Crosvm.FullName -PassThru -NoNewWindow -ArgumentList @("run","--cpus","4","--mem","$Mem","--block","path=$Disk","--gpu","displays=[{width=1280,height=720}]","--input","multi-touch[path=$DataDir\touch.sock,width=1280,height=720]","--input","keyboard[path=$DataDir\keyboard.sock]","--input","mouse[path=$DataDir\mouse.sock]",$Kernel,"--initrd",$Initrd)
+  if ($Profile -eq "game") { try { $proc.PriorityClass = "High" } catch {} }
+  $proc.WaitForExit(); exit $proc.ExitCode
+
 }
 
 Write-Host "Image siap di: $Img"

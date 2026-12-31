@@ -18,15 +18,32 @@ find_crosvm() {
 }
 CROSVM=$(find_crosvm)
 
-case "${1:-}" in
-  --version) echo "MiniDeX launcher 0.2.0 (Android 17 ultralight + crosvm)"; exit 0 ;;
-  --check)
-    echo "crosvm: ${CROSVM:-tidak ditemukan}"
-    if [ -e /dev/kvm ]; then echo "KVM: /dev/kvm ada"; else echo "KVM: /dev/kvm TIDAK ada (butuh KVM aktif)"; fi
-    echo "data: $DATA_DIR"
-    ls -la "$DATA_DIR" 2>/dev/null || true
-    exit 0 ;;
+# Profil RAM: hemat 1536MB, normal 2048MB (default), game 1536MB+optimasi.
+PROFILE="${MINIDEX_PROFILE:-normal}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --profile) PROFILE="${2:?--profile butuh hemat|normal|game}"; shift 2 ;;
+    --profile=*) PROFILE="${1#--profile=}"; shift ;;
+    --version) echo "MiniDeX launcher 0.2.0 (Android 17 ultralight + crosvm)"; exit 0 ;;
+    --check) CHECK=1; shift ;;
+    *) echo "Argumen tidak dikenal: $1" >&2; exit 2 ;;
+  esac
+done
+case "$PROFILE" in
+  hemat) MEM=1536 ;;
+  normal) MEM=2048 ;;
+  game) MEM=1536 ;;
+  *) echo "Profil tidak dikenal: $PROFILE (hemat|normal|game)" >&2; exit 2 ;;
 esac
+MEM="${MINIDEX_MEM:-$MEM}"
+if [ "${CHECK:-0}" = 1 ]; then
+  echo "profil: $PROFILE (mem ${MEM}MB, cpus ${MINIDEX_CPUS:-4}, 1280x720)"
+  echo "crosvm: ${CROSVM:-tidak ditemukan}"
+  if [ -e /dev/kvm ]; then echo "KVM: /dev/kvm ada"; else echo "KVM: /dev/kvm TIDAK ada (butuh KVM aktif)"; fi
+  echo "data: $DATA_DIR"
+  ls -la "$DATA_DIR" 2>/dev/null || true
+  exit 0
+fi
 
 if [ -z "$CROSVM" ]; then
   echo "crosvm tidak ditemukan di paket ini." >&2; exit 1
@@ -59,8 +76,15 @@ DISK="$DATA_DIR/disk.img"
 KERNEL="$DATA_DIR/kernel"
 INITRD="$DATA_DIR/initrd.img"
 if [ -f "$DISK" ] && [ -f "$KERNEL" ] && [ -f "$INITRD" ]; then
-  echo "Menjalankan Android 17 ultralight via crosvm (KVM) ..."
-  exec "$CROSVM" run --cpus "${MINIDEX_CPUS:-4}" --mem "${MINIDEX_MEM:-6144}" \
+  echo "Menjalankan Android 17 ultralight via crosvm (KVM, profil $PROFILE, mem ${MEM}MB) ..."
+  # game: prioritas CPU host dinaikkan; optimasi guest (service latar mati,
+  # animasi mati, zram 512MB lz4) diterapkan workflow uji via adb.
+  if [ "$PROFILE" = game ] && command -v nice >/dev/null 2>&1; then
+    set -- nice -n -5 "$CROSVM"
+  else
+    set -- "$CROSVM"
+  fi
+  exec "$@" run --cpus "${MINIDEX_CPUS:-4}" --mem "$MEM" \
     --block "path=$DISK" \
     --gpu displays='[{width=1280,height=720}]' \
     --input "multi-touch[path=$DATA_DIR/touch.sock,width=1280,height=720]" \
