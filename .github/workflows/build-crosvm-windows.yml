@@ -257,6 +257,14 @@ jobs:
           if ($env:FEATURES_USED -match 'slirp' -and -not $dlls) {
             Write-Host '::warning::Fitur slirp aktif tapi tidak ada DLL libslirp/glib ditemukan di target; exe mungkin gagal load tanpa DLL itu'
           }
+          # DLL runtime pendamping (ucrtbased/vcruntime140d/r8Brain) dari
+          # zip v0.1.0: tanpa ini exe gagal load STATUS_DLL_NOT_FOUND.
+          gh release download $env:PATCH_RELEASE_TAG --repo "${{ github.repository }}" --pattern 'crosvm-minidex-win64.zip' --clobber
+          Expand-Archive 'crosvm-minidex-win64.zip' -DestinationPath 'oldzip' -Force
+          Get-ChildItem 'oldzip' -Filter '*.dll' | Where-Object { $_.Name -ne 'libslirp-0.dll' } | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path 'dist' $_.Name) -Force
+            Write-Host "DLL runtime lama disertakan: $($_.Name)"
+          }
           Copy-Item 'patch-utf8.patch' 'dist/crosvm-minidex-win64.patch'
           @(
             'crosvm Windows x86_64 (WHPX) - MiniDeX'
