@@ -155,8 +155,9 @@ jobs:
             \( -name 'arm64_*' -o -name 'arm_*' -o -name '*ndk_translation*' -o -name '*berberis*' -o -name '*houdini*' \) \
             -exec cp -a {} "$BUNDLE/system/bin/" \; 2>/dev/null || true
           # 5b) dir arm64/ & arm/ di /system/bin (app_process64/32 hasil translasi)
-          [ -d "$ROOT/bin/arm64" ] && cp -a "$ROOT/bin/arm64" "$BUNDLE/system/bin/"
-          [ -d "$ROOT/bin/arm" ] && cp -a "$ROOT/bin/arm" "$BUNDLE/system/bin/"
+          if [ -d "$ROOT/bin/arm64" ]; then sudo cp -a "$ROOT/bin/arm64" "$BUNDLE/system/bin/"; fi
+          if [ -d "$ROOT/bin/arm" ]; then sudo cp -a "$ROOT/bin/arm" "$BUNDLE/system/bin/"; fi
+          sudo chown -R "$(id -u):$(id -g)" "$BUNDLE"
           ls "$BUNDLE/system/bin/arm64" 2>/dev/null | head -5 || true
           # 6) ld.config.arm64.txt (bila ada)
           for f in "$ROOT/etc/ld.config.arm64.txt" "$ROOT/etc/ld.config.arm.txt"; do
