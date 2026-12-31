@@ -1,0 +1,372 @@
+name: Snapshot test Android 17 (crosvm)
+
+# Uji snapshot/resume crosvm: boot sampai home, suspend --full,
+# snapshot take --compress-memory, stop, restore VM baru binary sama,
+# resume, ukur sampai sys.boot_completed=1 + screenshot home.
+# Snapshot crosvm eksperimental; hasil gagal dilaporkan apa adanya.
+
+on:
+  workflow_dispatch:
+    inputs:
+      strip_run_id:
+        description: "Run ID workflow Strip (artifact super-slim-android17-complete/minimal)"
+        required: false
+        default: "52787288884"
+      build_id:
+        description: "Build ID Cuttlefish di ci.android.com"
+        required: false
+        default: "17174557"
+      profile:
+        description: "Profil artifact Strip"
+        required: false
+        type: choice
+        options:
+          - ultralight
+          - complete
+          - minimal
+        default: ultralight
+      timeout_seconds:
+        description: "Batas waktu boot (detik)"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cek KVM
+        run: |
+          ls -l /dev/kvm
+          sudo chmod 666 /dev/kvm || true
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd gdisk e2fsprogs unzip curl lz4 \
+            libwayland-client0 libx11-6 libcap2 libfdt1 libssl3 \
+            libvirglrenderer1 libepoxy0 libdrm2 libgbm1 || \
+          sudo apt-get install -y -qq zstd gdisk e2fsprogs unzip curl lz4
+          curl -fsSL -o /tmp/pt.zip https://dl.google.com/android/repository/platform-tools-latest-linux.zip && unzip -oq /tmp/pt.zip -d /tmp && sudo ln -sf /tmp/platform-tools/adb /usr/local/bin/adb && adb version
+
+      - name: Download crosvm Linux release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download v0.1.0-crosvm-linux64 \
+            --repo "${{ github.repository }}" \
+            --pattern 'crosvm-minidex-linux-x86_64.tar.gz' \
+            --pattern 'SHA256SUMS.txt'
+          sha256sum -c SHA256SUMS.txt
+          tar -xzf crosvm-minidex-linux-x86_64.tar.gz
+          chmod +x crosvm-linux-x86_64
+          file crosvm-linux-x86_64
+          ./crosvm-linux-x86_64 run --help | head -80
+
+      - name: Download super-slim artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh run download "${{ inputs.strip_run_id }}" \
+            --repo "${{ github.repository }}" \
+            --name "super-slim-android17-${{ inputs.profile }}" --dir ./artifact
+          ls -lh artifact/
+          zstd -d artifact/super-slim*.img.zst -o super-slim.img
+          python3 - <<'PY'
+          with open('super-slim.img','rb') as f:
+              magic = f.read(4).hex()
+          print('super magic:', magic)
+          assert magic != '3aff26ed', 'super masih sparse, bukan RAW'
+          PY
+          ls -lh super-slim.img
+
+      - name: Download kernel/ramdisk/vbmeta Cuttlefish + otatools
+        run: |
+          BUILD_ID="${{ inputs.build_id || '17174557' }}"
+          BASE="https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_x86_64_only_phone-userdebug/latest/raw"
+          curl -fL -o cf.zip "$BASE/aosp_cf_x86_64_only_phone-img-${BUILD_ID}.zip"
+          mkdir -p cf
+          unzip -l cf.zip | head -40
+          unzip -oq cf.zip boot.img init_boot.img vendor_boot.img vbmeta.img vbmeta_system.img vbmeta_system_dlkm.img vbmeta_vendor_dlkm.img -d cf || unzip -oq cf.zip boot.img init_boot.img vendor_boot.img vbmeta.img -d cf
+          rm -f cf.zip
+          curl -fL -o otatools.zip "$BASE/otatools.zip"
+          mkdir -p otatools
+          unzip -oq otatools.zip "bin/unpack_bootimg" "lib64/*" -d otatools
+          chmod +x otatools/bin/*
+          rm -f otatools.zip
+          ls -lh cf/
+
+      - name: Ekstrak kernel + initrd
+        run: |
+          export LD_LIBRARY_PATH="$PWD/otatools/lib64"
+          mkdir -p boot_out init_out vendor_out
+          ./otatools/bin/unpack_bootimg --boot_img cf/boot.img --out boot_out || true
+          ./otatools/bin/unpack_bootimg --boot_img cf/init_boot.img --out init_out || true
+          ./otatools/bin/unpack_bootimg --boot_img cf/vendor_boot.img --out vendor_out || true
+          ls -lhR boot_out init_out vendor_out
+          cp boot_out/kernel ./kernel
+          # initrd = generic + vendor ramdisk. Keduanya LZ4 legacy cpio;
+          # kernel hanya membuka frame pertama bila digabung mentah
+          # (fstab vendor hilang -> FirstStageMount gagal). Dekompresi
+          # keduanya, gabung cpio-nya, kirim tanpa kompresi.
+          lz4 -dc init_out/ramdisk > ./initrd.img
+          lz4 -dc vendor_out/vendor_ramdisk00 >> ./initrd.img
+          # Fstab tidak ada di ramdisk Cuttlefish (aslinya dari DT
+          # firmware/android yang dibuat bootloader Cuttlefish; crosvm
+          # polos tidak punya DT itu) -> FirstStageMount gagal. Suntik
+          # fstab.cutf_cvm sendiri sebagai entri cpio newc tambahan.
+          python3 - <<'PY'
+          fstab = '''system /system erofs ro wait,slotselect,logical,first_stage_mount
+          system_ext /system_ext erofs ro wait,slotselect,logical,first_stage_mount
+          product /product erofs ro wait,slotselect,logical,first_stage_mount
+          vendor /vendor erofs ro wait,slotselect,logical,first_stage_mount
+          odm /odm erofs ro wait,slotselect,logical,first_stage_mount
+          vendor_dlkm /vendor_dlkm erofs ro wait,slotselect,logical,first_stage_mount
+          system_dlkm /system_dlkm erofs ro wait,slotselect,logical,first_stage_mount
+          odm_dlkm /odm_dlkm erofs ro wait,slotselect,logical,first_stage_mount
+          /dev/block/by-name/metadata /metadata ext4 noatime,nosuid,nodev,discard wait,formattable,first_stage_mount
+          /dev/block/by-name/userdata /data ext4 noatime,nosuid,nodev,barrier=1,data=ordered,discard wait,check,formattable,quota,reservedsize=128M
+          /dev/block/by-name/misc /misc emmc defaults defaults
+          '''
+          def newc(name, data, mode=0o100644):
+              name_b = name.encode() + b'\0'
+              hdr = b'070701' + b''.join(b'%08x' % v for v in
+                  (1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name_b), 0))
+              out = hdr + name_b
+              out += b'\0' * ((4 - len(out) % 4) % 4)
+              out += data
+              out += b'\0' * ((4 - len(data) % 4) % 4)
+              return out
+          with open('initrd.img','ab') as f:
+              for path in ('first_stage_ramdisk/fstab.cutf_cvm',
+                           'fstab.cutf_cvm',
+                           'first_stage_ramdisk/system/etc/fstab.cutf_cvm'):
+                  f.write(newc(path, fstab.encode()))
+              f.write(newc('TRAILER!!!', b''))
+          print('fstab.cutf_cvm disuntik ke initrd')
+          PY
+          ls -lh initrd.img
+          echo "== isi vendor ramdisk (fstab/init) =="
+          lz4 -dc vendor_out/vendor_ramdisk00 | cpio -t 2>/dev/null | grep -iE 'fstab|init.*rc|first_stage' | head -30 || true
+          echo "== isi generic ramdisk =="
+          lz4 -dc init_out/ramdisk | cpio -t 2>/dev/null | head -30 || true
+          ls -lh kernel initrd.img
+          file init_out/ramdisk vendor_out/vendor_ramdisk00 || true
+          python3 - <<'PY'
+          for name in ('init_out/ramdisk','vendor_out/vendor_ramdisk00'):
+              with open(name,'rb') as f: print(name, f.read(16).hex())
+          PY
+          file kernel initrd.img || true
+
+      - name: Rakit disk GPT (super/userdata/metadata/misc/vbmeta/boot)
+        run: |
+          truncate -s 4G userdata.img
+          mkfs.ext4 -q -L userdata userdata.img
+          truncate -s 64M metadata.img
+          mkfs.ext4 -q -L metadata metadata.img
+          truncate -s 1M misc.img
+          # vbmeta Cuttlefish flags=0 menegakkan verity/verification;
+          # hash partisi hasil strip tidak cocok -> init reboot ke
+          # bootloader (log run 52736263488). Set flags=3
+          # (HASHTREE_DISABLED|VERIFICATION_DISABLED) di offset 120 BE.
+          python3 - <<'PY'
+          import struct
+          with open('cf/vbmeta.img','r+b') as f:
+              h=f.read(256); assert h[:4]==b'AVB0'
+              f.seek(120); f.write(struct.pack('>I',3))
+          print('vbmeta flags -> 3')
+          PY
+          SUPER_MB=$(( ($(stat -c%s super-slim.img) + 1048575) / 1048576 ))
+          # Partisi yang ditunggu first_stage_init (log run 52735190063:
+          # boot_a, init_boot_a, vbmeta_system_a, vbmeta_system_dlkm_a,
+          # vbmeta_vendor_dlkm_a tidak ditemukan -> masuk recovery).
+          truncate -s $((SUPER_MB + 4224 + 260))M disk.img
+          sgdisk -Z disk.img
+          sgdisk \
+            -n 1:0:+${SUPER_MB}M -t 1:8300 -c 1:super \
+            -n 2:0:+4096M -t 2:8300 -c 2:userdata \
+            -n 3:0:+64M -t 3:8300 -c 3:metadata \
+            -n 4:0:+1M -t 4:8300 -c 4:misc \
+            -n 5:0:+1M -t 5:8300 -c 5:vbmeta_a \
+            -n 6:0:+1M -t 6:8300 -c 6:vbmeta_b \
+            -n 7:0:+64M -t 7:8300 -c 7:boot_a \
+            -n 8:0:+64M -t 8:8300 -c 8:boot_b \
+            -n 9:0:+16M -t 9:8300 -c 9:init_boot_a \
+            -n 10:0:+16M -t 10:8300 -c 10:init_boot_b \
+            -n 11:0:+32M -t 11:8300 -c 11:vendor_boot_a \
+            -n 12:0:+32M -t 12:8300 -c 12:vendor_boot_b \
+            -n 13:0:+1M -t 13:8300 -c 13:vbmeta_system_a \
+            -n 14:0:+1M -t 14:8300 -c 14:vbmeta_system_b \
+            -n 15:0:+1M -t 15:8300 -c 15:vbmeta_system_dlkm_a \
+            -n 16:0:+1M -t 16:8300 -c 16:vbmeta_system_dlkm_b \
+            -n 17:0:+1M -t 17:8300 -c 17:vbmeta_vendor_dlkm_a \
+            -n 18:0:+1M -t 18:8300 -c 18:vbmeta_vendor_dlkm_b \
+            -n 19:0:+1M -t 19:8300 -c 19:frp \
+            disk.img
+          sgdisk -p disk.img
+          python3 - <<'PY'
+          import subprocess, re
+          out = subprocess.check_output(['sgdisk','-p','disk.img'], text=True)
+          parts = {}
+          for line in out.splitlines():
+              m = re.match(r'\s*(\d+)\s+(\d+)\s+(\d+)\s+.*\s([a-z0-9_]+)\s*$', line)
+              if m:
+                  parts[m.group(4)] = int(m.group(2))
+          print(parts)
+          def dd(src, name):
+              subprocess.check_call(['dd', f'if={src}', 'of=disk.img', 'bs=512',
+                                     f'seek={parts[name]}', 'conv=notrunc', 'status=none'])
+          dd('super-slim.img', 'super')
+          dd('userdata.img', 'userdata')
+          dd('metadata.img', 'metadata')
+          dd('misc.img', 'misc')
+          for n in ('vbmeta_a','vbmeta_b'):
+              dd('cf/vbmeta.img', n)
+          import os
+          for src, names in (('cf/vbmeta_system.img', ('vbmeta_system_a','vbmeta_system_b')),
+                             ('cf/vbmeta_system_dlkm.img', ('vbmeta_system_dlkm_a','vbmeta_system_dlkm_b')),
+                             ('cf/vbmeta_vendor_dlkm.img', ('vbmeta_vendor_dlkm_a','vbmeta_vendor_dlkm_b'))):
+              if os.path.exists(src):
+                  # flags=3 juga untuk chained vbmeta
+                  with open(src,'r+b') as f:
+                      import struct; f.seek(120); f.write(struct.pack('>I',3))
+                  for n in names: dd(src, n)
+              else:
+                  print('TIDAK ADA', src)
+          dd('cf/boot.img', 'boot_a'); dd('cf/boot.img', 'boot_b')
+          dd('cf/init_boot.img', 'init_boot_a'); dd('cf/init_boot.img', 'init_boot_b')
+          dd('cf/vendor_boot.img', 'vendor_boot_a'); dd('cf/vendor_boot.img', 'vendor_boot_b')
+          PY
+          ls -lh disk.img
+
+      - name: Boot, snapshot, restore, ukur
+        run: |
+          set +e
+          sudo ip tuntap add dev cvd-mtap-01 mode tap user "$(id -un)" || true
+          sudo ip link set cvd-mtap-01 up || true
+          sudo chmod 666 /dev/vhost-vsock /dev/vhost-net 2>/dev/null || true
+          ./crosvm-linux-x86_64 snapshot take --help || true
+          ./crosvm-linux-x86_64 suspend --help || true
+          ./crosvm-linux-x86_64 resume --help || true
+          ./crosvm-linux-x86_64 run --help | grep -A2 -iE 'restore|socket' | head -30 || true
+          PARAMS="console=ttyS0 loglevel=6 printk.devkmsg=on earlycon=uart8250,io,0x3f8,115200n8 root=/dev/ram0 init=/init androidboot.hardware=cutf_cvm androidboot.slot_suffix=_a androidboot.verifiedbootstate=orange androidboot.veritymode=disabled androidboot.selinux=permissive androidboot.force_normal_boot=1 androidboot.lcd_density=320 androidboot.serialno=MINIDEX0001 androidboot.ddr_size=2048MB androidboot.setupwizard_mode=DISABLED androidboot.enable_bootanimation=0 androidboot.enable_confirmationui=0 androidboot.serialconsole=0 androidboot.fstab_suffix=cf.ext4.none androidboot.wifi_impl=virt_wifi androidboot.hw_timeout_multiplier=3 androidboot.hypervisor.version=cf-crosvm androidboot.hypervisor.vm.supported=1 androidboot.hypervisor.protected_vm.supported=0 androidboot.cuttlefish_service_bluetooth_checker=false androidboot.audio.tinyalsa.ignore_output=true androidboot.audio.tinyalsa.simulate_input=true androidboot.cpuvulkan.version=4206592 androidboot.hardware.gralloc=minigbm androidboot.hardware.hwcomposer=ranchu androidboot.hardware.hwcomposer.display_finder_mode=drm androidboot.hardware.hwcomposer.display_framebuffer_format=rgba androidboot.hardware.egl=angle androidboot.hardware.vulkan=pastel androidboot.opengles.version=196609 androidboot.hardware.guest_disable_renderer_preload=true androidboot.vendor.apex.com.android.hardware.keymint=com.android.hardware.keymint.rust_nonsecure androidboot.vendor.apex.com.android.hardware.gatekeeper=com.android.hardware.gatekeeper.nonsecure androidboot.vendor.apex.com.android.hardware.weaver=none androidboot.vendor.apex.com.android.hardware.strongbox=none androidboot.vendor.apex.com.android.hardware.graphics.composer=com.android.hardware.graphics.composer.ranchu androidboot.vendor.apex.com.google.emulated.camera.provider.hal=com.google.emulated.camera.provider.hal.v4l2 androidboot.vendor.apex.com.android.wifi.hal=com.android.hardware.wifi androidboot.boot_devices=pci0000:00/0000:00:04.0 reboot=t panic=-1"
+          run_vm() {
+            # $1 = log serial, $2 = log crosvm, $3 = argumen ekstra (mis. --restore)
+            python3 scripts/input_server.py >> input-server.log 2>&1 &
+            sleep 1
+            timeout 600 ./crosvm-linux-x86_64 run \
+              --disable-sandbox \
+              -s /tmp/crosvm.sock \
+              --cpus 4 \
+              --mem 2048 \
+              --serial type=file,path=$1,hardware=serial,num=1 \
+              --block path=disk.img,pci-address=00:04.0 \
+              --gpu backend=2d,width=1280,height=720 \
+              --input multi-touch[path=/tmp/minidex-touch.sock,width=1280,height=720] \
+              --input keyboard[path=/tmp/minidex-keyboard.sock] \
+              --input mouse[path=/tmp/minidex-mouse.sock] \
+              --vsock cid=3 \
+              --net tap-name=cvd-mtap-01,mac=00:1a:11:00:00:01 \
+              $3 \
+              --params "$PARAMS" \
+              kernel --initrd initrd.img > $2 2>&1 &
+            CROSVM_PID=$!
+          }
+          wait_boot() {
+            # poll 1 detik, batas $1 detik; echo detik terukur
+            local start=$(date +%s.%N)
+            for i in $(seq 1 $1); do
+              sleep 1
+              kill -0 $CROSVM_PID 2>/dev/null || { echo "crosvm mati"; return 1; }
+              adb connect vsock:3:5555 >/dev/null 2>&1
+              BC=$(timeout 10 adb -s vsock:3:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')
+              if [ "$BC" = "1" ]; then
+                python3 -c "print(f'{$(date +%s.%N)-$start:.1f}')"
+                return 0
+              fi
+            done
+            return 1
+          }
+          : > snapshot-result.txt
+          adb start-server || true
+          echo "== boot awal =="
+          run_vm boot.log crosvm.log ""
+          BOOT_S=$(wait_boot 300); RC=$?
+          echo "boot_awal_detik=$BOOT_S rc=$RC" | tee -a snapshot-result.txt
+          if [ $RC -ne 0 ]; then echo "HASIL: boot awal gagal"; tail -50 boot.log; exit 1; fi
+          sleep 5
+          adb -s vsock:3:5555 shell screencap -p /data/local/tmp/lock.png
+          adb -s vsock:3:5555 pull /data/local/tmp/lock.png lock.png
+          touch /tmp/minidex-swipe; sleep 6
+          adb -s vsock:3:5555 shell screencap -p /data/local/tmp/home-before.png
+          adb -s vsock:3:5555 pull /data/local/tmp/home-before.png home-before.png
+          ls -lh lock.png home-before.png
+          adb -s vsock:3:5555 shell sync || true
+          echo "== suspend + snapshot =="
+          T0=$(date +%s.%N)
+          ./crosvm-linux-x86_64 suspend --full /tmp/crosvm.sock; echo "suspend_rc=$?" | tee -a snapshot-result.txt
+          ./crosvm-linux-x86_64 snapshot take --compress-memory "$PWD/snapshot.bin" /tmp/crosvm.sock; SNAP_RC=$?
+          T1=$(date +%s.%N)
+          SNAP_S=$(python3 -c "print(f'{$T1-$T0:.1f}')")
+          SNAP_SIZE=$(stat -c%s snapshot.bin 2>/dev/null || echo 0)
+          echo "snapshot_rc=$SNAP_RC snapshot_detik=$SNAP_S snapshot_byte=$SNAP_SIZE" | tee -a snapshot-result.txt
+          ls -lh snapshot.bin 2>/dev/null || true
+          ./crosvm-linux-x86_64 stop /tmp/crosvm.sock; echo "stop_rc=$?"
+          for i in $(seq 1 12); do kill -0 $CROSVM_PID 2>/dev/null || break; sleep 2; done
+          kill $CROSVM_PID 2>/dev/null; sleep 2; kill -9 $CROSVM_PID 2>/dev/null
+          pkill -f input_server.py || true; sleep 1
+          adb disconnect vsock:3:5555 >/dev/null 2>&1 || true
+          rm -f /tmp/crosvm.sock /tmp/minidex-swipe
+          if [ "$SNAP_RC" != "0" ] || [ "$SNAP_SIZE" = "0" ]; then
+            echo "HASIL: snapshot gagal diambil" | tee -a snapshot-result.txt
+            cat crosvm.log; exit 1
+          fi
+          echo "== restore VM baru =="
+          sudo chmod 666 /dev/vhost-vsock /dev/vhost-net 2>/dev/null || true
+          T0=$(date +%s.%N)
+          run_vm boot-restore.log crosvm-restore.log "--restore $PWD/snapshot.bin"
+          # VM restore mulai dalam keadaan suspended; resume menunggu
+          # restore selesai menurut dokumentasi crosvm.
+          for i in $(seq 1 30); do [ -S /tmp/crosvm.sock ] && break; sleep 1; done
+          ./crosvm-linux-x86_64 resume --full /tmp/crosvm.sock; echo "resume_rc=$?" | tee -a snapshot-result.txt
+          RESTORE_S=$(wait_boot 180); RC=$?
+          T1=$(date +%s.%N)
+          TOTAL_S=$(python3 -c "print(f'{$T1-$T0:.1f}')")
+          echo "restore_total_detik=$TOTAL_S restore_poll_detik=$RESTORE_S rc=$RC" | tee -a snapshot-result.txt
+          if [ $RC -eq 0 ]; then
+            sleep 5
+            adb -s vsock:3:5555 shell screencap -p /data/local/tmp/home-after.png
+            adb -s vsock:3:5555 pull /data/local/tmp/home-after.png home-after.png
+            ls -lh home-after.png; file home-after.png
+            echo "HASIL: RESTORE BERHASIL" | tee -a snapshot-result.txt
+          else
+            echo "HASIL: restore gagal/tidak boot_completed" | tee -a snapshot-result.txt
+          fi
+          cat snapshot-result.txt
+          echo "== crosvm.log =="; cat crosvm.log
+          echo "== crosvm-restore.log =="; cat crosvm-restore.log
+          kill $CROSVM_PID 2>/dev/null; sleep 2; kill -9 $CROSVM_PID 2>/dev/null
+          [ $RC -eq 0 ]
+
+      - name: Upload hasil snapshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-result
+          path: |
+            snapshot-result.txt
+            boot.log
+            boot-restore.log
+            crosvm.log
+            crosvm-restore.log
+            input-server.log
+            lock.png
+            home-before.png
+            home-after.png
+          if-no-files-found: warn
