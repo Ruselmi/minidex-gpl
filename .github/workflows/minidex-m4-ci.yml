@@ -33,6 +33,13 @@ jobs:
           echo "NDK=$NDK"
           ANDROID_NDK_HOME="$NDK" cargo ndk -t x86_64-linux-android build --release --bin apkrun
           ls -l target/x86_64-linux-android/release/apkrun
+      - name: Build native JNI probe for Android
+        run: |
+          NDK=$(ls -d ${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk/* | sort -V | tail -1)
+          CC=$(ls "$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android*-clang | sort -V | tail -1)
+          echo "CC=$CC"
+          "$CC" -shared -fPIC -o runtime/tests/native/libprobe.so runtime/tests/native/probe.c
+          "$CC" -o runtime/tests/native/jniprobe runtime/tests/native/jniprobe.c -ldl
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -56,3 +63,9 @@ jobs:
             adb push runtime/tests/fixtures/m3.apk /data/local/tmp/minidex/m3.apk
             adb shell chmod +x /data/local/tmp/minidex/apkrun
             adb shell "cd /data/local/tmp/minidex && LD_LIBRARY_PATH=. ./apkrun m3.apk --tree"
+            adb push runtime/tests/native/libprobe.so /data/local/tmp/minidex/libprobe.so
+            adb push runtime/tests/native/jniprobe /data/local/tmp/minidex/jniprobe
+            adb shell chmod +x /data/local/tmp/minidex/jniprobe
+            adb shell "cd /data/local/tmp/minidex && LD_LIBRARY_PATH=. ./jniprobe ./libprobe.so"
+            echo "BINDER:"
+            adb shell cmd package list packages | head -5
