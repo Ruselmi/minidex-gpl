@@ -627,8 +627,176 @@ impl Resources {
         Some(out)
     }
 
+    /// True when `id` names a `style`-typed resource (style or theme).
+    pub fn is_style(&self, id: u32) -> bool {
+        self.type_name(id).as_deref() == Some("style") && self.find_bag(id, 0).is_some()
+    }
+
+    /// Raw item for `attr_id` in the style `style_id`, following the style's
+    /// `parent` chain (child items win over parent ones). The value's
+    /// reference/attribute indirections are NOT resolved; see
+    /// [`Resources::resolve_theme_attr`] for that.
+    pub fn style_attr(&self, style_id: u32, attr_id: u32) -> Option<ResValue> {
+        let mut cur = style_id;
+        let mut seen: Vec<u32> = Vec::new();
+        for _ in 0..=MAX_REF_DEPTH {
+            if seen.contains(&cur) {
+                break;
+            }
+            seen.push(cur);
+            let bag = self.find_bag(cur, 0)?;
+            if let Some(item) = bag.items.iter().find(|it| it.name == attr_id) {
+                return Some(*item);
+            }
+            if bag.parent == 0 || bag.parent == cur {
+                break;
+            }
+            cur = bag.parent;
+        }
+        None
+    }
+
+    /// Effective attributes of the style `style_id` (parent chain included,
+    /// child items overriding parent ones), in first-defined order. Reference
+    /// values are resolved to the referenced resource's typed value;
+    /// `?attr/...` indirections are resolved against the same style chain when
+    /// possible and otherwise returned as a `TYPE_ATTRIBUTE` item. Each
+    /// returned item's `name` is the attribute id.
+    pub fn style_entries(&self, style_id: u32) -> Option<Vec<ResValue>> {
+        let mut out: Vec<ResValue> = Vec::new();
+        let mut claimed: Vec<u32> = Vec::new();
+        let mut seen: Vec<u32> = Vec::new();
+        let mut cur = style_id;
+        let mut found = false;
+        for _ in 0..=MAX_REF_DEPTH {
+            if seen.contains(&cur) {
+                break;
+            }
+            seen.push(cur);
+            let bag = match self.find_bag(cur, 0) {
+                Some(b) => b,
+                None => break,
+            };
+            found = true;
+            for item in &bag.items {
+                if claimed.contains(&item.name) {
+                    continue;
+                }
+                claimed.push(item.name);
+                if let Some(v) = self.finalize_style_item(*item, style_id, 0) {
+                    out.push(v);
+                }
+            }
+            if bag.parent == 0 || bag.parent == cur {
+                break;
+            }
+            cur = bag.parent;
+        }
+        if found {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Resolve `attr_id` from the theme style `style_id`: walk the style's
+    /// parent chain, then follow `TYPE_REFERENCE` chains (to simple entries)
+    /// and `?attr/...` (`TYPE_ATTRIBUTE`) indirections within the same style
+    /// chain. Returns the final typed value with `name = attr_id`, or `None`
+    /// when the attribute is not defined by the style.
+    pub fn resolve_theme_attr(&self, style_id: u32, attr_id: u32) -> Option<ResValue> {
+        let item = self.style_attr(style_id, attr_id)?;
+        self.finalize_style_item(item, style_id, 0)
+    }
+
+    fn resolve_style_attr(
+        &self,
+        style_id: u32,
+        attr_id: u32,
+        depth: u32,
+    ) -> Option<ResValue> {
+        if depth > MAX_REF_DEPTH {
+            return None;
+        }
+        let item = self.style_attr(style_id, attr_id)?;
+        self.finalize_style_item(item, style_id, depth)
+    }
+
+    fn finalize_style_item(
+        &self,
+        item: ResValue,
+        style_id: u32,
+        depth: u32,
+    ) -> Option<ResValue> {
+        if depth > MAX_REF_DEPTH {
+            return None;
+        }
+        match item.data_type {
+            TYPE_REFERENCE | TYPE_DYNAMIC_REFERENCE if item.data != 0 => {
+                match self.raw_depth(item.data, 0) {
+                    Some((dt, data)) if matches!(dt, TYPE_ATTRIBUTE | TYPE_DYNAMIC_ATTRIBUTE) => {
+                        match self.resolve_style_attr(style_id, data, depth + 1) {
+                            Some(v) => Some(ResValue {
+                                name: item.name,
+                                data_type: v.data_type,
+                                data: v.data,
+                            }),
+                            None => Some(item),
+                        }
+                    }
+                    Some((dt, data))
+                        if !matches!(dt, TYPE_REFERENCE | TYPE_DYNAMIC_REFERENCE) =>
+                    {
+                        Some(ResValue {
+                            name: item.name,
+                            data_type: dt,
+                            data,
+                        })
+                    }
+                    _ => Some(item),
+                }
+            }
+            TYPE_ATTRIBUTE | TYPE_DYNAMIC_ATTRIBUTE if item.data != 0 => {
+                match self.resolve_style_attr(style_id, item.data, depth + 1) {
+                    Some(v) => Some(ResValue {
+                        name: item.name,
+                        data_type: v.data_type,
+                        data: v.data,
+                    }),
+                    None => Some(item),
+                }
+            }
+            TYPE_NULL => None,
+            _ => Some(item),
+        }
+    }
+
+    /// Encoded style entries transported through the stub `Resources.Theme`
+    /// bridge: one string per attribute, `attrId:dataType:data:stringValue`.
+    fn style_payload(&self, id: u32) -> Option<Vec<String>> {
+        let entries = self.style_entries(id)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for e in entries {
+            let text = if e.data_type == TYPE_STRING {
+                self.strings.get(e.data as usize).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            out.push(format!("{}:{}:{}:{}", e.name, e.data_type, e.data, text));
+        }
+        Some(out)
+    }
+
     /// String array contents (`TYPE_ARRAY` bag of strings).
+    ///
+    /// For `style`-typed bags the items are returned in the encoded form used
+    /// by the stub `Resources.Theme` bridge (`attrId:dataType:data:text`), see
+    /// [`Resources::style_entries`]; the native `getStringArray`/`getIntArray`
+    /// paths are the only way the Java stubs can reach the resource table.
     pub fn string_array(&self, id: u32) -> Option<Vec<String>> {
+        if self.is_style(id) {
+            return self.style_payload(id);
+        }
         let vals = self.array_values(id)?;
         let mut out = Vec::with_capacity(vals.len());
         for v in vals {

@@ -14,3 +14,4 @@ pub mod measure;
 pub mod surface;
 pub mod jni;
 pub mod ipc;
+pub mod binder_client;

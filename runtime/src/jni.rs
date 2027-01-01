@@ -15,6 +15,8 @@
 
 use crate::apk::Apk;
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElfSymbol {
@@ -287,6 +289,70 @@ pub fn clear_loaded_libs() {
     LOADED_LIBS.with(|libs| libs.borrow_mut().clear());
 }
 
+/// Mangling rules from the JNI specification used in `Java_*` symbol names:
+/// `/` becomes `_`, `_` becomes `_1`, `;` becomes `_2`, `[` becomes `_3`,
+/// and non-ASCII code units become `_0xxxx`.
+pub fn jni_mangle_name(part: &str) -> String {
+    let mut out = String::new();
+    for ch in part.chars() {
+        match ch {
+            'a'..='z' | 'A'..='Z' | '0'..='9' => out.push(ch),
+            '/' => out.push('_'),
+            '_' => out.push_str("_1"),
+            ';' => out.push_str("_2"),
+            '[' => out.push_str("_3"),
+            c if (c as u32) < 0x80 => out.push(c),
+            c => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("_0{unit:04x}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Short JNI name: `Java_<mangled class>_<mangled method>`. The leading `L`
+/// and trailing `;` of a class descriptor are dropped; array and primitive
+/// descriptors are mangled directly.
+pub fn jni_symbol_base(class_desc: &str, method: &str) -> String {
+    let inner = class_desc
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(class_desc);
+    format!("Java_{}_{}", jni_mangle_name(inner), jni_mangle_name(method))
+}
+
+/// Long (overloaded) JNI name: short name plus `__` and the mangled
+/// parameter descriptor from `proto`.
+pub fn jni_symbol_overloaded(class_desc: &str, method: &str, proto: &str) -> String {
+    let params = proto
+        .strip_prefix('(')
+        .and_then(|p| p.split(')').next())
+        .unwrap_or("");
+    format!("{}__{}", jni_symbol_base(class_desc, method), jni_mangle_name(params))
+}
+
+/// Symbol names to try for a native method, short first then overloaded.
+pub fn jni_symbol_candidates(class_desc: &str, method: &str, proto: &str) -> Vec<String> {
+    let short = jni_symbol_base(class_desc, method);
+    let long = jni_symbol_overloaded(class_desc, method, proto);
+    if short == long {
+        vec![short]
+    } else {
+        vec![short, long]
+    }
+}
+
+/// Thread-safe-ish shared table of natives registered by `RegisterNatives`.
+pub type NativeRegistry = Rc<RefCell<HashMap<(String, String, String), usize>>>;
+
+/// Create an empty native-method registry for one VM.
+pub fn new_native_registry() -> NativeRegistry {
+    Rc::new(RefCell::new(HashMap::new()))
+}
+
 /// A shared library loaded on the host with `dlopen`.
 ///
 /// Only Unix hosts (Linux, Android, macOS) can load libraries; on other
@@ -385,6 +451,20 @@ mod host_dl {
             let f: JniOnLoad = unsafe { transmute(addr) };
             Ok(unsafe { f(ptr::null_mut(), ptr::null_mut()) })
         }
+
+        /// Raw address of `symbol`, or `None` if it is not exported.
+        pub fn symbol_address(&self, symbol: &str) -> Option<usize> {
+            self.resolve(symbol).ok().map(|p| p as usize)
+        }
+
+        /// Call `JNI_OnLoad(JavaVM*, void*)` with a real `JavaVM*` table so
+        /// the library can fetch a `JNIEnv*` and call `RegisterNatives`.
+        pub fn call_onload_with_vm(&self, vm: *mut c_void) -> Result<i32, String> {
+            type JniOnLoad = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+            let addr = self.resolve("JNI_OnLoad")?;
+            let f: JniOnLoad = unsafe { transmute(addr) };
+            Ok(unsafe { f(vm, ptr::null_mut()) })
+        }
     }
 
     impl Drop for HostLibrary {
@@ -413,4 +493,544 @@ impl HostLibrary {
     pub fn call_onload(&self) -> Result<i32, String> {
         Err(HOST_LOAD_UNSUPPORTED.to_string())
     }
+
+    pub fn symbol_address(&self, _symbol: &str) -> Option<usize> {
+        None
+    }
+
+    pub fn call_onload_with_vm(&self, _vm: *mut std::ffi::c_void) -> Result<i32, String> {
+        Err(HOST_LOAD_UNSUPPORTED.to_string())
+    }
 }
+
+#[cfg(unix)]
+mod env {
+    use super::NativeRegistry;
+    use crate::vm::{alloc_obj, Object, Value};
+    use std::cell::{Cell, RefCell};
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    /// Number of entries in `JNINativeInterface_` (JNI 1.6 plus Android
+    /// extensions). Indices match `jni.h` for the standard C table.
+    const ENV_TABLE_LEN: usize = 232;
+
+    #[derive(Clone)]
+    pub enum JniHandle {
+        Obj(Value),
+        Class(String),
+    }
+
+    struct IntArrayBuf {
+        ptr: *mut i32,
+        buf: Vec<i32>,
+        value: Value,
+    }
+
+    /// Per-native-call handle table and temporary allocations. All methods
+    /// take `&self` and use interior mutability so the C env shims can hold
+    /// a shared reference while the VM still owns the value.
+    pub struct JniCall {
+        handles: RefCell<Vec<Box<JniHandle>>>,
+        registry: NativeRegistry,
+        strings: RefCell<Vec<CString>>,
+        int_arrays: RefCell<Vec<IntArrayBuf>>,
+    }
+
+    impl JniCall {
+        pub fn new(registry: NativeRegistry) -> Self {
+            JniCall {
+                handles: RefCell::new(Vec::new()),
+                registry,
+                strings: RefCell::new(Vec::new()),
+                int_arrays: RefCell::new(Vec::new()),
+            }
+        }
+
+        pub fn push_object(&self, value: Value) -> *mut c_void {
+            self.push_handle(JniHandle::Obj(value))
+        }
+
+        pub fn push_class(&self, desc: &str) -> *mut c_void {
+            self.push_handle(JniHandle::Class(desc.to_string()))
+        }
+
+        fn push_handle(&self, handle: JniHandle) -> *mut c_void {
+            let b = Box::new(handle);
+            let p = &*b as *const JniHandle as *mut c_void;
+            self.handles.borrow_mut().push(b);
+            p
+        }
+
+        pub fn lookup_object(&self, handle: *mut c_void) -> Option<Value> {
+            match self.lookup(handle) {
+                Some(JniHandle::Obj(v)) => Some(v),
+                _ => None,
+            }
+        }
+
+        fn lookup(&self, handle: *mut c_void) -> Option<JniHandle> {
+            if handle.is_null() {
+                return None;
+            }
+            self.handles
+                .borrow()
+                .iter()
+                .find(|h| (&***h as *const JniHandle as *mut c_void) == handle)
+                .map(|h| (**h).clone())
+        }
+
+        fn add_string(&self, text: String) -> *const c_char {
+            let bytes: Vec<u8> = text.into_bytes();
+            let cut = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            match CString::new(&bytes[..cut]) {
+                Ok(c) => {
+                    let p = c.as_ptr();
+                    self.strings.borrow_mut().push(c);
+                    p
+                }
+                Err(_) => ptr::null(),
+            }
+        }
+    }
+
+    thread_local! {
+        static CURRENT: Cell<*const JniCall> = const { Cell::new(ptr::null()) };
+    }
+
+    fn current<'a>() -> Option<&'a JniCall> {
+        let p = CURRENT.with(|c| c.get());
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { &*p })
+        }
+    }
+
+    /// Install `call` as the thread-local JNI call context and run `f` with
+    /// the JNIEnv table pointer.
+    pub fn with_jni_env<R>(call: &JniCall, f: impl FnOnce(*mut c_void) -> R) -> R {
+        let prev = CURRENT.with(|c| c.replace(call as *const JniCall));
+        let out = f(env_pointer());
+        CURRENT.with(|c| c.set(prev));
+        out
+    }
+
+    fn env_table() -> *const c_void {
+        static TABLE: OnceLock<Box<[usize; ENV_TABLE_LEN]>> = OnceLock::new();
+        let t = TABLE.get_or_init(|| {
+            let mut t = Box::new([0usize; ENV_TABLE_LEN]);
+            t[4] = env_get_version as *const () as usize;
+            t[15] = env_exception_occurred as *const () as usize;
+            t[17] = env_exception_clear as *const () as usize;
+            t[19] = env_push_local_frame as *const () as usize;
+            t[20] = env_pop_local_frame as *const () as usize;
+            t[21] = env_new_global_ref as *const () as usize;
+            t[22] = env_delete_global_ref as *const () as usize;
+            t[23] = env_delete_local_ref as *const () as usize;
+            t[24] = env_is_same_object as *const () as usize;
+            t[25] = env_new_local_ref as *const () as usize;
+            t[26] = env_ensure_local_capacity as *const () as usize;
+            t[31] = env_get_object_class as *const () as usize;
+            t[142] = env_new_string_utf as *const () as usize;
+            t[143] = env_get_string_utf_length as *const () as usize;
+            t[144] = env_get_string_utf_chars as *const () as usize;
+            t[145] = env_release_string_utf_chars as *const () as usize;
+            t[146] = env_get_array_length as *const () as usize;
+            t[154] = env_new_int_array as *const () as usize;
+            t[162] = env_get_int_array_elements as *const () as usize;
+            t[170] = env_release_int_array_elements as *const () as usize;
+            t[178] = env_get_int_array_region as *const () as usize;
+            t[186] = env_set_int_array_region as *const () as usize;
+            t[190] = env_register_natives as *const () as usize;
+            t[191] = env_unregister_natives as *const () as usize;
+            t[194] = env_get_java_vm as *const () as usize;
+            t[203] = env_exception_check as *const () as usize;
+            t
+        });
+        t.as_ptr() as *const c_void
+    }
+
+    /// `JNIEnv*` is a pointer to a slot holding the function-table pointer.
+    fn env_pointer() -> *mut c_void {
+        static SLOT: OnceLock<usize> = OnceLock::new();
+        let slot = SLOT.get_or_init(|| env_table() as usize);
+        *slot as *const usize as *mut c_void
+    }
+
+    fn vm_table() -> *const c_void {
+        static TABLE: OnceLock<Box<[usize; 8]>> = OnceLock::new();
+        let t = TABLE.get_or_init(|| {
+            let mut t = Box::new([0usize; 8]);
+            t[3] = vm_destroy as *const () as usize;
+            t[4] = vm_attach as *const () as usize;
+            t[5] = vm_detach as *const () as usize;
+            t[6] = vm_get_env as *const () as usize;
+            t[7] = vm_attach as *const () as usize;
+            t
+        });
+        t.as_ptr() as *const c_void
+    }
+
+    /// `JavaVM*` is a pointer to a slot holding the invoke-table pointer.
+    fn vm_pointer() -> *mut c_void {
+        static SLOT: OnceLock<usize> = OnceLock::new();
+        let slot = SLOT.get_or_init(|| vm_table() as usize);
+        *slot as *const usize as *mut c_void
+    }
+
+    /// The `JavaVM*` handed to `JNI_OnLoad`.
+    pub fn java_vm_pointer() -> *mut c_void {
+        vm_pointer()
+    }
+
+    /// Call a raw JNI native address:
+    /// `u64 fn(JNIEnv*, jobject, u64, u64, u64, u64, u64, u64)`. Integer and
+    /// pointer arguments only; float/double arguments are rejected by the VM.
+    ///
+    /// # Safety
+    /// `addr` must point at code with this calling convention.
+    pub unsafe fn call_jni_symbol(addr: usize, env: *mut c_void, thiz: *mut c_void, args: &[u64; 6]) -> u64 {
+        type Raw = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u64, u64, u64, u64, u64) -> u64;
+        let f: Raw = std::mem::transmute(addr);
+        f(env, thiz, args[0], args[1], args[2], args[3], args[4], args[5])
+    }
+
+    /* ---- JNIEnv shims ---- */
+
+    unsafe extern "C" fn env_get_version(_env: *mut c_void) -> c_int {
+        0x0001_0006
+    }
+
+    unsafe extern "C" fn env_exception_occurred(_env: *mut c_void) -> *mut c_void {
+        ptr::null_mut()
+    }
+
+    unsafe extern "C" fn env_exception_clear(_env: *mut c_void) {}
+
+    unsafe extern "C" fn env_exception_check(_env: *mut c_void) -> u8 {
+        0
+    }
+
+    unsafe extern "C" fn env_push_local_frame(_env: *mut c_void, _capacity: c_int) -> c_int {
+        0
+    }
+
+    unsafe extern "C" fn env_pop_local_frame(_env: *mut c_void, result: *mut c_void) -> *mut c_void {
+        result
+    }
+
+    unsafe extern "C" fn env_new_global_ref(_env: *mut c_void, obj: *mut c_void) -> *mut c_void {
+        let Some(ctx) = current() else { return ptr::null_mut() };
+        match ctx.lookup(obj) {
+            Some(h) => ctx.push_handle(h),
+            None => ptr::null_mut(),
+        }
+    }
+
+    unsafe extern "C" fn env_delete_global_ref(_env: *mut c_void, _obj: *mut c_void) {}
+    unsafe extern "C" fn env_delete_local_ref(_env: *mut c_void, _obj: *mut c_void) {}
+
+    unsafe extern "C" fn env_new_local_ref(_env: *mut c_void, obj: *mut c_void) -> *mut c_void {
+        let Some(ctx) = current() else { return ptr::null_mut() };
+        match ctx.lookup(obj) {
+            Some(h) => ctx.push_handle(h),
+            None => ptr::null_mut(),
+        }
+    }
+
+    unsafe extern "C" fn env_ensure_local_capacity(_env: *mut c_void, _capacity: c_int) -> c_int {
+        0
+    }
+
+    unsafe extern "C" fn env_is_same_object(_env: *mut c_void, a: *mut c_void, b: *mut c_void) -> u8 {
+        if a == b {
+            return 1;
+        }
+        let Some(ctx) = current() else { return 0 };
+        match (ctx.lookup(a), ctx.lookup(b)) {
+            (Some(JniHandle::Obj(x)), Some(JniHandle::Obj(y))) => match (x, y) {
+                (Value::Object(rx), Value::Object(ry)) => (std::rc::Rc::ptr_eq(&rx, &ry)) as u8,
+                _ => 1,
+            },
+            (Some(JniHandle::Class(x)), Some(JniHandle::Class(y))) => (x == y) as u8,
+            _ => 0,
+        }
+    }
+
+    unsafe extern "C" fn env_get_object_class(_env: *mut c_void, obj: *mut c_void) -> *mut c_void {
+        let Some(ctx) = current() else { return ptr::null_mut() };
+        let desc = match ctx.lookup(obj) {
+            Some(JniHandle::Obj(Value::Object(o))) => o.borrow().class.clone(),
+            Some(JniHandle::Class(c)) => c,
+            _ => return ptr::null_mut(),
+        };
+        ctx.push_class(&desc)
+    }
+
+    unsafe extern "C" fn env_new_string_utf(_env: *mut c_void, chars: *const c_char) -> *mut c_void {
+        let Some(ctx) = current() else { return ptr::null_mut() };
+        let text = if chars.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(chars).to_string_lossy().into_owned()
+        };
+        let s = alloc_obj(Object {
+            class: "Ljava/lang/String;".into(),
+            string: Some(text),
+            ..Default::default()
+        });
+        ctx.push_object(s)
+    }
+
+    unsafe extern "C" fn env_get_string_utf_length(_env: *mut c_void, handle: *mut c_void) -> c_int {
+        let Some(ctx) = current() else { return 0 };
+        match ctx.lookup(handle) {
+            Some(JniHandle::Obj(Value::Object(o))) => {
+                o.borrow().string.as_ref().map(|s| s.len()).unwrap_or(0) as c_int
+            }
+            _ => 0,
+        }
+    }
+
+    unsafe extern "C" fn env_get_string_utf_chars(
+        _env: *mut c_void,
+        handle: *mut c_void,
+        _is_copy: *mut u8,
+    ) -> *const c_char {
+        let Some(ctx) = current() else { return ptr::null() };
+        let text = match ctx.lookup(handle) {
+            Some(JniHandle::Obj(Value::Object(o))) => o.borrow().string.clone(),
+            _ => None,
+        };
+        match text {
+            Some(s) => ctx.add_string(s),
+            None => ptr::null(),
+        }
+    }
+
+    unsafe extern "C" fn env_release_string_utf_chars(
+        _env: *mut c_void,
+        _handle: *mut c_void,
+        _chars: *const c_char,
+    ) {
+    }
+
+    unsafe extern "C" fn env_get_array_length(_env: *mut c_void, handle: *mut c_void) -> c_int {
+        let Some(ctx) = current() else { return 0 };
+        match ctx.lookup(handle) {
+            Some(JniHandle::Obj(Value::Object(o))) => {
+                let ob = o.borrow();
+                if let Some(a) = &ob.array {
+                    a.len() as c_int
+                } else if let Some(s) = &ob.string {
+                    s.encode_utf16().count() as c_int
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    unsafe extern "C" fn env_new_int_array(_env: *mut c_void, len: c_int) -> *mut c_void {
+        let Some(ctx) = current() else { return ptr::null_mut() };
+        let n = if len < 0 { 0 } else { len as usize };
+        let v = alloc_obj(Object {
+            class: "[I".into(),
+            array: Some(vec![Value::Int(0); n]),
+            ..Default::default()
+        });
+        ctx.push_object(v)
+    }
+
+    unsafe extern "C" fn env_get_int_array_elements(
+        _env: *mut c_void,
+        handle: *mut c_void,
+        _is_copy: *mut u8,
+    ) -> *mut i32 {
+        let Some(ctx) = current() else { return ptr::null_mut() };
+        let Some(JniHandle::Obj(value @ Value::Object(_))) = ctx.lookup(handle) else {
+            return ptr::null_mut();
+        };
+        let buf: Vec<i32> = match &value {
+            Value::Object(o) => o
+                .borrow()
+                .array
+                .as_ref()
+                .map(|a| {
+                    a.iter()
+                        .map(|v| match v {
+                            Value::Int(i) => *i,
+                            _ => 0,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut buf = buf;
+        let p = buf.as_mut_ptr();
+        ctx.int_arrays.borrow_mut().push(IntArrayBuf {
+            ptr: p,
+            buf,
+            value,
+        });
+        p
+    }
+
+    unsafe extern "C" fn env_release_int_array_elements(
+        _env: *mut c_void,
+        _handle: *mut c_void,
+        elems: *mut i32,
+        mode: c_int,
+    ) {
+        let Some(ctx) = current() else { return };
+        let mut arrays = ctx.int_arrays.borrow_mut();
+        let Some(pos) = arrays.iter().position(|a| a.ptr == elems) else { return };
+        let entry = arrays.remove(pos);
+        if mode == 2 {
+            // JNI_ABORT: discard changes.
+            return;
+        }
+        if let Value::Object(o) = &entry.value {
+            if let Some(arr) = o.borrow_mut().array.as_mut() {
+                for (i, v) in entry.buf.iter().enumerate() {
+                    if let Some(Value::Int(x)) = arr.get_mut(i) {
+                        *x = *v;
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn env_get_int_array_region(
+        _env: *mut c_void,
+        handle: *mut c_void,
+        start: c_int,
+        len: c_int,
+        buf: *mut i32,
+    ) {
+        if buf.is_null() || start < 0 || len < 0 {
+            return;
+        }
+        let Some(ctx) = current() else { return };
+        let Some(JniHandle::Obj(Value::Object(o))) = ctx.lookup(handle) else { return };
+        let values: Vec<i32> = match o.borrow().array.as_ref() {
+            Some(arr) => (0..len as usize)
+                .map(|i| match arr.get(start as usize + i) {
+                    Some(Value::Int(x)) => *x,
+                    _ => 0,
+                })
+                .collect(),
+            None => return,
+        };
+        for (i, v) in values.into_iter().enumerate() {
+            *buf.add(i) = v;
+        }
+    }
+
+    unsafe extern "C" fn env_set_int_array_region(
+        _env: *mut c_void,
+        handle: *mut c_void,
+        start: c_int,
+        len: c_int,
+        buf: *const i32,
+    ) {
+        if buf.is_null() || start < 0 || len < 0 {
+            return;
+        }
+        let Some(ctx) = current() else { return };
+        let Some(JniHandle::Obj(Value::Object(o))) = ctx.lookup(handle) else { return };
+        let values: Vec<i32> = (0..len as usize).map(|i| *buf.add(i)).collect();
+        let mut ob = o.borrow_mut();
+        if let Some(arr) = ob.array.as_mut() {
+            for (i, v) in values.into_iter().enumerate() {
+                if let Some(slot) = arr.get_mut(start as usize + i) {
+                    *slot = Value::Int(v);
+                }
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct JniNativeMethod {
+        name: *const c_char,
+        signature: *const c_char,
+        fn_ptr: *mut c_void,
+    }
+
+    unsafe extern "C" fn env_register_natives(
+        _env: *mut c_void,
+        clazz: *mut c_void,
+        methods: *const JniNativeMethod,
+        count: c_int,
+    ) -> c_int {
+        let Some(ctx) = current() else { return -1 };
+        let class = match ctx.lookup(clazz) {
+            Some(JniHandle::Class(c)) => c,
+            Some(JniHandle::Obj(Value::Object(o))) => o.borrow().class.clone(),
+            _ => return -1,
+        };
+        if methods.is_null() || count < 0 {
+            return -1;
+        }
+        let slice = std::slice::from_raw_parts(methods, count as usize);
+        let mut reg = ctx.registry.borrow_mut();
+        for m in slice {
+            if m.name.is_null() || m.signature.is_null() || m.fn_ptr.is_null() {
+                continue;
+            }
+            let name = CStr::from_ptr(m.name).to_string_lossy().into_owned();
+            let sig = CStr::from_ptr(m.signature).to_string_lossy().into_owned();
+            reg.insert((class.clone(), name, sig), m.fn_ptr as usize);
+        }
+        0
+    }
+
+    unsafe extern "C" fn env_unregister_natives(_env: *mut c_void, clazz: *mut c_void) -> c_int {
+        let Some(ctx) = current() else { return -1 };
+        let class = match ctx.lookup(clazz) {
+            Some(JniHandle::Class(c)) => c,
+            Some(JniHandle::Obj(Value::Object(o))) => o.borrow().class.clone(),
+            _ => return -1,
+        };
+        ctx.registry.borrow_mut().retain(|(c, _, _), _| *c != class);
+        0
+    }
+
+    unsafe extern "C" fn env_get_java_vm(_env: *mut c_void, out: *mut *mut c_void) -> c_int {
+        if !out.is_null() {
+            *out = vm_pointer();
+        }
+        0
+    }
+
+    /* ---- JavaVM shims ---- */
+
+    unsafe extern "C" fn vm_destroy(_vm: *mut c_void) -> c_int {
+        0
+    }
+
+    unsafe extern "C" fn vm_attach(_vm: *mut c_void, out: *mut *mut c_void, _args: *mut c_void) -> c_int {
+        if !out.is_null() {
+            *out = env_pointer();
+        }
+        0
+    }
+
+    unsafe extern "C" fn vm_detach(_vm: *mut c_void) -> c_int {
+        0
+    }
+
+    unsafe extern "C" fn vm_get_env(_vm: *mut c_void, out: *mut *mut c_void, _version: c_int) -> c_int {
+        if !out.is_null() {
+            *out = env_pointer();
+        }
+        0
+    }
+}
+
+#[cfg(unix)]
+pub use env::{call_jni_symbol, java_vm_pointer, with_jni_env, JniCall};

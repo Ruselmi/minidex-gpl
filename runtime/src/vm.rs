@@ -124,7 +124,7 @@ thread_local! {
     static OBJECTS: RefCell<Vec<Weak<RefCell<Object>>>> = const { RefCell::new(Vec::new()) };
 }
 
-fn alloc_obj(obj: Object) -> Value {
+pub(crate) fn alloc_obj(obj: Object) -> Value {
     let rc = Rc::new(RefCell::new(obj));
     OBJECTS.with(|g| g.borrow_mut().push(Rc::downgrade(&rc)));
     Value::Object(rc)
@@ -529,6 +529,9 @@ pub struct Vm<'w> {
     apk: Option<Apk>,
     resources: Option<Resources>,
     manifest: Option<Manifest>,
+    jni_libs: Vec<(String, crate::jni::HostLibrary)>,
+    jni_registry: crate::jni::NativeRegistry,
+    jni_load_error: Option<String>,
     class_cache: RefCell<HashMap<String, ClassCacheEntry>>,
     method_cache: RefCell<HashMap<MethodCacheKey, MethodCacheEntry>>,
     field_cache: RefCell<HashMap<FieldCacheKey, (String, String)>>,
@@ -556,6 +559,9 @@ impl<'w> Vm<'w> {
             apk: None,
             resources: None,
             manifest: None,
+            jni_libs: Vec::new(),
+            jni_registry: crate::jni::new_native_registry(),
+            jni_load_error: None,
             class_cache: RefCell::new(HashMap::new()),
             method_cache: RefCell::new(HashMap::new()),
             field_cache: RefCell::new(HashMap::new()),
@@ -671,6 +677,9 @@ impl<'w> Vm<'w> {
             res?;
             Ok(th.ret)
         } else if let Some(r) = self.try_native(&format!("{desc}->{name}{proto}"), args)? {
+            self.jni_after_system_load(&format!("{desc}->{name}{proto}"), args);
+            Ok(r)
+        } else if let Some(r) = self.try_jni_native(&desc, name, proto, args)? {
             Ok(r)
         } else {
             Err(format!("unresolved method: {desc}->{name}{proto}").into())
@@ -2861,7 +2870,20 @@ impl<'w> Vm<'w> {
             }
         }
         if let Some(r) = self.try_native(&decl_key, args)? {
+            self.jni_after_system_load(&decl_key, args);
             return Ok(InvokeOutcome::Done(r));
+        }
+        if let Some(r) = self.try_jni_native(&decl_class, &name, &proto, args)? {
+            return Ok(InvokeOutcome::Done(r));
+        }
+        if let Some(rc) = &receiver_class {
+            let mut cur = Some(rc.clone());
+            while let Some(c) = cur {
+                if let Some(r) = self.try_jni_native(&c, &name, &proto, args)? {
+                    return Ok(InvokeOutcome::Done(r));
+                }
+                cur = self.super_of(&c);
+            }
         }
         Err(format!("unresolved method: {decl_key}").into())
     }
@@ -3225,6 +3247,260 @@ impl<'w> Vm<'w> {
 
     fn none_if_unhandled(&self, handled: bool) -> VRes<Option<Option<Value>>> {
         Ok(if handled { Some(None) } else { None })
+    }
+
+    /// Last host library load failure, for diagnostics.
+    pub fn jni_load_error(&self) -> Option<&str> {
+        self.jni_load_error.as_deref()
+    }
+
+    /// Libraries loaded on the host through this VM, in load order.
+    pub fn jni_loaded_libs(&self) -> Vec<String> {
+        self.jni_libs.iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    /// Walk `class_desc` and its superclasses looking for a DEX method with
+    /// no code and `ACC_NATIVE`. Returns the declaring class and whether it
+    /// is static.
+    fn jni_native_decl(&self, class_desc: &str, name: &str, proto: &str) -> Option<(String, bool)> {
+        let mut cur = Some(class_desc.to_string());
+        let mut guard = 0;
+        while let Some(c) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            if let Some((di, info)) = self.find_class_any(&c) {
+                if let Some(m) = self.dexs[di].find_method_in(&info, name, proto) {
+                    if m.code_off != 0 || m.access_flags & 0x0100 == 0 {
+                        return None;
+                    }
+                    return Some((c, m.access_flags & 0x0008 != 0));
+                }
+                cur = info.superclass;
+            } else {
+                cur = java_super(&c).map(|s| s.to_string());
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    fn jni_after_system_load(&mut self, key: &str, args: &[Value]) {
+        match key {
+            "Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V" => {
+                let name = args.first().map(|v| self.as_text(v)).unwrap_or_default();
+                if !name.is_empty()
+                    && !name.contains('/')
+                    && !name.contains('\\')
+                    && !name.contains('\0')
+                {
+                    self.jni_host_load(&name, None);
+                }
+            }
+            "Ljava/lang/System;->load(Ljava/lang/String;)V" => {
+                let path = args.first().map(|v| self.as_text(v)).unwrap_or_default();
+                if !path.is_empty() && !path.contains('\0') {
+                    let key = path.clone();
+                    self.jni_host_load(&key, Some(&path));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn jni_after_system_load(&mut self, _key: &str, _args: &[Value]) {}
+
+    #[cfg(unix)]
+    fn jni_find_library(&self, name: &str) -> Option<std::path::PathBuf> {
+        let file = format!("lib{name}.so");
+        if let Some(apk) = &self.apk {
+            let abi = host_jni_abi();
+            let found = apk
+                .native_libs()
+                .into_iter()
+                .find(|(a, p)| a == abi && p.rsplit('/').next() == Some(file.as_str()))
+                .map(|(a, _)| a);
+            if let Some(abi) = found {
+                let dir = std::env::temp_dir()
+                    .join(format!("minidex-jni-{}", std::process::id()));
+                if let Ok(out) = apk.extract_native_lib(&abi, &file, &dir) {
+                    return Some(out);
+                }
+            }
+        }
+        if let Ok(dir) = std::env::var("MINIDEX_JNI_LIB_DIR") {
+            if !dir.is_empty() {
+                let p = std::path::Path::new(&dir).join(&file);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        let p = std::path::Path::new(&file);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    fn jni_host_load(&mut self, key: &str, explicit_path: Option<&str>) {
+        if self.jni_libs.iter().any(|(k, _)| k == key) {
+            return;
+        }
+        let path = match explicit_path {
+            Some(p) => std::path::PathBuf::from(p),
+            None => match self.jni_find_library(key) {
+                Some(p) => p,
+                None => {
+                    self.jni_load_error = Some(format!("no host library found for {key}"));
+                    return;
+                }
+            },
+        };
+        let lib = match crate::jni::HostLibrary::load(&path.to_string_lossy()) {
+            Ok(lib) => lib,
+            Err(e) => {
+                self.jni_load_error = Some(e);
+                return;
+            }
+        };
+        let vm_ptr = crate::jni::java_vm_pointer();
+        match lib.call_onload_with_vm(vm_ptr) {
+            Ok(code) if code < 0 => {
+                self.jni_load_error = Some(format!("JNI_OnLoad failed for {key}: {code}"));
+                return;
+            }
+            Err(e) if !e.contains("symbol not found") => {
+                self.jni_load_error = Some(e);
+                return;
+            }
+            _ => {}
+        }
+        self.jni_libs.push((key.to_string(), lib));
+    }
+
+    #[cfg(unix)]
+    fn try_jni_native(
+        &mut self,
+        class: &str,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        let Some((decl, is_static)) = self.jni_native_decl(class, name, proto) else {
+            return Ok(None);
+        };
+        let Some((params, ret)) = split_jni_proto(proto) else {
+            return Err(format!("bad proto for JNI native {decl}->{name}{proto}").into());
+        };
+        if ret == "F"
+            || ret == "D"
+            || params.iter().any(|p| p == "F" || p == "D")
+        {
+            return Err(format!(
+                "JNI native {decl}->{name}{proto}: float/double parameters are not supported by the host JNI bridge"
+            )
+            .into());
+        }
+        if params.len() > 6 {
+            return Err(format!(
+                "JNI native {decl}->{name}{proto}: more than 6 parameters are not supported"
+            )
+            .into());
+        }
+        let registered = self
+            .jni_registry
+            .borrow()
+            .get(&(decl.clone(), name.to_string(), proto.to_string()))
+            .copied();
+        let addr = match registered {
+            Some(a) => a,
+            None => {
+                let candidates = crate::jni::jni_symbol_candidates(&decl, name, proto);
+                let mut found = None;
+                'libs: for (_, lib) in &self.jni_libs {
+                    for cand in &candidates {
+                        if let Some(a) = lib.symbol_address(cand) {
+                            found = Some(a);
+                            break 'libs;
+                        }
+                    }
+                }
+                match found {
+                    Some(a) => a,
+                    None => return Ok(None),
+                }
+            }
+        };
+        let call = crate::jni::JniCall::new(self.jni_registry.clone());
+        let thiz = if is_static {
+            call.push_class(&decl)
+        } else {
+            match args.first() {
+                Some(Value::Object(o)) => call.push_object(Value::Object(o.clone())),
+                _ => std::ptr::null_mut(),
+            }
+        };
+        let param_args: &[Value] = if is_static {
+            args
+        } else {
+            args.get(1..).unwrap_or(&[])
+        };
+        let mut words = [0u64; 6];
+        for (i, v) in param_args.iter().take(params.len()).enumerate() {
+            words[i] = match v {
+                Value::Int(x) => *x as i64 as u64,
+                Value::Long(x) => *x as u64,
+                Value::Null => 0,
+                Value::Object(_) => call.push_object(v.clone()) as usize as u64,
+                Value::Float(f) => f.to_bits() as u64,
+                Value::Double(d) => d.to_bits(),
+            };
+        }
+        let raw = crate::jni::with_jni_env(&call, |env| unsafe {
+            crate::jni::call_jni_symbol(addr, env, thiz, &words)
+        });
+        let result = if ret == "V" {
+            Value::Null
+        } else if ret == "Z" {
+            Value::Int(if raw as u8 != 0 { 1 } else { 0 })
+        } else if ret == "B" || ret == "C" || ret == "S" || ret == "I" {
+            Value::Int(raw as u32 as i32)
+        } else if ret == "J" {
+            Value::Long(raw as i64)
+        } else if ret.starts_with('L') || ret.starts_with('[') {
+            let ptr = raw as usize as *mut std::ffi::c_void;
+            if ptr.is_null() {
+                Value::Null
+            } else if let Some(v) = call.lookup_object(ptr) {
+                v
+            } else {
+                return Err(format!(
+                    "JNI native {decl}->{name}{proto} returned an unknown jobject"
+                )
+                .into());
+            }
+        } else {
+            return Err(format!(
+                "JNI native {decl}->{name}{proto}: unsupported return type {ret}"
+            )
+            .into());
+        };
+        Ok(Some(Some(result)))
+    }
+
+    #[cfg(not(unix))]
+    fn try_jni_native(
+        &mut self,
+        _class: &str,
+        _name: &str,
+        _proto: &str,
+        _args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        Ok(None)
     }
 
     fn try_native(&mut self, key: &str, args: &[Value]) -> VRes<Option<Option<Value>>> {
@@ -4828,6 +5104,44 @@ fn proto_params(proto: &str) -> Vec<String> {
         params.push(inner[start..i].to_string());
     }
     params
+}
+
+fn split_jni_proto(proto: &str) -> Option<(Vec<String>, String)> {
+    let rest = proto.strip_prefix('(')?;
+    let (_, ret) = rest.split_once(')')?;
+    if ret.is_empty() {
+        return None;
+    }
+    Some((proto_params(proto), ret.to_string()))
+}
+
+#[cfg(unix)]
+fn host_jni_abi() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        "x86_64"
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        "arm64-v8a"
+    }
+    #[cfg(target_arch = "arm")]
+    {
+        "armeabi-v7a"
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        "x86"
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "x86"
+    )))]
+    {
+        ""
+    }
 }
 
 fn proto_simple(proto: &str) -> String {
