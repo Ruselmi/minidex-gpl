@@ -769,6 +769,35 @@ install_native_bridge() {
     fi
   } > "$sysroot/etc/init/nativebridge.rc"
   chmod 0644 "$sysroot/etc/init/nativebridge.rc"
+  # MiniDeX: retry probe virtio-gpu bila capset gfxstream belum siap dalam
+  # batas tunggu kernel (5 dtk) — race init Vulkan host pada mode hardware.
+  cat > "$sysroot/etc/init/virtio-gpu-retry.rc" <<'EOF'
+service virtio-gpu-retry /system/bin/virtio-gpu-retry.sh
+    class late_start
+    user root
+    group root system
+    oneshot
+    disabled
+
+on late-init
+    start virtio-gpu-retry
+EOF
+  chmod 0644 "$sysroot/etc/init/virtio-gpu-retry.rc"
+  cat > "$sysroot/bin/virtio-gpu-retry.sh" <<'EOF'
+#!/system/bin/sh
+D=/sys/bus/virtio/drivers/virtio_gpu
+i=0
+while [ $i -lt 10 ]; do
+  if dmesg | grep -q "cap set 0"; then exit 0; fi
+  for v in $(ls $D 2>/dev/null | grep '^virtio'); do
+    echo "$v" > "$D/unbind" 2>/dev/null
+    echo "$v" > "$D/bind" 2>/dev/null
+  done
+  i=$((i + 1))
+  sleep 1
+done
+EOF
+  chmod 0755 "$sysroot/bin/virtio-gpu-retry.sh"
 }
 
 # Fstab default untuk boot HAL/vold (ReadDefaultFstab mencari
