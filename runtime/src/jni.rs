@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! JNI-facing helpers: ELF symbol metadata, JNI symbol lookup on packaged
-//! shared libraries, and a registry of libraries "loaded" by System.load*.
+//! shared libraries, a registry of libraries "loaded" by System.load*, and
+//! host-side dynamic loading via `dlopen` for env-free JNI natives.
 //!
-//! Nothing here executes native code. `parse_elf_symbols` reads the
-//! section headers of a little-endian ELF32/ELF64 image, walks `.symtab`
-//! and `.dynsym`, and reports the defined function symbols (plus any
-//! `JNI_OnLoad` / `Java_*` names even if their type is unusual), sorted by
-//! name. `System.loadLibrary`/`System.load` in `natives_java.rs` use the
-//! loaded-library registry below to record validated library names.
+//! `parse_elf_symbols` reads the section headers of a little-endian
+//! ELF32/ELF64 image, walks `.symtab` and `.dynsym`, and reports the
+//! defined function symbols (plus any `JNI_OnLoad` / `Java_*` names even if
+//! their type is unusual), sorted by name. `System.loadLibrary`/`System.load`
+//! in `natives_java.rs` use the loaded-library registry below to record
+//! validated library names. On Unix hosts `HostLibrary` loads a real shared
+//! object with `dlopen` and invokes simple env-free JNI entry points
+//! (`jint (JNIEnv*, jobject, jint, jint)` and `JNI_OnLoad`); on other hosts
+//! `HostLibrary::load` returns an error.
 
 use crate::apk::Apk;
 use std::cell::RefCell;
@@ -281,4 +285,132 @@ pub fn loaded_libs() -> Vec<String> {
 /// Forget every recorded library on this thread (for test isolation).
 pub fn clear_loaded_libs() {
     LOADED_LIBS.with(|libs| libs.borrow_mut().clear());
+}
+
+/// A shared library loaded on the host with `dlopen`.
+///
+/// Only Unix hosts (Linux, Android, macOS) can load libraries; on other
+/// platforms every operation returns a clear `Err(String)`. The library is
+/// unloaded with `dlclose` when this value is dropped.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct HostLibrary {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct HostLibrary {
+    _private: (),
+}
+
+#[cfg(not(unix))]
+const HOST_LOAD_UNSUPPORTED: &str =
+    "host dynamic loading is only supported on unix hosts (dlopen unavailable)";
+
+#[cfg(unix)]
+mod host_dl {
+    use super::HostLibrary;
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use std::mem::transmute;
+    use std::ptr;
+
+    const RTLD_NOW: c_int = 2;
+
+    extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+        fn dlerror() -> *const c_char;
+    }
+
+    fn last_dl_error() -> String {
+        let msg = unsafe { dlerror() };
+        if msg.is_null() {
+            "unknown dynamic loader error".to_string()
+        } else {
+            unsafe { CStr::from_ptr(msg) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    impl HostLibrary {
+        /// Load a shared object from `path` with `RTLD_NOW`.
+        pub fn load(path: &str) -> Result<Self, String> {
+            let cpath = CString::new(path)
+                .map_err(|_| format!("library path contains NUL byte: {path:?}"))?;
+            let handle = unsafe { dlopen(cpath.as_ptr(), RTLD_NOW) };
+            if handle.is_null() {
+                return Err(format!("dlopen failed for {path}: {}", last_dl_error()));
+            }
+            Ok(HostLibrary { handle })
+        }
+
+        /// Whether `name` resolves to an address in the loaded library.
+        pub fn symbol_exists(&self, name: &str) -> bool {
+            let Ok(cname) = CString::new(name) else {
+                return false;
+            };
+            !unsafe { dlsym(self.handle, cname.as_ptr()) }.is_null()
+        }
+
+        fn resolve(&self, symbol: &str) -> Result<*mut c_void, String> {
+            let cname = CString::new(symbol)
+                .map_err(|_| format!("symbol name contains NUL byte: {symbol:?}"))?;
+            unsafe { dlerror() };
+            let addr = unsafe { dlsym(self.handle, cname.as_ptr()) };
+            if addr.is_null() {
+                Err(format!("symbol not found: {symbol}"))
+            } else {
+                Ok(addr)
+            }
+        }
+
+        /// Call a JNI native with signature
+        /// `jint fn(JNIEnv*, jobject, jint, jint)` passing null `env` and
+        /// `jobject`; suitable for env-free natives such as
+        /// `Java_example_Probe_add`.
+        pub fn call_jni_int_i_ii(&self, symbol: &str, a: i32, b: i32) -> Result<i32, String> {
+            type JniIntIii = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
+            let addr = self.resolve(symbol)?;
+            let f: JniIntIii = unsafe { transmute(addr) };
+            Ok(unsafe { f(ptr::null_mut(), ptr::null_mut(), a, b) })
+        }
+
+        /// Call `JNI_OnLoad(JavaVM*, void*)` passing null arguments.
+        pub fn call_onload(&self) -> Result<i32, String> {
+            type JniOnLoad = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+            let addr = self.resolve("JNI_OnLoad")?;
+            let f: JniOnLoad = unsafe { transmute(addr) };
+            Ok(unsafe { f(ptr::null_mut(), ptr::null_mut()) })
+        }
+    }
+
+    impl Drop for HostLibrary {
+        fn drop(&mut self) {
+            unsafe {
+                dlclose(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl HostLibrary {
+    pub fn load(_path: &str) -> Result<Self, String> {
+        Err(HOST_LOAD_UNSUPPORTED.to_string())
+    }
+
+    pub fn symbol_exists(&self, _name: &str) -> bool {
+        false
+    }
+
+    pub fn call_jni_int_i_ii(&self, _symbol: &str, _a: i32, _b: i32) -> Result<i32, String> {
+        Err(HOST_LOAD_UNSUPPORTED.to_string())
+    }
+
+    pub fn call_onload(&self) -> Result<i32, String> {
+        Err(HOST_LOAD_UNSUPPORTED.to_string())
+    }
 }

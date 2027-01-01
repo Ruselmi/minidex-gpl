@@ -198,6 +198,92 @@ impl Surface {
         out.extend_from_slice(&self.pixels);
         out
     }
+
+    /// Encode as an 8-bit truecolor PNG: one filter-0 scanline per row,
+    /// zlib-wrapped stored DEFLATE blocks, CRC32 per chunk.
+    pub fn to_png(&self) -> Vec<u8> {
+        let width = self.width.max(0) as u32;
+        let height = self.height.max(0) as u32;
+        let row_bytes = (self.width.max(0) as usize) * 3;
+        let mut raw = Vec::with_capacity((row_bytes + 1) * (height as usize));
+        for y in 0..height {
+            raw.push(0);
+            let start = (y as usize) * row_bytes;
+            raw.extend_from_slice(&self.pixels[start..start + row_bytes]);
+        }
+        let mut out = Vec::with_capacity(raw.len() + raw.len() / 65535 * 5 + 64);
+        out.extend_from_slice(&PNG_SIGNATURE);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8);
+        ihdr.push(2);
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
+        png_chunk(&mut out, b"IHDR", &ihdr);
+        png_chunk(&mut out, b"IDAT", &zlib_stored(&raw));
+        png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+}
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// A zlib stream (RFC 1950) holding DEFLATE stored blocks (RFC 1951).
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + data.len() / 65535 * 5 + 16);
+    out.push(0x78);
+    out.push(0x01);
+    if data.is_empty() {
+        out.push(0x01);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    } else {
+        let mut chunks = data.chunks(65535).peekable();
+        while let Some(chunk) = chunks.next() {
+            let last = chunks.peek().is_none();
+            out.push(if last { 0x01 } else { 0x00 });
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
 }
 
 fn call_optional(
@@ -447,6 +533,12 @@ pub fn write_bmp(path: &Path, vm: &mut Vm, root: &Value, width: i32, height: i32
         .unwrap_or(false);
     let bytes = if is_ppm { surface.to_ppm() } else { surface.to_bmp() };
     std::fs::write(path, bytes).map_err(|e| format!("write {} failed: {e}", path.display()))
+}
+
+/// Render the view tree and write an 8-bit RGB PNG snapshot to `path`.
+pub fn write_png(path: &Path, vm: &mut Vm, root: &Value, width: i32, height: i32) -> Result<(), String> {
+    let surface = render_rgb(vm, root, width, height)?;
+    std::fs::write(path, surface.to_png()).map_err(|e| format!("write {} failed: {e}", path.display()))
 }
 
 /// The 5x7 font: one byte per column, bit 0 is the top row.

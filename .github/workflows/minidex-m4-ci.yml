@@ -31,8 +31,8 @@ jobs:
         run: |
           NDK=$(ls -d ${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk/* | sort -V | tail -1)
           echo "NDK=$NDK"
-          ANDROID_NDK_HOME="$NDK" cargo ndk -t x86_64-linux-android build --release --bin apkrun --bin binderd --bin binderping
-          ls -l target/x86_64-linux-android/release/apkrun target/x86_64-linux-android/release/binderd target/x86_64-linux-android/release/binderping
+          ANDROID_NDK_HOME="$NDK" cargo ndk -t x86_64-linux-android build --release --bin apkrun --bin binderd --bin binderping --bin jnirun --bin bindercli
+          ls -l target/x86_64-linux-android/release/{apkrun,binderd,binderping,jnirun,bindercli}
       - name: Build native JNI probe for Android
         run: |
           NDK=$(ls -d ${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk/* | sort -V | tail -1)
@@ -40,6 +40,7 @@ jobs:
           echo "CC=$CC"
           "$CC" -shared -fPIC -o runtime/tests/native/libprobe.so runtime/tests/native/probe.c
           "$CC" -o runtime/tests/native/jniprobe runtime/tests/native/jniprobe.c -ldl
+          "$CC" -shared -fPIC -o runtime/tests/native/libjnifn.so runtime/tests/native/jnifn.c
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -73,3 +74,18 @@ jobs:
             adb push runtime/target/x86_64-linux-android/release/binderping /data/local/tmp/minidex/binderping
             adb shell chmod +x /data/local/tmp/minidex/binderd /data/local/tmp/minidex/binderping
             adb shell "cd /data/local/tmp/minidex && (./binderd --port 45555 >binderd.log 2>&1 &) && sleep 1 && ./binderping 127.0.0.1:45555; cat binderd.log; pkill binderd || true"
+            adb push runtime/tests/native/libjnifn.so /data/local/tmp/minidex/libjnifn.so
+            adb push runtime/target/x86_64-linux-android/release/jnirun /data/local/tmp/minidex/jnirun
+            adb push runtime/target/x86_64-linux-android/release/bindercli /data/local/tmp/minidex/bindercli
+            adb push runtime/tests/fixtures/m5.apk /data/local/tmp/minidex/m5.apk
+            adb shell chmod +x /data/local/tmp/minidex/jnirun /data/local/tmp/minidex/bindercli
+            adb shell "cd /data/local/tmp/minidex && ./jnirun libjnifn.so Java_com_example_m5_Probe_add 2 3 && ./jnirun libjnifn.so JNI_OnLoad"
+            adb shell "cd /data/local/tmp/minidex && ./bindercli --service-list | head -5 && ./bindercli --package-path android && ./bindercli --packages | head -5"
+            adb shell "cd /data/local/tmp/minidex && ./apkrun m5.apk --tree --snapshot m5.png --width 240 --height 160"
+            adb pull /data/local/tmp/minidex/m5.png runtime/m5-snapshot.png
+
+      - name: Upload M5 snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: m5-snapshot
+          path: runtime/m5-snapshot.png

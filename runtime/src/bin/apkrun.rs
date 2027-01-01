@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! `apkrun <app.apk> [--click <viewId>]... [--text <viewId>]... [--tree] [--html <outputPath>] [--snapshot <file.bmp>] [--width <px>] [--height <px>] [--list-components] [--json]`
+//! `apkrun <app.apk> [--click <viewId>]... [--text <viewId>]... [--tree] [--html <outputPath>] [--snapshot <file.bmp|.png|.ppm>] [--width <px>] [--height <px>] [--list-components] [--json]`
 //! — launch an APK's launcher Activity on the M2 host with the bundled stub
 //! framework. App logs (Log.i) go to stdout; status/diagnostics go to stderr.
 
 use minidex_runtime::android::AppSession;
 use minidex_runtime::apk::{Apk, ComponentKind};
 use minidex_runtime::render::{render_html, render_text};
-use minidex_runtime::surface::{write_bmp, DEFAULT_HEIGHT, DEFAULT_WIDTH};
+use minidex_runtime::surface::{write_bmp, write_png, DEFAULT_HEIGHT, DEFAULT_WIDTH};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: apkrun <app.apk> [--click <viewId>]... [--text <viewId>]... [--tree] [--html <outputPath>] [--snapshot <file.bmp>] [--width <px>] [--height <px>] [--list-components] [--json]";
+const USAGE: &str = "usage: apkrun <app.apk> [--click <viewId>]... [--text <viewId>]... [--tree] [--html <outputPath>] [--snapshot <file.bmp|.png|.ppm>] [--width <px>] [--height <px>] [--list-components] [--json]";
 
 enum Action {
     Click(i32),
@@ -252,7 +252,18 @@ fn main() -> ExitCode {
                 }
             }
             if let Some(path) = &snapshot {
-                match write_bmp(Path::new(path), &mut session.vm, &root, width, height) {
+                let snapshot_path = Path::new(path);
+                let is_png = snapshot_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("png"))
+                    .unwrap_or(false);
+                let result = if is_png {
+                    write_png(snapshot_path, &mut session.vm, &root, width, height)
+                } else {
+                    write_bmp(snapshot_path, &mut session.vm, &root, width, height)
+                };
+                match result {
                     Ok(()) => println!("{path}"),
                     Err(e) => return fail(1, &format!("snapshot failed: {e}")),
                 }
