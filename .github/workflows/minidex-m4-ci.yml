@@ -2,6 +2,8 @@ name: minidex M4 runtime tests + Android emulator
 
 on:
   workflow_dispatch:
+  push:
+    branches: [m4-platform-ci]
 
 jobs:
   runtime-tests:
