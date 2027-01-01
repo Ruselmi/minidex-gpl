@@ -21,12 +21,24 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build apkrun for Android x86_64
+        working-directory: runtime
+        run: |
+          NDK=$(ls -d ${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk/* | sort -V | tail -1)
+          echo "NDK=$NDK"
+          ANDROID_NDK_HOME="$NDK" cargo ndk -t x86_64-linux-android -o ../android-out build --release --bin apkrun
+          ls -l ../android-out/x86_64-linux-android/
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Boot Android emulator and verify real platform
+      - name: Boot Android emulator and run minidex runtime inside it
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
@@ -38,5 +50,10 @@ jobs:
             adb wait-for-device
             echo "SDK=$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
             adb shell ls -l /dev/binder /dev/binderfs 2>&1 || true
-            adb shell service list | head -20
-            adb shell pm list packages | head -10
+            adb shell service list | head -10
+            adb shell mkdir -p /data/local/tmp/minidex
+            adb push android-out/x86_64-linux-android/apkrun /data/local/tmp/minidex/apkrun
+            adb push android-out/x86_64-linux-android/libc++_shared.so /data/local/tmp/minidex/ 2>/dev/null || true
+            adb push runtime/tests/fixtures/m3.apk /data/local/tmp/minidex/m3.apk
+            adb shell chmod +x /data/local/tmp/minidex/apkrun
+            adb shell "cd /data/local/tmp/minidex && LD_LIBRARY_PATH=. ./apkrun m3.apk --tree"
