@@ -345,6 +345,40 @@ pub fn jni_symbol_candidates(class_desc: &str, method: &str, proto: &str) -> Vec
     }
 }
 
+/// Slot indices in the standard `JNINativeInterface_` function table from
+/// `jni.h` (JNI 1.6, JDK 17 layout: 4 reserved slots, `GetObjectRefType` at
+/// 232, `GetModule` at 233). The host env shims and unit tests both use
+/// these constants so the table cannot drift from the JNI ABI again.
+pub mod jni_table {
+    pub const LEN: usize = 240;
+    pub const GET_VERSION: usize = 4;
+    pub const EXCEPTION_OCCURRED: usize = 15;
+    pub const EXCEPTION_CLEAR: usize = 17;
+    pub const PUSH_LOCAL_FRAME: usize = 19;
+    pub const POP_LOCAL_FRAME: usize = 20;
+    pub const NEW_GLOBAL_REF: usize = 21;
+    pub const DELETE_GLOBAL_REF: usize = 22;
+    pub const DELETE_LOCAL_REF: usize = 23;
+    pub const IS_SAME_OBJECT: usize = 24;
+    pub const NEW_LOCAL_REF: usize = 25;
+    pub const ENSURE_LOCAL_CAPACITY: usize = 26;
+    pub const GET_OBJECT_CLASS: usize = 31;
+    pub const NEW_STRING_UTF: usize = 167;
+    pub const GET_STRING_UTF_LENGTH: usize = 168;
+    pub const GET_STRING_UTF_CHARS: usize = 169;
+    pub const RELEASE_STRING_UTF_CHARS: usize = 170;
+    pub const GET_ARRAY_LENGTH: usize = 171;
+    pub const NEW_INT_ARRAY: usize = 179;
+    pub const GET_INT_ARRAY_ELEMENTS: usize = 187;
+    pub const RELEASE_INT_ARRAY_ELEMENTS: usize = 195;
+    pub const GET_INT_ARRAY_REGION: usize = 203;
+    pub const SET_INT_ARRAY_REGION: usize = 211;
+    pub const REGISTER_NATIVES: usize = 215;
+    pub const UNREGISTER_NATIVES: usize = 216;
+    pub const GET_JAVA_VM: usize = 219;
+    pub const EXCEPTION_CHECK: usize = 228;
+}
+
 /// Thread-safe-ish shared table of natives registered by `RegisterNatives`.
 pub type NativeRegistry = Rc<RefCell<HashMap<(String, String, String), usize>>>;
 
@@ -513,8 +547,8 @@ mod env {
     use std::sync::OnceLock;
 
     /// Number of entries in `JNINativeInterface_` (JNI 1.6 plus Android
-    /// extensions). Indices match `jni.h` for the standard C table.
-    const ENV_TABLE_LEN: usize = 232;
+    /// extensions). Indices come from `crate::jni::jni_table`.
+    const ENV_TABLE_LEN: usize = super::jni_table::LEN;
 
     #[derive(Clone)]
     pub enum JniHandle {
@@ -619,34 +653,35 @@ mod env {
 
     fn env_table() -> *const c_void {
         static TABLE: OnceLock<Box<[usize; ENV_TABLE_LEN]>> = OnceLock::new();
+        use super::jni_table as idx;
         let t = TABLE.get_or_init(|| {
             let mut t = Box::new([0usize; ENV_TABLE_LEN]);
-            t[4] = env_get_version as *const () as usize;
-            t[15] = env_exception_occurred as *const () as usize;
-            t[17] = env_exception_clear as *const () as usize;
-            t[19] = env_push_local_frame as *const () as usize;
-            t[20] = env_pop_local_frame as *const () as usize;
-            t[21] = env_new_global_ref as *const () as usize;
-            t[22] = env_delete_global_ref as *const () as usize;
-            t[23] = env_delete_local_ref as *const () as usize;
-            t[24] = env_is_same_object as *const () as usize;
-            t[25] = env_new_local_ref as *const () as usize;
-            t[26] = env_ensure_local_capacity as *const () as usize;
-            t[31] = env_get_object_class as *const () as usize;
-            t[142] = env_new_string_utf as *const () as usize;
-            t[143] = env_get_string_utf_length as *const () as usize;
-            t[144] = env_get_string_utf_chars as *const () as usize;
-            t[145] = env_release_string_utf_chars as *const () as usize;
-            t[146] = env_get_array_length as *const () as usize;
-            t[154] = env_new_int_array as *const () as usize;
-            t[162] = env_get_int_array_elements as *const () as usize;
-            t[170] = env_release_int_array_elements as *const () as usize;
-            t[178] = env_get_int_array_region as *const () as usize;
-            t[186] = env_set_int_array_region as *const () as usize;
-            t[190] = env_register_natives as *const () as usize;
-            t[191] = env_unregister_natives as *const () as usize;
-            t[194] = env_get_java_vm as *const () as usize;
-            t[203] = env_exception_check as *const () as usize;
+            t[idx::GET_VERSION] = env_get_version as *const () as usize;
+            t[idx::EXCEPTION_OCCURRED] = env_exception_occurred as *const () as usize;
+            t[idx::EXCEPTION_CLEAR] = env_exception_clear as *const () as usize;
+            t[idx::PUSH_LOCAL_FRAME] = env_push_local_frame as *const () as usize;
+            t[idx::POP_LOCAL_FRAME] = env_pop_local_frame as *const () as usize;
+            t[idx::NEW_GLOBAL_REF] = env_new_global_ref as *const () as usize;
+            t[idx::DELETE_GLOBAL_REF] = env_delete_global_ref as *const () as usize;
+            t[idx::DELETE_LOCAL_REF] = env_delete_local_ref as *const () as usize;
+            t[idx::IS_SAME_OBJECT] = env_is_same_object as *const () as usize;
+            t[idx::NEW_LOCAL_REF] = env_new_local_ref as *const () as usize;
+            t[idx::ENSURE_LOCAL_CAPACITY] = env_ensure_local_capacity as *const () as usize;
+            t[idx::GET_OBJECT_CLASS] = env_get_object_class as *const () as usize;
+            t[idx::NEW_STRING_UTF] = env_new_string_utf as *const () as usize;
+            t[idx::GET_STRING_UTF_LENGTH] = env_get_string_utf_length as *const () as usize;
+            t[idx::GET_STRING_UTF_CHARS] = env_get_string_utf_chars as *const () as usize;
+            t[idx::RELEASE_STRING_UTF_CHARS] = env_release_string_utf_chars as *const () as usize;
+            t[idx::GET_ARRAY_LENGTH] = env_get_array_length as *const () as usize;
+            t[idx::NEW_INT_ARRAY] = env_new_int_array as *const () as usize;
+            t[idx::GET_INT_ARRAY_ELEMENTS] = env_get_int_array_elements as *const () as usize;
+            t[idx::RELEASE_INT_ARRAY_ELEMENTS] = env_release_int_array_elements as *const () as usize;
+            t[idx::GET_INT_ARRAY_REGION] = env_get_int_array_region as *const () as usize;
+            t[idx::SET_INT_ARRAY_REGION] = env_set_int_array_region as *const () as usize;
+            t[idx::REGISTER_NATIVES] = env_register_natives as *const () as usize;
+            t[idx::UNREGISTER_NATIVES] = env_unregister_natives as *const () as usize;
+            t[idx::GET_JAVA_VM] = env_get_java_vm as *const () as usize;
+            t[idx::EXCEPTION_CHECK] = env_exception_check as *const () as usize;
             t
         });
         t.as_ptr() as *const c_void
@@ -655,8 +690,11 @@ mod env {
     /// `JNIEnv*` is a pointer to a slot holding the function-table pointer.
     fn env_pointer() -> *mut c_void {
         static SLOT: OnceLock<usize> = OnceLock::new();
-        let slot = SLOT.get_or_init(|| env_table() as usize);
-        *slot as *const usize as *mut c_void
+        let slot: &usize = SLOT.get_or_init(|| env_table() as usize);
+        // The C side dereferences this pointer once to get the table, so the
+        // address of the slot (not the table address) is what must be handed
+        // out. `*slot` is the table pointer stored inside the slot.
+        slot as *const usize as *mut c_void
     }
 
     fn vm_table() -> *const c_void {
@@ -676,8 +714,8 @@ mod env {
     /// `JavaVM*` is a pointer to a slot holding the invoke-table pointer.
     fn vm_pointer() -> *mut c_void {
         static SLOT: OnceLock<usize> = OnceLock::new();
-        let slot = SLOT.get_or_init(|| vm_table() as usize);
-        *slot as *const usize as *mut c_void
+        let slot: &usize = SLOT.get_or_init(|| vm_table() as usize);
+        slot as *const usize as *mut c_void
     }
 
     /// The `JavaVM*` handed to `JNI_OnLoad`.

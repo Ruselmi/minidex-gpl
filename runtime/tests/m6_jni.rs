@@ -73,6 +73,39 @@ fn jni_symbol_names_follow_the_mangling_rules() {
     );
 }
 
+#[test]
+fn jni_env_table_indices_match_jni_h() {
+    use minidex_runtime::jni::jni_table as idx;
+    // Standard JNINativeInterface_ slots from jni.h (JNI 1.6 / JDK 17).
+    assert_eq!(idx::GET_VERSION, 4);
+    assert_eq!(idx::EXCEPTION_OCCURRED, 15);
+    assert_eq!(idx::EXCEPTION_CLEAR, 17);
+    assert_eq!(idx::PUSH_LOCAL_FRAME, 19);
+    assert_eq!(idx::POP_LOCAL_FRAME, 20);
+    assert_eq!(idx::NEW_GLOBAL_REF, 21);
+    assert_eq!(idx::DELETE_GLOBAL_REF, 22);
+    assert_eq!(idx::DELETE_LOCAL_REF, 23);
+    assert_eq!(idx::IS_SAME_OBJECT, 24);
+    assert_eq!(idx::NEW_LOCAL_REF, 25);
+    assert_eq!(idx::ENSURE_LOCAL_CAPACITY, 26);
+    assert_eq!(idx::GET_OBJECT_CLASS, 31);
+    assert_eq!(idx::NEW_STRING_UTF, 167);
+    assert_eq!(idx::GET_STRING_UTF_LENGTH, 168);
+    assert_eq!(idx::GET_STRING_UTF_CHARS, 169);
+    assert_eq!(idx::RELEASE_STRING_UTF_CHARS, 170);
+    assert_eq!(idx::GET_ARRAY_LENGTH, 171);
+    assert_eq!(idx::NEW_INT_ARRAY, 179);
+    assert_eq!(idx::GET_INT_ARRAY_ELEMENTS, 187);
+    assert_eq!(idx::RELEASE_INT_ARRAY_ELEMENTS, 195);
+    assert_eq!(idx::GET_INT_ARRAY_REGION, 203);
+    assert_eq!(idx::SET_INT_ARRAY_REGION, 211);
+    assert_eq!(idx::REGISTER_NATIVES, 215);
+    assert_eq!(idx::UNREGISTER_NATIVES, 216);
+    assert_eq!(idx::GET_JAVA_VM, 219);
+    assert_eq!(idx::EXCEPTION_CHECK, 228);
+    assert!(idx::LEN > idx::EXCEPTION_CHECK);
+}
+
 #[cfg(not(unix))]
 #[test]
 fn native_dex_method_without_host_library_is_unresolved() {

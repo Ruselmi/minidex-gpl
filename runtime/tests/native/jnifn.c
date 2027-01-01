@@ -6,7 +6,8 @@
  *
  * Only the part of JNINativeInterface_ used by the tests is laid out; the
  * padding arrays keep the field offsets matching jni.h (GetVersion = 4,
- * NewStringUTF = 142, GetStringUTFChars = 144, RegisterNatives = 190). */
+ * NewStringUTF = 167, GetStringUTFLength = 168, GetStringUTFChars = 169,
+ * ReleaseStringUTFChars = 170, RegisterNatives = 215). */
 
 typedef int jint;
 typedef unsigned char jboolean;
@@ -23,12 +24,12 @@ typedef struct {
 typedef const struct JNINativeInterface {
     void *reserved[4];
     jint (*GetVersion)(void *env);
-    void *pad_5_to_141[137];
+    void *pad_5_to_166[162];
     jstring (*NewStringUTF)(void *env, const char *utf);
     jint (*GetStringUTFLength)(void *env, jstring s);
     const char *(*GetStringUTFChars)(void *env, jstring s, jboolean *isCopy);
     void (*ReleaseStringUTFChars)(void *env, jstring s, const char *chars);
-    void *pad_146_to_189[44];
+    void *pad_171_to_214[44];
     jint (*RegisterNatives)(void *env, jclass c, const JNINativeMethod *methods, jint n);
 } *JNIEnv;
 

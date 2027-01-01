@@ -64,11 +64,59 @@ Public helpers, unit-tested on every host:
 - `jni_symbol_overloaded(..., "(II)I")` → `Java_..._add__II`.
 - `jni_symbol_candidates` returns short then overloaded.
 
+## Linux CI SIGSEGV fix (M6.1)
+
+The first Linux `cargo test --test m6_jni` crashed with SIGSEGV in the test
+binary. Root cause was the two-level `JNIEnv*` / `JavaVM*` indirection:
+
+- `env_pointer()` and `vm_pointer()` stored the function-table address in a
+  `static OnceLock<usize>` slot, then returned `*slot as *const usize` —
+  i.e. the table's own address, not the address of the slot holding it.
+- C code dereferences `env` once (`(*env)->Fn(...)`) to load the table
+  pointer. It therefore read table slot 0 (`reserved0`, always 0) as the
+  table pointer and jumped through NULL on the first env call
+  (`RegisterNatives`, `GetStringUTFChars`, ...). Fixture `add` is env-free,
+  so the crash happened in `registerNatives` / `greet`; Windows skipped the
+  unix path, hiding it.
+
+Fix: return the slot's own address (`slot as *const usize as *mut c_void`)
+so `(*env)` yields the table pointer, for both `JNIEnv*` and `JavaVM*`.
+
+The hand-built `JNINativeInterface_` layout was also using non-standard
+indices (142/144/190 instead of the `jni.h` values 167/169/215). Both the
+Rust table and the C fixture struct were shifted together so the fixture
+could hide the mismatch, but any real `jni.h` consumer would crash. The
+indices now live in `jni::jni_table` as named constants validated by
+`jni_env_table_indices_match_jni_h` in `tests/m6_jni.rs`, and
+`tests/native/jnifn.c` pads to the same standard slots:
+
+| Function | `jni.h` index |
+| --- | --- |
+| `GetVersion` | 4 |
+| `ExceptionOccurred` / `ExceptionClear` | 15 / 17 |
+| `PushLocalFrame` / `PopLocalFrame` | 19 / 20 |
+| `NewGlobalRef` ... `EnsureLocalCapacity` | 21 .. 26 |
+| `GetObjectClass` | 31 |
+| `NewStringUTF` / `GetStringUTFLength` | 167 / 168 |
+| `GetStringUTFChars` / `ReleaseStringUTFChars` | 169 / 170 |
+| `GetArrayLength` | 171 |
+| `NewIntArray` | 179 |
+| `GetIntArrayElements` / `ReleaseIntArrayElements` | 187 / 195 |
+| `GetIntArrayRegion` / `SetIntArrayRegion` | 203 / 211 |
+| `RegisterNatives` / `UnregisterNatives` | 215 / 216 |
+| `GetJavaVM` | 219 |
+| `ExceptionCheck` | 228 |
+
+What to watch on CI: the Linux `m6_jni` run must print
+`add=5\nsub=5\ngreet=hello, world\n` (previously SIGSEGV). If a native calls
+an unimplemented env slot it now hits a NULL table entry; if a new env shim
+is added, add its index to `jni::jni_table` and the layout test.
+
 ## Minimal JNIEnv (`src/jni.rs`, `cfg(unix)`)
 
 `JNIEnv*` / `JavaVM*` follow the C two-level layout (pointer to a slot that
-holds the function-table pointer). `JNINativeInterface_` has 232 entries with
-the standard `jni.h` indices; implemented shims:
+holds the function-table pointer). `JNINativeInterface_` has 240 entries with
+the standard `jni.h` indices (see `jni::jni_table`); implemented shims:
 
 - `GetVersion` (1.6), `GetJavaVM`
 - strings: `NewStringUTF`, `GetStringUTFChars`, `ReleaseStringUTFChars`,
