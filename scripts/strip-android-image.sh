@@ -62,6 +62,9 @@ fi
 # WEBVIEW_SLIM=0 mematikan; WEBVIEW_KEEP_ABIS daftar ABI dipisah spasi.
 WEBVIEW_SLIM="${WEBVIEW_SLIM:-1}"
 WEBVIEW_KEEP_ABIS="${WEBVIEW_KEEP_ABIS:-x86_64}"
+# GApps overlay (MindTheGapps x86_64): direktori berisi subdir
+# system/ product/ system_ext/ vendor/ yang akan disalin ke partisi.
+GAPPS_DIR="${GAPPS_DIR:-}"
 # Prebuilt odex app/priv-app: dipertahankan untuk WebView secara default
 # agar first boot tidak menjalankan dex2oat WebView (~11 menit).
 # Nilai: webview (default) | all | 0.
@@ -881,6 +884,29 @@ tune_dexopt() {
   done
 }
 tune_dexopt
+
+# --- GApps overlay (MindTheGapps) ----------------------------------------
+apply_gapps_overlay() {
+  [ -n "$GAPPS_DIR" ] && [ -d "$GAPPS_DIR" ] || return 0
+  for part_dir in "$GAPPS_DIR"/*; do
+    [ -d "$part_dir" ] || continue
+    p="$(basename "$part_dir")"
+    case "$p" in
+      system)
+        st_dir="$WORK/stage/system_a"
+        [ -d "$st_dir/system" ] && st_dir="$st_dir/system"
+        ;;
+      product) st_dir="$WORK/stage/product_a" ;;
+      system_ext) st_dir="$WORK/stage/system_ext_a" ;;
+      vendor) st_dir="$WORK/stage/vendor_a" ;;
+      *) continue ;;
+    esac
+    [ -d "$st_dir" ] || continue
+    cp -a "$part_dir/." "$st_dir/" || true
+    echo "  [GAPPS] $p -> $st_dir ($(du -sh "$st_dir" | cut -f1))"
+  done
+}
+apply_gapps_overlay
 
 # --- Pass 2: strip + repack ----------------------------------------------
 echo "[3/5] Strip dan repack tiap partisi ke EROFS ($EROFS_COMPRESS)..."

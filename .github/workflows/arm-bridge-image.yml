@@ -32,6 +32,14 @@ on:
         type: choice
         options: ["false", "true"]
         default: "false"
+      gapps_url:
+        description: "URL zip MindTheGapps x86_64 (kosong = tanpa GApps)"
+        required: false
+        default: "https://github.com/BlissOS/vendor_gapps/releases/download/17.0.0/MindTheGapps-17.0.0-x86_64-20261128_194424.zip"
+      gapps_sha256:
+        description: "SHA-256 zip MindTheGapps"
+        required: false
+        default: "89330f156abcb483472d0225e3bc9176a49444f405bad1f2a4e7f6322068c88c"
 
 jobs:
   build:
@@ -191,6 +199,43 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+      - name: Download MindTheGapps x86_64 (opsional)
+        if: inputs.gapps_url != ''
+        run: |
+          curl -fL -o gapps.zip "${{ inputs.gapps_url }}"
+          echo "${{ inputs.gapps_sha256 }}  gapps.zip" | sha256sum -c -
+          mkdir -p gapps_raw
+          unzip -oq gapps.zip -d gapps_raw
+          rm -f gapps.zip
+          echo "--- struktur zip ---"
+          find gapps_raw -maxdepth 3 -type d | head -40
+          rm -rf gapps_overlay
+          mkdir -p gapps_overlay
+          R=gapps_raw
+          if [ -d "$R/system" ]; then
+            for sub in product system_ext vendor; do
+              if [ -d "$R/system/$sub" ]; then
+                mkdir -p "gapps_overlay/$sub"
+                cp -a "$R/system/$sub/." "gapps_overlay/$sub/"
+              fi
+            done
+            mkdir -p gapps_overlay/system
+            for e in "$R/system"/*; do
+              b=$(basename "$e")
+              case "$b" in product|system_ext|vendor) continue ;; esac
+              cp -a "$e" gapps_overlay/system/
+            done
+          fi
+          for sub in product system_ext vendor; do
+            if [ -d "$R/$sub" ]; then
+              mkdir -p "gapps_overlay/$sub"
+              cp -a "$R/$sub/." "gapps_overlay/$sub/"
+            fi
+          done
+          echo "--- overlay ---"
+          find gapps_overlay -maxdepth 3 -type d | head -40
+          du -sh gapps_overlay
+
       - name: Download & unsparse Cuttlefish super.img
         run: |
           BUILD_ID="${{ inputs.build_id || '17174557' }}"
@@ -214,6 +259,7 @@ jobs:
             "PROFILE=${{ inputs.profile || 'ultralight' }}" \
             "MINIDEX_LOGCAT=${{ inputs.logcat == 'true' && '1' || '0' }}" \
             "STRIP_WEBVIEW=$STRIP_WV" \
+            "GAPPS_DIR=$PWD/gapps_overlay" \
             "NATIVE_BRIDGE_BUNDLE=$PWD/native-bridge-bundle.tar.gz" \
             "NATIVE_BRIDGE_SHA256=$SHA" \
             ./scripts/strip-android-image.sh ./in/super.raw.img ./out
