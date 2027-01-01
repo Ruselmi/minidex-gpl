@@ -49,6 +49,23 @@ if [ -z "${STRIP_WEBVIEW:-}" ]; then
   # Bisa ditimpa eksplisit (STRIP_WEBVIEW=0) — Via/browser butuh WebView.
   if [ "$PROFILE" = "complete" ]; then STRIP_WEBVIEW=0; else STRIP_WEBVIEW=1; fi
 fi
+# Pengecilan WebView yang DIPERTAHANKAN (STRIP_WEBVIEW=0): buang .so ABI
+# yang tidak ada di ro.product.cpu.abilist device (di Cuttlefish x86_64
+# only abilist32 kosong, jadi lib/x86 138 MB .text = mati; file APK asli
+# 330 MB), plus snapshot_blob_32.bin. APK berubah -> signature v2/v3
+# basi, wajib zipalign -p 4 + apksigner sign ulang dengan keystore baru.
+# Aman: config_webview_packages.xml di framework-res tidak memuat atribut
+# signature, sehingga WebViewUpdateService.providerHasValidSignature
+# menerima APK system apa pun (isSystemApp), dan paket ini tidak punya
+# sharedUserId. Butuh paket Ubuntu zip, zipalign, apksigner (+ keytool
+# dari default-jre); tanpa itu WebView dibiarkan utuh dengan WARN.
+# WEBVIEW_SLIM=0 mematikan; WEBVIEW_KEEP_ABIS daftar ABI dipisah spasi.
+WEBVIEW_SLIM="${WEBVIEW_SLIM:-1}"
+WEBVIEW_KEEP_ABIS="${WEBVIEW_KEEP_ABIS:-x86_64}"
+# Prebuilt odex app/priv-app: dipertahankan untuk WebView secara default
+# agar first boot tidak menjalankan dex2oat WebView (~11 menit).
+# Nilai: webview (default) | all | 0.
+KEEP_PREBUILT_ODEX="${KEEP_PREBUILT_ODEX:-webview}"
 case "$PROFILE" in
   complete) OUT_NAME="super-slim-complete.img" ;;
   ultralight) OUT_NAME="super-slim-ultralight.img" ;;
@@ -82,6 +99,22 @@ for bin in lpunpack lpmake mkfs.erofs; do
     exit 1
   fi
 done
+
+# --- Prasyarat pengecil WebView (opsional) ------------------------------
+WEBVIEW_KEYSTORE="${WEBVIEW_KEYSTORE:-$WORK/webview-slim.keystore}"
+SLIM_WEBVIEW_READY=0
+if [ "$WEBVIEW_SLIM" = "1" ]; then
+  missing=""
+  for bin in zip zipalign apksigner keytool; do
+    command -v "$bin" >/dev/null 2>&1 || missing="$missing $bin"
+  done
+  if [ -z "$missing" ]; then
+    SLIM_WEBVIEW_READY=1
+  else
+    echo "[WARN] WebView tidak dikecilkan; alat kurang:$missing" >&2
+    echo "       (Ubuntu: apt-get install zip zipalign apksigner)" >&2
+  fi
+fi
 
 # --- Native bridge bundle: verifikasi sebelum menyentuh image -----------
 BRIDGE_DIR=""
@@ -140,6 +173,16 @@ fi
 mkdir -p "$WORK/parts" "$WORK/mnt" "$WORK/stage" "$OUT_DIR/slim_parts"
 rm -f "$OUT_DIR/slim_parts"/*.img
 
+if [ "$SLIM_WEBVIEW_READY" = "1" ] && [ ! -f "$WEBVIEW_KEYSTORE" ]; then
+  if ! keytool -genkeypair -keystore "$WEBVIEW_KEYSTORE" -storetype PKCS12 \
+      -storepass android -keypass android -alias minidex-webview \
+      -keyalg RSA -keysize 2048 -validity 10000 \
+      -dname "CN=MiniDeX WebView Slim" >/dev/null 2>&1; then
+    echo "[WARN] gagal membuat keystore WebView; WebView dibiarkan utuh" >&2
+    SLIM_WEBVIEW_READY=0
+  fi
+fi
+
 # Bersihkan mount yang tertinggal bila script gagal di tengah.
 cleanup_mounts() {
   for m in "$WORK"/mnt/*; do
@@ -152,6 +195,46 @@ trap cleanup_mounts EXIT INT TERM
 echo "[1/5] Unpack logical partitions dari $SUPER_IMG..."
 lpunpack "$SUPER_IMG" "$WORK/parts"
 ls -lh "$WORK/parts"
+
+# Kecilkan APK WebView yang dipertahankan: buang lib ABI non-aktif
+# (mis. lib/x86 32-bit di device x86_64-only) + snapshot 32-bit, lalu
+# zipalign -p 4 dan re-sign (APK yang isinya diubah wajib signature baru).
+slim_webview_apk() {
+  apk="$1"
+  [ -f "$apk" ] || return 0
+  list="$WORK/wvapk.list.$$"
+  unzip -Z1 "$apk" > "$list" 2>/dev/null || { rm -f "$list"; return 0; }
+  drops=""
+  for abi in x86 arm64-v8a armeabi-v7a armeabi mips mips64 riscv64; do
+    case " $WEBVIEW_KEEP_ABIS " in *" $abi "*) continue ;; esac
+    if grep -q "^lib/$abi/" "$list"; then
+      drops="$drops lib/$abi/*"
+    fi
+  done
+  if grep -q '^assets/snapshot_blob_32\.bin' "$list"; then
+    drops="$drops assets/snapshot_blob_32.bin*"
+  fi
+  rm -f "$list"
+  [ -n "$drops" ] || return 0
+  before="$(stat -c%s "$apk")"
+  # shellcheck disable=SC2086
+  zip -q -d "$apk" $drops
+  aligned="$apk.aligned.$$"
+  signed="$apk.signed.$$"
+  zipalign -f -p 4 "$apk" "$aligned"
+  apksigner sign --ks "$WEBVIEW_KEYSTORE" --ks-pass pass:android \
+    --key-pass pass:android --ks-key-alias minidex-webview \
+    --min-sdk-version 33 --out "$signed" "$aligned"
+  apksigner verify --min-sdk-version 33 "$signed" >/dev/null
+  # Pertahankan mode/owner asli; SELinux label dipasang mkfs.erofs
+  # lewat --file-contexts.
+  chmod --reference="$apk" "$signed" 2>/dev/null || chmod 0644 "$signed"
+  chown --reference="$apk" "$signed" 2>/dev/null || true
+  mv -f "$signed" "$apk"
+  rm -f "$aligned"
+  after="$(stat -c%s "$apk")"
+  echo "  [WEBVIEW] $(basename "$apk"): $((before / 1048576)) MB -> $((after / 1048576)) MB"
+}
 
 strip_tree() {
   ROOT="$1"
@@ -239,6 +322,21 @@ strip_tree() {
     rm -f "$ROOT/apex/$apex" "$ROOT/vendor/apex/$apex"
   done
 
+  # 2a. Fitur Bluetooth ikut dicabut saat APEX HAL BT (com.google.cf.bt)
+  #     dibuang. APEX sistem com.android.bt wajib tetap ada (bootclasspath),
+  #     dan aplikasi com.android.bluetooth auto-start bila PackageManager
+  #     melaporkan FEATURE_BLUETOOTH; tanpa IBluetoothHci dari HAL BT ia
+  #     crash-loop "HidlHci: assert failed: hci_ != nullptr" tiap boot
+  #     (default bluetooth_on=true di SettingsProvider). Hapus deklarasi
+  #     fitur android.hardware.bluetooth* di permission XML vendor/product.
+  for pdir in "$ROOT/etc/permissions" "$ROOT/vendor/etc/permissions" \
+              "$ROOT/system/etc/permissions" "$ROOT/system_ext/etc/permissions" \
+              "$ROOT/product/etc/permissions"; do
+    [ -d "$pdir" ] || continue
+    find "$pdir" -maxdepth 1 -type f -name '*.xml' -exec \
+      sed -i '/<feature name="android\.hardware\.bluetooth/d' {} +
+  done
+
   fi
 
   # 2b. Fragmen VINTF untuk HAL yang dibuang harus ikut dibuang,
@@ -316,6 +414,17 @@ strip_tree() {
     done
   fi
 
+  # 4b. WebView dipertahankan (STRIP_WEBVIEW=0): kecilkan APK-nya tanpa
+  #     mematikannya (buang lib/x86 32-bit dsb; lihat slim_webview_apk).
+  if [ "$STRIP_WEBVIEW" != "1" ] && [ "$SLIM_WEBVIEW_READY" = "1" ]; then
+    find "$ROOT" -maxdepth 7 -type f -name '*.apk' \
+      \( -ipath '*/app/webview/*' -o -ipath '*/priv-app/webview/*' \
+         -o -ipath '*/app/Trichrome*/*' \) 2>/dev/null |
+    while IFS= read -r wvapk; do
+      slim_webview_apk "$wvapk"
+    done
+  fi
+
   # 5. Whitelist font: simpan Roboto, emoji, simbol, mono, jam.
   #    Ultralight: NotoColorEmoji (terukur 206 MB!) + flags dibuang,
   #    emoji jadi tofu — harga ultra light, modul font opsional nanti.
@@ -349,9 +458,17 @@ strip_tree() {
   for rdir in "$ROOT" "$ROOT/system" "$ROOT/system_ext" "$ROOT/product"; do
     rm -rf "$rdir/usr/srec" "$rdir/tts"
     for pdir in "$rdir/app" "$rdir/priv-app"; do
-      if [ -d "$pdir" ]; then
-        rm -rf "$pdir"/*/oat
-      fi
+      [ -d "$pdir" ] || continue
+      for appdir in "$pdir"/*; do
+        [ -d "$appdir/oat" ] || continue
+        case "$KEEP_PREBUILT_ODEX:$(basename "$appdir")" in
+          all:*) continue ;;
+          webview:*[Ww]eb[Vv]iew*|webview:Trichrome*)
+            echo "  [KEEP] prebuilt odex $(basename "$appdir")"
+            continue ;;
+        esac
+        rm -rf "$appdir/oat"
+      done
     done
     for xapp in \
       'WallpaperBackup' \
@@ -711,6 +828,30 @@ on post-fs-data
     stop seriallogging
 EOF
 chmod 0644 "$WORK/stage/vendor_a/etc/init/minidex-host-hal.rc"
+
+# --- Dexopt first-boot cepat ---------------------------------------------
+# Filter verify hanya memverifikasi bytecode (tanpa AOT). Default AOSP
+# sebenarnya verify untuk first-boot, tapi build.prop GSI/product bisa
+# menimpanya; tulis eksplisit di semua build.prop/prop.default. Background
+# dexopt dimatikan agar tidak berebut CPU setelah boot.
+tune_dexopt() {
+  for pf in $(find "$WORK/stage" -maxdepth 5 -type f \
+      \( -name build.prop -o -name prop.default \) 2>/dev/null); do
+    for kv in \
+      pm.dexopt.first-boot=verify \
+      pm.dexopt.boot-after-ota=verify \
+      pm.dexopt.boot-after-mainline-update=verify \
+      pm.dexopt.install=verify \
+      pm.dexopt.bg-dexopt=verify \
+      pm.dexopt.disable_bg_dexopt=true \
+      dalvik.vm.dex2oat-filter=verify \
+      dalvik.vm.image-dex2oat-filter=verify
+    do
+      set_prop "$pf" "${kv%%=*}" "${kv#*=}"
+    done
+  done
+}
+tune_dexopt
 
 # --- Pass 2: strip + repack ----------------------------------------------
 echo "[3/5] Strip dan repack tiap partisi ke EROFS ($EROFS_COMPRESS)..."

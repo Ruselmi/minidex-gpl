@@ -70,6 +70,17 @@ chmod +x scripts/strip-android-image.sh
   aplikasi yang butuh kamera/BT/GPS/Wi-Fi/NFC gagal fitur), WebView
   ikut dibuang. Output: `super-slim.img`.
 
+Catatan WebView: bila WebView dipertahankan (`complete` atau
+`STRIP_WEBVIEW=0`), script mengecilkan APK-nya tanpa mematikannya
+(`WEBVIEW_SLIM=1`, default): library ABI yang tidak ada di daftar ABI
+device dibuang (di Cuttlefish x86_64-only: `lib/x86` 32-bit, ±132 MiB
+isi APK), begitu juga `snapshot_blob_32.bin`. APK lalu di-`zipalign`
+dan di-re-sign dengan keystore sementara (`$OUT_DIR/work/webview-slim.keystore`)
+karena APK yang diubah tidak lagi cocok dengan signature aslinya; ini
+aman untuk WebView (provider system cukup lolos `isSystemApp`). Atur
+`WEBVIEW_KEEP_ABIS` (default `x86_64`) atau `WEBVIEW_SLIM=0`. Butuh
+`zip`, `zipalign`, `apksigner` + `keytool` (Ubuntu: `zip zipalign apksigner`).
+
 Catatan boot:
 
 - `super.img` masukan harus RAW; bila sparse, jalankan `simg2img` dulu.

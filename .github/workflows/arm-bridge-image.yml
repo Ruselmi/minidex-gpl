@@ -49,7 +49,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq erofs-utils android-sdk-libsparse-utils curl unzip zstd \
-            e2fsprogs openjdk-17-jre-headless
+            e2fsprogs openjdk-17-jre-headless zip zipalign apksigner
           mkfs.erofs --help 2>&1 | grep -E 'file-contexts|mount-point' || \
             echo "WARN: mkfs.erofs tanpa --file-contexts/--mount-point"
 
