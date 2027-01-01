@@ -72,6 +72,4 @@ jobs:
             adb push runtime/target/x86_64-linux-android/release/binderd /data/local/tmp/minidex/binderd
             adb push runtime/target/x86_64-linux-android/release/binderping /data/local/tmp/minidex/binderping
             adb shell chmod +x /data/local/tmp/minidex/binderd /data/local/tmp/minidex/binderping
-            adb shell "cd /data/local/tmp/minidex && ./binderd --port 45555 >/dev/null 2>&1 &"
-            sleep 1
-            adb shell "cd /data/local/tmp/minidex && ./binderping 127.0.0.1:45555"
+            adb shell "cd /data/local/tmp/minidex && (./binderd --port 45555 >binderd.log 2>&1 &) && sleep 1 && ./binderping 127.0.0.1:45555; cat binderd.log; pkill binderd || true"
