@@ -1,0 +1,6 @@
+package android.media.metrics;
+
+public class LogSessionId {
+    public boolean equals(java.lang.Object p0) { return false; }
+    public java.lang.String getStringId() { return null; }
+}

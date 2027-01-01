@@ -1,0 +1,11 @@
+package android.webkit;
+
+public class ConsoleMessage {
+    public int lineNumber() { return 0; }
+    public java.lang.String message() { return null; }
+    public android.webkit.ConsoleMessage.MessageLevel messageLevel() { return null; }
+    public java.lang.String sourceId() { return null; }
+    public static class MessageLevel {
+        public static android.webkit.ConsoleMessage.MessageLevel[] values() { return null; }
+    }
+}

@@ -1,0 +1,5215 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! M1 interpreter: DEX v041 code, exceptions, class init, basic Java library
+//! shims (`String`, `StringBuilder`, `System.out`), virtual dispatch,
+//! invoke-custom for `StringConcatFactory`, and cooperative green threads.
+
+use crate::apk::{Apk, ComponentKind, Manifest};
+use crate::dex::{CodeItem, Dex, EncodedValue, MethodHandleItem};
+use crate::res::Resources;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::rc::{Rc, Weak};
+
+const JAVA_LANG_OBJECT: &str = "Ljava/lang/Object;";
+
+/// Host display geometry reported by the host-backed `WindowManager` /
+/// `Display` natives: a 1280x720 mdpi screen (density 1.0, 160 dpi).
+const HOST_DISPLAY_WIDTH: i32 = 1280;
+const HOST_DISPLAY_HEIGHT: i32 = 720;
+const HOST_DISPLAY_DENSITY_DPI: i32 = 160;
+/// Host `ActivityManager.MemoryInfo` values: 4 GiB total, 2 GiB available and
+/// a 256 MiB low-memory threshold.
+const HOST_TOTAL_MEM: i64 = 4_294_967_296;
+const HOST_AVAIL_MEM: i64 = 2_147_483_648;
+const HOST_MEM_THRESHOLD: i64 = 268_435_456;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Native {
+    PrintStream,
+}
+
+#[derive(Clone, Debug)]
+pub struct LambdaState {
+    pub dex_idx: usize,
+    pub impl_method_idx: u32,
+    pub impl_kind: u16,
+    pub captured: Vec<Value>,
+    pub sam_name: String,
+    pub sam_proto: String,
+    pub func_class: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReflectMethodMeta {
+    pub name: String,
+    pub proto: String,
+    pub is_static: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ReflectFieldMeta {
+    pub name: String,
+    pub ftype: String,
+    pub is_static: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Object {
+    pub class: String,
+    pub fields: HashMap<String, Value>,
+    pub array: Option<Vec<Value>>,
+    pub string: Option<String>,
+    pub native: Option<Native>,
+    pub lambda: Option<LambdaState>,
+    pub monitor_owner: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Value {
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    Null,
+    Object(Rc<RefCell<Object>>),
+}
+
+impl Value {
+    fn as_int(&self) -> VRes<i32> {
+        match self {
+            Value::Int(v) => Ok(*v),
+            Value::Long(v) => Ok(*v as i32),
+            _ => Err(format!("expected int, got {self:?}").into()),
+        }
+    }
+    fn as_i64(&self) -> VRes<i64> {
+        match self {
+            Value::Int(v) => Ok(*v as i64),
+            Value::Long(v) => Ok(*v),
+            _ => Err(format!("expected long, got {self:?}").into()),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Fault {
+    Exc(Value),
+    Err(String),
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fault::Exc(v) => write!(f, "uncaught exception {}", value_desc(v)),
+            Fault::Err(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<String> for Fault {
+    fn from(s: String) -> Self {
+        Fault::Err(s)
+    }
+}
+impl From<&str> for Fault {
+    fn from(s: &str) -> Self {
+        Fault::Err(s.to_string())
+    }
+}
+
+pub type VRes<T> = Result<T, Fault>;
+
+thread_local! {
+    static OBJECTS: RefCell<Vec<Weak<RefCell<Object>>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn alloc_obj(obj: Object) -> Value {
+    let rc = Rc::new(RefCell::new(obj));
+    OBJECTS.with(|g| g.borrow_mut().push(Rc::downgrade(&rc)));
+    Value::Object(rc)
+}
+
+pub fn live_objects() -> usize {
+    OBJECTS.with(|g| g.borrow().iter().filter(|w| w.upgrade().is_some()).count())
+}
+
+fn string_value(s: String) -> Value {
+    alloc_obj(Object {
+        class: "Ljava/lang/String;".into(),
+        string: Some(s),
+        ..Default::default()
+    })
+}
+
+fn value_desc(v: &Value) -> String {
+    match v {
+        Value::Int(i) => format!("Int({i})"),
+        Value::Long(l) => format!("Long({l})"),
+        Value::Float(f) => format!("Float({f})"),
+        Value::Double(d) => format!("Double({d})"),
+        Value::Null => "Null".into(),
+        Value::Object(o) => {
+            if let Some(s) = &o.borrow().string {
+                format!("String({s:?})")
+            } else {
+                format!("Object({})", o.borrow().class)
+            }
+        }
+    }
+}
+
+fn object_value(class: &str) -> Value {
+    alloc_obj(Object {
+        class: class.into(),
+        ..Default::default()
+    })
+}
+
+fn throwable(class: &str) -> Value {
+    alloc_obj(Object {
+        class: class.into(),
+        ..Default::default()
+    })
+}
+
+fn throwable_with(class: &str, msg: &str) -> Value {
+    let v = throwable(class);
+    if let Value::Object(o) = &v {
+        o.borrow_mut()
+            .fields
+            .insert("detailMessage".into(), string_value(msg.to_string()));
+    }
+    v
+}
+
+fn sign_extend(v: u32, bits: u32) -> i32 {
+    let shift = 32 - bits;
+    ((v << shift) as i32) >> shift
+}
+
+/// A `TYPE_DIMENSION` fixed-point value converted to pixels, assuming mdpi
+/// display metrics (density 1.0, scaled density 1.0, xdpi 160).
+fn dimension_to_px(data: u32) -> f32 {
+    const RADIX_MULTS: [f32; 4] = [0.00390625, 3.051758e-5, 1.192093e-7, 4.656613e-10];
+    const DENSITY: f32 = 1.0;
+    const SCALED_DENSITY: f32 = 1.0;
+    const XDPI: f32 = 160.0;
+    let mantissa = (data & 0xffff_ff00) as i32;
+    let value = mantissa as f32 * RADIX_MULTS[((data >> 4) & 0x3) as usize];
+    match data & 0xf {
+        0 => value,
+        1 => value * DENSITY,
+        2 => value * SCALED_DENSITY,
+        3 => value * XDPI * (1.0 / 72.0),
+        4 => value * XDPI,
+        5 => value * XDPI * (1.0 / 25.4),
+        _ => value,
+    }
+}
+
+/// `TypedValue.complexToDimensionPixelSize`: round half away from zero, but
+/// never collapse a non-zero dimension to zero.
+fn dimension_to_pixel_size(data: u32) -> i32 {
+    let value = dimension_to_px(data);
+    let res = if value >= 0.0 {
+        (value + 0.5) as i32
+    } else {
+        (value - 0.5) as i32
+    };
+    if res != 0 {
+        res
+    } else if value == 0.0 {
+        0
+    } else if value > 0.0 {
+        1
+    } else {
+        -1
+    }
+}
+
+enum RawArg {
+    MethodType(String),
+    MethodHandle(u32),
+    String(String),
+    Int(i64),
+}
+
+struct RawCallSite {
+    handle: MethodHandleItem,
+    name: String,
+    proto: String,
+    extra: Vec<RawArg>,
+}
+
+fn raw_uleb(d: &[u8], mut o: usize) -> (u32, usize) {
+    let mut v = 0u32;
+    let mut shift = 0;
+    loop {
+        let b = d[o];
+        o += 1;
+        v |= ((b & 0x7f) as u32) << shift;
+        if b < 0x80 {
+            return (v, o);
+        }
+        shift += 7;
+    }
+}
+
+fn raw_read_int(d: &[u8], p: &mut usize, n: usize) -> i64 {
+    let mut v = 0i64;
+    for i in 0..n {
+        v |= (d[*p + i] as i64) << (8 * i);
+    }
+    *p += n;
+    if n < 8 && (v & (1i64 << (8 * n - 1))) != 0 {
+        v |= -1i64 << (8 * n);
+    }
+    v
+}
+
+fn raw_encoded_value(dex: &Dex, o: usize) -> (RawArg, usize) {
+    let d = &dex.data;
+    let b = d[o];
+    let arg = (b >> 5) as usize;
+    let t = b & 0x1f;
+    let mut p = o + 1;
+    let v = match t {
+        0x15 => {
+            let idx = raw_read_int(d, &mut p, arg + 1) as u32;
+            RawArg::MethodType(dex.proto_descriptor(idx))
+        }
+        0x16 => {
+            let idx = raw_read_int(d, &mut p, arg + 1) as u32;
+            RawArg::MethodHandle(idx)
+        }
+        0x17 => {
+            let idx = raw_read_int(d, &mut p, arg + 1) as u32;
+            RawArg::String(dex.string(idx))
+        }
+        _ => RawArg::Int(raw_read_int(d, &mut p, arg + 1)),
+    };
+    (v, p)
+}
+
+fn dex_hdr_u32(data: &[u8], field: usize) -> u32 {
+    let n = data.len();
+    let base = if n >= 0x78 + 8 && &data[n - 8..] == b"MDXLOC41" {
+        n - 8 - 0x78
+    } else {
+        0
+    };
+    let o = base + field;
+    u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]])
+}
+
+fn dex_map_entry(data: &[u8], kind: u16) -> Option<(u32, u32)> {
+    let map_off = dex_hdr_u32(data, 0x34) as usize;
+    if map_off == 0 || map_off + 4 > data.len() {
+        return None;
+    }
+    let n = u32::from_le_bytes([
+        data[map_off],
+        data[map_off + 1],
+        data[map_off + 2],
+        data[map_off + 3],
+    ]);
+    for i in 0..n as usize {
+        let p = map_off + 4 + 12 * i;
+        if p + 12 > data.len() {
+            break;
+        }
+        let k = u16::from_le_bytes([data[p], data[p + 1]]);
+        if k == kind {
+            let size = u32::from_le_bytes([data[p + 4], data[p + 5], data[p + 6], data[p + 7]]);
+            let off =
+                u32::from_le_bytes([data[p + 8], data[p + 9], data[p + 10], data[p + 11]]);
+            return Some((size, off));
+        }
+    }
+    None
+}
+
+fn is_null_ref(v: &Value) -> bool {
+    matches!(v, Value::Null | Value::Int(0))
+}
+
+fn ref_values_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => Rc::ptr_eq(x, y),
+        (Value::Object(_), _) | (_, Value::Object(_)) => false,
+        _ => is_null_ref(a) && is_null_ref(b),
+    }
+}
+
+fn is_reference_value(v: &Value) -> bool {
+    matches!(v, Value::Object(_) | Value::Null)
+}
+
+fn java_interfaces(name: &str) -> &'static [&'static str] {
+    match name {
+        "Ljava/lang/String;" => &[
+            "Ljava/lang/CharSequence;",
+            "Ljava/lang/Comparable;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/lang/StringBuilder;" | "Ljava/lang/StringBuffer;" => &[
+            "Ljava/lang/CharSequence;",
+            "Ljava/lang/Appendable;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/lang/Byte;" | "Ljava/lang/Short;" | "Ljava/lang/Integer;"
+        | "Ljava/lang/Long;" | "Ljava/lang/Float;" | "Ljava/lang/Double;"
+        | "Ljava/lang/Character;" | "Ljava/lang/Boolean;" | "Ljava/lang/Enum;" => {
+            &["Ljava/lang/Comparable;", "Ljava/io/Serializable;"]
+        }
+        "Ljava/lang/Number;" | "Ljava/lang/Throwable;" => &["Ljava/io/Serializable;"],
+        "Ljava/util/List;" | "Ljava/util/Set;" | "Ljava/util/Queue;" => {
+            &["Ljava/util/Collection;"]
+        }
+        "Ljava/util/Collection;" => &["Ljava/lang/Iterable;"],
+        "Ljava/util/Deque;" => &["Ljava/util/Queue;"],
+        "Ljava/util/SortedSet;" => &["Ljava/util/Set;"],
+        "Ljava/util/NavigableSet;" => &["Ljava/util/SortedSet;"],
+        "Ljava/util/SortedMap;" => &["Ljava/util/Map;"],
+        "Ljava/util/NavigableMap;" => &["Ljava/util/SortedMap;"],
+        "Ljava/util/ArrayList;" | "Ljava/util/LinkedList;" => &[
+            "Ljava/util/List;",
+            "Ljava/lang/Cloneable;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/util/HashSet;" | "Ljava/util/LinkedHashSet;" => &[
+            "Ljava/util/Set;",
+            "Ljava/lang/Cloneable;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/util/HashMap;" | "Ljava/util/LinkedHashMap;" => &[
+            "Ljava/util/Map;",
+            "Ljava/lang/Cloneable;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/util/TreeSet;" => &[
+            "Ljava/util/NavigableSet;",
+            "Ljava/lang/Cloneable;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/util/TreeMap;" => &[
+            "Ljava/util/NavigableMap;",
+            "Ljava/lang/Cloneable;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/util/RandomAccess;" => &[],
+        _ => &[],
+    }
+}
+
+fn java_super(name: &str) -> Option<&'static str> {
+    match name {
+        "Ljava/lang/IllegalArgumentException;"
+        | "Ljava/lang/IllegalStateException;"
+        | "Ljava/lang/NullPointerException;"
+        | "Ljava/lang/ArithmeticException;"
+        | "Ljava/lang/IndexOutOfBoundsException;"
+        | "Ljava/lang/ClassCastException;"
+        | "Ljava/lang/ArrayStoreException;"
+        | "Ljava/lang/UnsupportedOperationException;" => Some("Ljava/lang/RuntimeException;"),
+        "Ljava/lang/Byte;" | "Ljava/lang/Short;" | "Ljava/lang/Integer;" | "Ljava/lang/Long;"
+        | "Ljava/lang/Float;" | "Ljava/lang/Double;" => Some("Ljava/lang/Number;"),
+        "Ljava/util/ArrayList;" | "Ljava/util/LinkedList;" => Some("Ljava/lang/Object;"),
+        "Ljava/lang/NumberFormatException;" => Some("Ljava/lang/IllegalArgumentException;"),
+        "Landroid/content/res/Resources$NotFoundException;" => {
+            Some("Ljava/lang/RuntimeException;")
+        }
+        "Ljava/lang/ArrayIndexOutOfBoundsException;"
+        | "Ljava/lang/StringIndexOutOfBoundsException;" => {
+            Some("Ljava/lang/IndexOutOfBoundsException;")
+        }
+        "Ljava/lang/ClassNotFoundException;" | "Ljava/lang/ReflectiveOperationException;" => {
+            Some("Ljava/lang/Exception;")
+        }
+        "Ljava/lang/NoSuchMethodException;"
+        | "Ljava/lang/NoSuchFieldException;"
+        | "Ljava/lang/IllegalAccessException;"
+        | "Ljava/lang/InstantiationException;"
+        | "Ljava/lang/InvocationTargetException;" => {
+            Some("Ljava/lang/ReflectiveOperationException;")
+        }
+        "Ljava/lang/RuntimeException;" => Some("Ljava/lang/Exception;"),
+        "Ljava/lang/Error;" => Some("Ljava/lang/Throwable;"),
+        "Ljava/lang/Exception;" => Some("Ljava/lang/Throwable;"),
+        "Ljava/lang/Throwable;" => Some(JAVA_LANG_OBJECT),
+        _ => None,
+    }
+}
+
+struct Frame {
+    dex_idx: usize,
+    method_key: String,
+    code: CodeItem,
+    regs: Vec<Value>,
+    pc: usize,
+    last_result: Option<Value>,
+    pending_exception: Option<Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ThreadStatus {
+    Runnable,
+    Sleeping(u64),
+    Joining(usize),
+    WaitingMonitor(usize),
+    WaitingObject(usize, Option<u64>),
+    Dead,
+}
+
+struct ThreadState {
+    frames: Vec<Frame>,
+    status: ThreadStatus,
+    thread_obj: Option<Value>,
+    uncaught: Option<Fault>,
+    name: String,
+    ret: Option<Value>,
+    wait_return: Option<usize>,
+}
+
+impl ThreadState {
+    fn new(name: &str) -> Self {
+        ThreadState {
+            frames: Vec::new(),
+            status: ThreadStatus::Runnable,
+            thread_obj: None,
+            uncaught: None,
+            name: name.to_string(),
+            ret: None,
+            wait_return: None,
+        }
+    }
+}
+
+enum Step {
+    Next,
+    Yield,
+    Return(Option<Value>),
+}
+
+enum InvokeOutcome {
+    Done(Option<Value>),
+    Call(usize, u32, u32),
+    CallArgs(usize, u32, u32, Vec<Value>),
+    YieldAdvance,
+    YieldSame,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    pub class_hits: u64,
+    pub class_misses: u64,
+    pub method_hits: u64,
+    pub method_misses: u64,
+    pub field_hits: u64,
+    pub field_misses: u64,
+}
+
+type ClassCacheEntry = Option<(usize, crate::dex::ClassInfo)>;
+type MethodCacheKey = (String, String, String);
+type MethodCacheEntry = Option<(usize, u32, u32, String)>;
+type FieldCacheKey = (String, String, String, bool);
+
+pub struct Vm<'w> {
+    dexs: Vec<Dex>,
+    out: &'w mut dyn Write,
+    statics: HashMap<String, Value>,
+    initialized: HashSet<String>,
+    interned: HashMap<String, Weak<RefCell<Object>>>,
+    threads: Vec<Option<ThreadState>>,
+    thread_objects: HashMap<usize, usize>,
+    roots: Vec<Value>,
+    steps: u64,
+    max_steps: u64,
+    apk: Option<Apk>,
+    resources: Option<Resources>,
+    manifest: Option<Manifest>,
+    class_cache: RefCell<HashMap<String, ClassCacheEntry>>,
+    method_cache: RefCell<HashMap<MethodCacheKey, MethodCacheEntry>>,
+    field_cache: RefCell<HashMap<FieldCacheKey, (String, String)>>,
+    class_hits: Cell<u64>,
+    class_misses: Cell<u64>,
+    method_hits: Cell<u64>,
+    method_misses: Cell<u64>,
+    field_hits: Cell<u64>,
+    field_misses: Cell<u64>,
+}
+
+impl<'w> Vm<'w> {
+    pub fn new(dexs: Vec<Dex>, out: &'w mut dyn Write) -> Self {
+        Vm {
+            dexs,
+            out,
+            statics: HashMap::new(),
+            initialized: HashSet::new(),
+            interned: HashMap::new(),
+            threads: Vec::new(),
+            thread_objects: HashMap::new(),
+            roots: Vec::new(),
+            steps: 0,
+            max_steps: 50_000_000,
+            apk: None,
+            resources: None,
+            manifest: None,
+            class_cache: RefCell::new(HashMap::new()),
+            method_cache: RefCell::new(HashMap::new()),
+            field_cache: RefCell::new(HashMap::new()),
+            class_hits: Cell::new(0),
+            class_misses: Cell::new(0),
+            method_hits: Cell::new(0),
+            method_misses: Cell::new(0),
+            field_hits: Cell::new(0),
+            field_misses: Cell::new(0),
+        }
+    }
+
+    pub fn cache_stats(&self) -> CacheStats {
+        CacheStats {
+            class_hits: self.class_hits.get(),
+            class_misses: self.class_misses.get(),
+            method_hits: self.method_hits.get(),
+            method_misses: self.method_misses.get(),
+            field_hits: self.field_hits.get(),
+            field_misses: self.field_misses.get(),
+        }
+    }
+
+    /// Attach the APK currently being run so native code can read its entries
+    /// (layouts, resources.arsc) on demand.
+    pub fn attach_apk(&mut self, apk: Apk) {
+        self.apk = Some(apk);
+    }
+
+    pub fn attach_resources(&mut self, resources: Resources) {
+        self.resources = Some(resources);
+    }
+
+    /// Attach the parsed manifest of the APK being run. The host-backed
+    /// PackageManager/ActivityManager/Display natives answer from it; without
+    /// a manifest they stay inert and the bundled Java stubs keep charge.
+    pub fn attach_manifest(&mut self, manifest: Manifest) {
+        self.manifest = Some(manifest);
+    }
+
+    pub fn apk(&self) -> Option<&Apk> {
+        self.apk.as_ref()
+    }
+
+    pub fn resources(&self) -> Option<&Resources> {
+        self.resources.as_ref()
+    }
+
+    pub fn manifest(&self) -> Option<&Manifest> {
+        self.manifest.as_ref()
+    }
+
+    pub fn run_main(&mut self, class_descriptor: &str) -> VRes<()> {
+        let desc = normalize_desc(class_descriptor);
+        let mut main = None;
+        for (di, dex) in self.dexs.iter().enumerate() {
+            if let Some(class) = dex.find_class(&desc) {
+                if let Some(m) = dex.find_method_in(&class, "main", "([Ljava/lang/String;)V") {
+                    main = Some((di, m.method_idx, m.code_off));
+                    break;
+                }
+            }
+        }
+        let (dex_idx, midx, code_off) =
+            main.ok_or_else(|| format!("no main([Ljava/lang/String;)V in {desc}"))?;
+        self.init_class(&desc)?;
+        let args = alloc_obj(Object {
+            class: "[Ljava/lang/String;".into(),
+            array: Some(Vec::new()),
+            ..Default::default()
+        });
+        let mut th = ThreadState::new("main");
+        self.push_call_frame(&mut th, dex_idx, midx, code_off, &[args])?;
+        self.threads.push(Some(th));
+        self.run_scheduler()
+    }
+
+    pub fn new_object(&mut self, class_desc: &str) -> VRes<Value> {
+        let desc = normalize_desc(class_desc);
+        self.init_class(&desc)?;
+        Ok(alloc_obj(Object {
+            class: desc,
+            ..Default::default()
+        }))
+    }
+
+    pub fn add_root(&mut self, v: &Value) {
+        self.roots.push(v.clone());
+    }
+
+    pub fn call_method(
+        &mut self,
+        class_desc: &str,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Value>> {
+        let desc = normalize_desc(class_desc);
+        self.init_class(&desc)?;
+        if let Some(r) = self.try_services_native(&desc, name, proto, args)? {
+            return Ok(r);
+        }
+        if let Some(r) = self.try_resources_native(&desc, name, proto, args)? {
+            return Ok(r);
+        }
+        if let Some((di, mid, code_off, _)) = self.resolve_method(&desc, name, proto) {
+            let mut th = ThreadState::new("host");
+            self.push_call_frame(&mut th, di, mid, code_off, args)?;
+            let tid = self.threads.len();
+            self.threads.push(None);
+            let res = self.run_host_thread(&mut th, tid);
+            self.threads[tid] = None;
+            res?;
+            Ok(th.ret)
+        } else if let Some(r) = self.try_native(&format!("{desc}->{name}{proto}"), args)? {
+            Ok(r)
+        } else {
+            Err(format!("unresolved method: {desc}->{name}{proto}").into())
+        }
+    }
+
+    fn has_live_thread(&self, except: usize) -> bool {
+        self.threads.iter().enumerate().any(|(i, t)| {
+            i != except
+                && matches!(
+                    t,
+                    Some(th) if th.status != ThreadStatus::Dead && !th.frames.is_empty()
+                )
+        })
+    }
+
+    fn run_host_thread(&mut self, th: &mut ThreadState, tid: usize) -> VRes<()> {
+        loop {
+            if th.frames.is_empty() {
+                break;
+            }
+            match self.step_one(th, tid) {
+                Ok(Step::Next) => {}
+                Ok(Step::Return(val)) => {
+                    th.frames.pop();
+                    if let Some(caller) = th.frames.last_mut() {
+                        caller.last_result = val;
+                        caller.pc += 3;
+                    } else {
+                        th.ret = val;
+                    }
+                }
+                Ok(Step::Yield) => {
+                    if th.status == ThreadStatus::Runnable {
+                        continue;
+                    }
+                    let parked = std::mem::replace(th, ThreadState::new("host"));
+                    self.threads[tid] = Some(parked);
+                    let r = self.run_scheduler();
+                    if let Some(restored) = self.threads[tid].take() {
+                        *th = restored;
+                    }
+                    r?;
+                    if th.frames.is_empty() {
+                        break;
+                    }
+                    if th.status != ThreadStatus::Runnable {
+                        return Err(format!(
+                            "thread blocked with no runnable thread: {:?}",
+                            th.status
+                        )
+                        .into());
+                    }
+                }
+                Err(Fault::Exc(exc)) => {
+                    if !self.unwind(th, exc.clone()) {
+                        return Err(Fault::Exc(exc));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if th.uncaught.is_some() {
+            return Err(th.uncaught.take().unwrap());
+        }
+        if self.has_live_thread(tid) {
+            let done = std::mem::replace(th, ThreadState::new("host"));
+            self.threads[tid] = Some(done);
+            let r = self.run_scheduler();
+            if let Some(restored) = self.threads[tid].take() {
+                *th = restored;
+            }
+            r?;
+        }
+        Ok(())
+    }
+
+    pub fn set_string_field(&mut self, obj: &Value, name: &str, val: &str) {
+        if let Value::Object(o) = obj {
+            o.borrow_mut()
+                .fields
+                .insert(name.to_string(), string_value(val.to_string()));
+        }
+    }
+
+    pub fn value_text(&self, v: &Value) -> String {
+        self.as_text(v)
+    }
+
+    fn caller_param_slots(&self, frame: &Frame) -> usize {
+        let key = &frame.method_key;
+        let (class_desc, rest) = key.split_once("->").unwrap_or(("", key));
+        let name = rest.split('(').next().unwrap_or("");
+        let proto = rest.strip_prefix(name).unwrap_or("");
+        let mut words = 0usize;
+        if let Some(inner) = proto
+            .strip_prefix('(')
+            .and_then(|p| p.split(')').next())
+        {
+            let mut chars = inner.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '[' | ';' => {}
+                    'J' | 'D' => words += 2,
+                    'L' => {
+                        for x in chars.by_ref() {
+                            if x == ';' {
+                                break;
+                            }
+                        }
+                        words += 1;
+                    }
+                    _ => words += 1,
+                }
+            }
+        }
+        let dex = &self.dexs[frame.dex_idx];
+        let is_static = dex
+            .find_class(class_desc)
+            .and_then(|c| dex.find_method_in(&c, name, proto))
+            .map(|m| m.access_flags & 0x8 != 0)
+            .unwrap_or(true);
+        words + if is_static { 0 } else { 1 }
+    }
+
+    fn npe_local_name(&self, frame: &Frame, reg: usize) -> String {
+        format!("<local{}>", reg + self.caller_param_slots(frame))
+    }
+
+    fn npe_invoke_message(&self, th: &ThreadState, decl_class: &str, name: &str, proto: &str) -> String {
+        let sig = format!(
+            "{}.{}{}",
+            simple_class_name(decl_class),
+            name,
+            proto_simple(proto)
+        );
+        let mut who = "receiver".to_string();
+        if let Some(fr) = th.frames.last() {
+            if let Some(&w0) = fr.code.insns.get(fr.pc) {
+                let op = (w0 & 0xff) as u8;
+                let reg = if (0x6e..=0x72).contains(&op) {
+                    fr.code
+                        .insns
+                        .get(fr.pc + 2)
+                        .map(|w| (*w as u32 & 0xf) as usize)
+                } else if (0x74..=0x78).contains(&op) {
+                    fr.code.insns.get(fr.pc + 2).map(|w| *w as usize)
+                } else {
+                    None
+                };
+                if let Some(r) = reg {
+                    who = self.npe_local_name(fr, r);
+                }
+            }
+        }
+        format!("Cannot invoke \"{sig}\" because \"{who}\" is null")
+    }
+
+    pub fn get_object_field(&self, obj: &Value, name: &str) -> Option<Value> {
+        if let Value::Object(o) = obj {
+            return o.borrow().fields.get(name).cloned();
+        }
+        None
+    }
+
+    pub(crate) fn make_string(&self, s: String) -> Value {
+        string_value(s)
+    }
+
+    pub(crate) fn make_exception(&self, class: &str) -> Fault {
+        Fault::Exc(throwable(class))
+    }
+
+    pub(crate) fn field_get(&self, obj: &Value, name: &str) -> Option<Value> {
+        self.get_object_field(obj, name)
+    }
+
+    pub(crate) fn field_set(&self, obj: &Value, name: &str, v: Value) {
+        if let Value::Object(o) = obj {
+            o.borrow_mut().fields.insert(name.to_string(), v);
+        }
+    }
+
+    pub(crate) fn int_of(&self, v: &Value) -> Option<i32> {
+        match v {
+            Value::Int(i) => Some(*i),
+            Value::Long(l) => Some(*l as i32),
+            _ => None,
+        }
+    }
+
+    pub fn get_string_field(&self, obj: &Value, name: &str) -> Option<String> {
+        if let Value::Object(o) = obj {
+            if let Some(v) = o.borrow().fields.get(name) {
+                return Some(self.as_text(v));
+            }
+        }
+        None
+    }
+
+    fn intern_string(&mut self, s: String) -> Value {
+        if let Some(weak) = self.interned.get(&s) {
+            if let Some(rc) = weak.upgrade() {
+                return Value::Object(rc);
+            }
+        }
+        let v = string_value(s.clone());
+        if let Value::Object(rc) = &v {
+            self.interned.insert(s, Rc::downgrade(rc));
+        }
+        v
+    }
+
+    fn find_class_any(&self, desc: &str) -> Option<(usize, crate::dex::ClassInfo)> {
+        let cached = self.class_cache.borrow().get(desc).cloned();
+        if let Some(entry) = cached {
+            self.class_hits.set(self.class_hits.get() + 1);
+            return entry;
+        }
+        self.class_misses.set(self.class_misses.get() + 1);
+        let mut found = None;
+        for (i, dex) in self.dexs.iter().enumerate() {
+            if let Some(c) = dex.find_class(desc) {
+                found = Some((i, c));
+                break;
+            }
+        }
+        self.class_cache
+            .borrow_mut()
+            .insert(desc.to_string(), found.clone());
+        found
+    }
+
+    fn find_class(&self, desc: &str) -> VRes<(usize, crate::dex::ClassInfo)> {
+        self.find_class_any(desc)
+            .ok_or_else(|| format!("class not found: {desc}").into())
+    }
+
+    fn init_class(&mut self, desc: &str) -> VRes<()> {
+        if self.initialized.contains(desc) {
+            return Ok(());
+        }
+        self.initialized.insert(desc.to_string());
+        let (di, class) = match self.find_class_any(desc) {
+            Some(x) => x,
+            None => return Ok(()),
+        };
+        if desc != JAVA_LANG_OBJECT {
+            if let Some(sup) = class.superclass.clone() {
+                if sup != desc && sup != JAVA_LANG_OBJECT {
+                    if let Err(e) = self.init_class(&sup) {
+                        self.initialized.remove(desc);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let vals = self.dexs[di].static_values(&class);
+        for (i, (fid, _flags)) in class.data.static_fields.iter().enumerate() {
+            let key = self.dexs[di].field_key(*fid);
+            let ftype = self.dexs[di].field_type(*fid);
+            let v = match vals.get(i) {
+                Some(ev) => self.encoded_to_value(ev),
+                None => default_for_type(&ftype),
+            };
+            self.statics.insert(key, v);
+        }
+        if let Some(cl) = self.dexs[di].find_method_in(&class, "<clinit>", "()V") {
+            if cl.code_off != 0 {
+                let mut ts = ThreadState::new("clinit");
+                self.push_call_frame(&mut ts, di, cl.method_idx, cl.code_off, &[])?;
+                if let Err(e) = self.run_thread_to_completion(&mut ts, usize::MAX) {
+                    self.initialized.remove(desc);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_field(
+        &self,
+        decl_class: &str,
+        name: &str,
+        ftype: &str,
+        is_static: bool,
+    ) -> (String, String) {
+        let key = (
+            decl_class.to_string(),
+            name.to_string(),
+            ftype.to_string(),
+            is_static,
+        );
+        if let Some(found) = self.field_cache.borrow().get(&key) {
+            self.field_hits.set(self.field_hits.get() + 1);
+            return found.clone();
+        }
+        self.field_misses.set(self.field_misses.get() + 1);
+        let result = self.resolve_field_uncached(decl_class, name, ftype, is_static);
+        self.field_cache.borrow_mut().insert(key, result.clone());
+        result
+    }
+
+    fn resolve_field_uncached(
+        &self,
+        decl_class: &str,
+        name: &str,
+        ftype: &str,
+        is_static: bool,
+    ) -> (String, String) {
+        let mut cur = Some(decl_class.to_string());
+        for _ in 0..64 {
+            let Some(c) = cur else { break };
+            let Some((di, class)) = self.find_class_any(&c) else {
+                break;
+            };
+            let dex = &self.dexs[di];
+            let list = if is_static {
+                &class.data.static_fields
+            } else {
+                &class.data.instance_fields
+            };
+            let found = list
+                .iter()
+                .map(|(fid, _)| *fid)
+                .find(|fid| dex.field_name(*fid) == name && dex.field_type(*fid) == ftype);
+            if let Some(fid) = found {
+                return (c, dex.field_key(fid));
+            }
+            cur = class.superclass;
+        }
+        (
+            decl_class.to_string(),
+            format!("{decl_class}->{name}:{ftype}"),
+        )
+    }
+
+    fn resolve_static_field(
+        &self,
+        decl_class: &str,
+        name: &str,
+        ftype: &str,
+    ) -> (String, String) {
+        self.resolve_field(decl_class, name, ftype, true)
+    }
+
+    fn resolve_instance_field(
+        &self,
+        decl_class: &str,
+        name: &str,
+        ftype: &str,
+    ) -> (String, String) {
+        self.resolve_field(decl_class, name, ftype, false)
+    }
+
+    fn encoded_to_value(&self, ev: &EncodedValue) -> Value {
+        match ev {
+            EncodedValue::Byte(b) => Value::Int(*b as i32),
+            EncodedValue::Short(s) => Value::Int(*s as i32),
+            EncodedValue::Char(c) => Value::Int(*c as i32),
+            EncodedValue::Int(i) => Value::Int(*i),
+            EncodedValue::Long(l) => Value::Long(*l),
+            EncodedValue::Float(f) => Value::Float(*f),
+            EncodedValue::Double(d) => Value::Double(*d),
+            EncodedValue::String(s) => string_value(s.clone()),
+            EncodedValue::Null => Value::Null,
+            EncodedValue::Boolean(b) => Value::Int(*b as i32),
+            _ => Value::Null,
+        }
+    }
+
+    fn resolve_method(
+        &self,
+        class_desc: &str,
+        name: &str,
+        proto: &str,
+    ) -> Option<(usize, u32, u32, String)> {
+        let key = (
+            class_desc.to_string(),
+            name.to_string(),
+            proto.to_string(),
+        );
+        if let Some(found) = self.method_cache.borrow().get(&key) {
+            self.method_hits.set(self.method_hits.get() + 1);
+            return found.clone();
+        }
+        self.method_misses.set(self.method_misses.get() + 1);
+        let result = self.resolve_method_uncached(class_desc, name, proto);
+        self.method_cache.borrow_mut().insert(key, result.clone());
+        result
+    }
+
+    fn resolve_method_uncached(
+        &self,
+        class_desc: &str,
+        name: &str,
+        proto: &str,
+    ) -> Option<(usize, u32, u32, String)> {
+        let mut cur = Some(class_desc.to_string());
+        let mut guard = 0;
+        while let Some(c) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let mut found = None;
+            let mut next = None;
+            if let Some((di, info)) = self.find_class_any(&c) {
+                if let Some(m) = self.dexs[di].find_method_in(&info, name, proto) {
+                    if m.code_off != 0 {
+                        found = Some((di, m.method_idx, m.code_off, c.clone()));
+                    }
+                }
+                next = info.superclass;
+            }
+            if found.is_some() {
+                return found;
+            }
+            cur = next;
+        }
+        let mut cur = Some(class_desc.to_string());
+        let mut guard = 0;
+        while let Some(c) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let mut seen = Vec::new();
+            for iface in self.class_interfaces(&c) {
+                if let Some(found) = self.resolve_interface_method(&iface, name, proto, &mut seen, 0)
+                {
+                    return Some(found);
+                }
+            }
+            cur = self.super_of(&c);
+        }
+        None
+    }
+
+    fn resolve_interface_method(
+        &self,
+        iface: &str,
+        name: &str,
+        proto: &str,
+        seen: &mut Vec<String>,
+        depth: usize,
+    ) -> Option<(usize, u32, u32, String)> {
+        if depth > 64 || seen.iter().any(|s| s == iface) {
+            return None;
+        }
+        seen.push(iface.to_string());
+        if let Some((di, info)) = self.find_class_any(iface) {
+            if let Some(m) = self.dexs[di].find_method_in(&info, name, proto) {
+                if m.code_off != 0 {
+                    return Some((di, m.method_idx, m.code_off, iface.to_string()));
+                }
+            }
+        }
+        for sup in self.class_interfaces(iface) {
+            if let Some(found) = self.resolve_interface_method(&sup, name, proto, seen, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn class_interfaces(&self, desc: &str) -> Vec<String> {
+        for dex in &self.dexs {
+            let d = &dex.data;
+            if d.len() < 0x70 {
+                continue;
+            }
+            let local_hdr = if d.len() >= 0x80 && &d[d.len() - 8..] == b"MDXLOC41" {
+                d.len() - 0x80
+            } else {
+                0
+            };
+            let r32 = |o: usize| -> u32 {
+                if o + 4 <= d.len() {
+                    u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+                } else {
+                    0
+                }
+            };
+            let r16 = |o: usize| -> u16 {
+                if o + 2 <= d.len() {
+                    u16::from_le_bytes([d[o], d[o + 1]])
+                } else {
+                    0
+                }
+            };
+            let defs_off = r32(local_hdr + 0x64) as usize;
+            let base = if local_hdr != 0 {
+                r32(0x64).saturating_sub(defs_off as u32) as usize
+            } else {
+                0
+            };
+            for i in 0..dex.class_def_count() as usize {
+                let o = defs_off + 32 * i;
+                let class_idx = r32(o);
+                if dex.type_name(class_idx) != desc {
+                    continue;
+                }
+                let mut io = r32(o + 12) as usize;
+                if io == 0 {
+                    return Vec::new();
+                }
+                if base != 0 && io >= base {
+                    io -= base;
+                }
+                let count = r32(io) as usize;
+                let mut out = Vec::with_capacity(count);
+                for j in 0..count {
+                    let t = r16(io + 4 + 2 * j) as u32;
+                    out.push(dex.type_name(t));
+                }
+                return out;
+            }
+        }
+        Vec::new()
+    }
+
+    fn super_of(&self, class: &str) -> Option<String> {
+        match self.find_class_any(class) {
+            Some((_, c)) => c.superclass,
+            None => java_super(class).map(|s| s.to_string()),
+        }
+    }
+
+    fn is_assignable(&self, sub: &str, sup: &str) -> bool {
+        if sub == sup || sup == JAVA_LANG_OBJECT {
+            return true;
+        }
+        if let (Some(a), Some(b)) = (sub.strip_prefix('['), sup.strip_prefix('[')) {
+            if a.starts_with('[') || b.starts_with('[') {
+                if !(a.starts_with('[') && b.starts_with('[')) {
+                    return false;
+                }
+                return self.is_assignable(a, b);
+            }
+            if a.starts_with('L') && b.starts_with('L') {
+                return self.is_assignable(a, b);
+            }
+            return a == b;
+        }
+        if sub.starts_with('[') {
+            if sup == "Ljava/lang/Cloneable;" || sup == "Ljava/io/Serializable;" {
+                return true;
+            }
+            return false;
+        }
+        if sup.starts_with('[') {
+            return false;
+        }
+        let mut seen = Vec::new();
+        self.is_assignable_seen(sub, sup, &mut seen, 0)
+    }
+
+    fn is_assignable_seen(
+        &self,
+        sub: &str,
+        sup: &str,
+        seen: &mut Vec<String>,
+        depth: usize,
+    ) -> bool {
+        if sub == sup || sup == JAVA_LANG_OBJECT {
+            return true;
+        }
+        if depth > 64 || seen.iter().any(|s| s == sub) {
+            return false;
+        }
+        seen.push(sub.to_string());
+        if let Some(n) = self.super_of(sub) {
+            if self.is_assignable_seen(&n, sup, seen, depth + 1) {
+                return true;
+            }
+        }
+        for iface in self.class_interfaces(sub) {
+            if self.is_assignable_seen(&iface, sup, seen, depth + 1) {
+                return true;
+            }
+        }
+        for iface in java_interfaces(sub) {
+            if self.is_assignable_seen(iface, sup, seen, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn reflect_class_exists(&self, desc: &str) -> bool {
+        self.find_class_any(desc).is_some()
+    }
+
+    pub(crate) fn reflect_superclass(&self, desc: &str) -> Option<String> {
+        self.find_class_any(desc).and_then(|(_, c)| c.superclass)
+    }
+
+    pub(crate) fn reflect_declared_methods(&self, desc: &str) -> Vec<ReflectMethodMeta> {
+        let Some((di, class)) = self.find_class_any(desc) else {
+            return Vec::new();
+        };
+        let dex = &self.dexs[di];
+        class
+            .data
+            .all_methods()
+            .filter_map(|m| {
+                let name = dex.method_name(m.method_idx);
+                if name == "<init>" || name == "<clinit>" {
+                    return None;
+                }
+                Some(ReflectMethodMeta {
+                    name,
+                    proto: dex.method_proto(m.method_idx),
+                    is_static: (m.access_flags & 0x0008) != 0,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn reflect_declared_constructors(&self, desc: &str) -> Vec<String> {
+        let Some((di, class)) = self.find_class_any(desc) else {
+            return Vec::new();
+        };
+        let dex = &self.dexs[di];
+        class
+            .data
+            .all_methods()
+            .filter(|m| dex.method_name(m.method_idx) == "<init>")
+            .map(|m| dex.method_proto(m.method_idx))
+            .collect()
+    }
+
+    pub(crate) fn reflect_declared_fields(&self, desc: &str) -> Vec<ReflectFieldMeta> {
+        let Some((di, class)) = self.find_class_any(desc) else {
+            return Vec::new();
+        };
+        let dex = &self.dexs[di];
+        let mut out = Vec::new();
+        for (fid, flags) in class.data.static_fields.iter() {
+            out.push(ReflectFieldMeta {
+                name: dex.field_name(*fid),
+                ftype: dex.field_type(*fid),
+                is_static: (*flags & 0x0008) != 0,
+            });
+        }
+        for (fid, flags) in class.data.instance_fields.iter() {
+            out.push(ReflectFieldMeta {
+                name: dex.field_name(*fid),
+                ftype: dex.field_type(*fid),
+                is_static: (*flags & 0x0008) != 0,
+            });
+        }
+        out
+    }
+
+    pub(crate) fn reflect_get_static(
+        &mut self,
+        decl: &str,
+        name: &str,
+        ftype: &str,
+    ) -> VRes<Value> {
+        let (owner, key) = self.resolve_static_field(decl, name, ftype);
+        self.init_class(&owner)?;
+        Ok(self
+            .statics
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| default_for_type(ftype)))
+    }
+
+    pub(crate) fn reflect_set_static(
+        &mut self,
+        decl: &str,
+        name: &str,
+        ftype: &str,
+        v: Value,
+    ) -> VRes<()> {
+        let (owner, key) = self.resolve_static_field(decl, name, ftype);
+        self.init_class(&owner)?;
+        self.statics.insert(key, v);
+        Ok(())
+    }
+
+    pub(crate) fn reflect_has_method(&self, desc: &str, name: &str, proto: &str) -> bool {
+        self.resolve_method(desc, name, proto).is_some()
+    }
+
+    fn find_handler(
+        &self,
+        dex_idx: usize,
+        code: &CodeItem,
+        pc: u32,
+        exc: &Value,
+    ) -> Option<usize> {
+        for t in &code.tries {
+            if pc >= t.start_pc && pc < t.end_pc {
+                for (ty, addr) in &t.handlers {
+                    match ty {
+                        None => return Some(*addr as usize),
+                        Some(tidx) => {
+                            let d = self.dexs[dex_idx].type_name(*tidx);
+                            if d == "Ljava/lang/Throwable;" || self.exc_matches(exc, &d) {
+                                return Some(*addr as usize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn exc_matches(&self, exc: &Value, target: &str) -> bool {
+        if let Value::Object(o) = exc {
+            let cls = o.borrow().class.clone();
+            self.is_assignable(&cls, target)
+        } else {
+            false
+        }
+    }
+
+    pub fn collect_garbage(&self) {
+        let mut work: Vec<Rc<RefCell<Object>>> = Vec::new();
+        let mut seen: HashSet<usize> = HashSet::new();
+        {
+            let mut push = |v: &Value,
+                            work: &mut Vec<Rc<RefCell<Object>>>,
+                            seen: &mut HashSet<usize>| {
+                if let Value::Object(o) = v {
+                    let p = Rc::as_ptr(o) as usize;
+                    if seen.insert(p) {
+                        work.push(o.clone());
+                    }
+                }
+            };
+            for v in self.statics.values() {
+                push(v, &mut work, &mut seen);
+            }
+            for v in &self.roots {
+                push(v, &mut work, &mut seen);
+            }
+            for th in self.threads.iter().flatten() {
+                if let Some(v) = &th.thread_obj {
+                    push(v, &mut work, &mut seen);
+                }
+                for f in &th.frames {
+                    for v in &f.regs {
+                        push(v, &mut work, &mut seen);
+                    }
+                    if let Some(v) = &f.last_result {
+                        push(v, &mut work, &mut seen);
+                    }
+                    if let Some(v) = &f.pending_exception {
+                        push(v, &mut work, &mut seen);
+                    }
+                }
+            }
+            while let Some(o) = work.pop() {
+                let ob = o.borrow();
+                for v in ob.fields.values() {
+                    push(v, &mut work, &mut seen);
+                }
+                if let Some(arr) = &ob.array {
+                    for v in arr {
+                        push(v, &mut work, &mut seen);
+                    }
+                }
+                if let Some(lam) = &ob.lambda {
+                    for v in &lam.captured {
+                        push(v, &mut work, &mut seen);
+                    }
+                }
+            }
+        }
+        OBJECTS.with(|g| {
+            let mut list = g.borrow_mut();
+            let mut live = Vec::with_capacity(list.len());
+            for w in list.drain(..) {
+                if let Some(rc) = w.upgrade() {
+                    let p = Rc::as_ptr(&rc) as usize;
+                    if seen.contains(&p) {
+                        live.push(w);
+                    } else {
+                        let mut ob = rc.borrow_mut();
+                        ob.fields.clear();
+                        ob.array = None;
+                        ob.string = None;
+                        ob.native = None;
+                        ob.lambda = None;
+                        ob.monitor_owner = None;
+                    }
+                }
+            }
+            *list = live;
+        });
+    }
+
+    fn push_call_frame(
+        &mut self,
+        th: &mut ThreadState,
+        dex_idx: usize,
+        method_idx: u32,
+        code_off: u32,
+        args: &[Value],
+    ) -> VRes<()> {
+        let dex = &self.dexs[dex_idx];
+        let code = dex
+            .code(code_off)
+            .ok_or_else(|| format!("missing code item for method@{}", method_idx))?;
+        let key = dex.method_key(method_idx);
+        let n = code.registers_size as usize;
+        let ins = code.ins_size as usize;
+        let mut regs = vec![Value::Int(0); n];
+        for (i, a) in args.iter().enumerate() {
+            if ins > 0 && i < ins {
+                regs[n - ins + i] = a.clone();
+            }
+        }
+        th.frames.push(Frame {
+            dex_idx,
+            method_key: key,
+            code,
+            regs,
+            pc: 0,
+            last_result: None,
+            pending_exception: None,
+        });
+        Ok(())
+    }
+
+    fn unwind(&self, th: &mut ThreadState, exc: Value) -> bool {
+        self.capture_trace(th, &exc);
+        loop {
+            let Some(f) = th.frames.last_mut() else {
+                return false;
+            };
+            if let Some(hp) = self.find_handler(f.dex_idx, &f.code, f.pc as u32, &exc) {
+                f.pending_exception = Some(exc);
+                f.last_result = None;
+                f.pc = hp;
+                return true;
+            }
+            th.frames.pop();
+        }
+    }
+
+    fn run_thread_slice(&mut self, th: &mut ThreadState, tid: usize) {
+        let mut budget = 5000u32;
+        while !th.frames.is_empty() && th.status == ThreadStatus::Runnable && budget > 0 {
+            budget -= 1;
+            match self.step_one(th, tid) {
+                Ok(Step::Next) => {}
+                Ok(Step::Yield) => break,
+                Ok(Step::Return(val)) => {
+                    th.frames.pop();
+                    if let Some(caller) = th.frames.last_mut() {
+                        caller.last_result = val;
+                        caller.pc += 3;
+                    } else {
+                        th.ret = val;
+                    }
+                }
+                Err(Fault::Exc(exc)) => {
+                    if !self.unwind(th, exc.clone()) {
+                        th.uncaught = Some(Fault::Exc(exc));
+                        th.status = ThreadStatus::Dead;
+                        th.frames.clear();
+                        break;
+                    }
+                }
+                Err(e) => {
+                    th.uncaught = Some(e);
+                    th.status = ThreadStatus::Dead;
+                    th.frames.clear();
+                    break;
+                }
+            }
+        }
+        if th.frames.is_empty() && th.status != ThreadStatus::Dead {
+            th.status = ThreadStatus::Dead;
+        }
+    }
+
+    fn run_thread_to_completion(&mut self, th: &mut ThreadState, tid: usize) -> VRes<()> {
+        loop {
+            if th.frames.is_empty() {
+                return Ok(());
+            }
+            match self.step_one(th, tid) {
+                Ok(Step::Next) => {}
+                Ok(Step::Yield) => {
+                    if th.status != ThreadStatus::Runnable {
+                        return Err(format!(
+                            "thread blocked with no scheduler: {:?}",
+                            th.status
+                        )
+                        .into());
+                    }
+                }
+                Ok(Step::Return(val)) => {
+                    th.frames.pop();
+                    if let Some(caller) = th.frames.last_mut() {
+                        caller.last_result = val;
+                        caller.pc += 3;
+                    } else {
+                        th.ret = val;
+                    }
+                }
+                Err(Fault::Exc(exc)) => {
+                    if !self.unwind(th, exc.clone()) {
+                        return Err(Fault::Exc(exc));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn run_scheduler(&mut self) -> VRes<()> {
+        loop {
+            for st in self.threads.iter_mut().flatten() {
+                match st.status {
+                    ThreadStatus::Sleeping(n) => {
+                        st.status = if n <= 1 {
+                            ThreadStatus::Runnable
+                        } else {
+                            ThreadStatus::Sleeping(n - 1)
+                        };
+                    }
+                    ThreadStatus::WaitingObject(ptr, Some(n)) => {
+                        if n <= 1 {
+                            st.wait_return = Some(ptr);
+                            st.status = ThreadStatus::Runnable;
+                        } else {
+                            st.status = ThreadStatus::WaitingObject(ptr, Some(n - 1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut ran = false;
+            let count = self.threads.len();
+            for tid in 0..count {
+                let should_run = matches!(
+                    self.threads.get(tid).and_then(|t| t.as_ref()),
+                    Some(t) if t.status == ThreadStatus::Runnable && !t.frames.is_empty()
+                );
+                if !should_run {
+                    continue;
+                }
+                ran = true;
+                let mut th = self.threads[tid].take().unwrap();
+                self.run_thread_slice(&mut th, tid);
+                self.threads[tid] = Some(th);
+            }
+            let dead: HashSet<usize> = self
+                .threads
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| match t {
+                    Some(th) if th.status == ThreadStatus::Dead => Some(i),
+                    _ => None,
+                })
+                .collect();
+            for st in self.threads.iter_mut().flatten() {
+                if let ThreadStatus::Joining(t) = st.status {
+                    if dead.contains(&t) {
+                        st.status = ThreadStatus::Runnable;
+                    }
+                }
+            }
+            self.collect_garbage();
+            let alive = self
+                .threads
+                .iter()
+                .flatten()
+                .any(|t| !t.frames.is_empty());
+            if !alive {
+                break;
+            }
+            if !ran {
+                let sleeping = self.threads.iter().flatten().any(|t| {
+                    matches!(
+                        t.status,
+                        ThreadStatus::Sleeping(_) | ThreadStatus::WaitingObject(_, Some(_))
+                    )
+                });
+                if !sleeping {
+                    break;
+                }
+            }
+        }
+        if let Some(Some(main)) = self.threads.get_mut(0) {
+            if let Some(f) = main.uncaught.take() {
+                return Err(f);
+            }
+        }
+        Ok(())
+    }
+
+    fn step_one(&mut self, th: &mut ThreadState, tid: usize) -> VRes<Step> {
+        let (w0, op) = {
+            let f = th.frames.last().ok_or_else(|| "no frame".to_string())?;
+            let w = *f
+                .code
+                .insns
+                .get(f.pc)
+                .ok_or_else(|| format!("{}: pc {} out of bounds", f.method_key, f.pc))?
+                as u32;
+            (w, (w & 0xff) as u8)
+        };
+        self.steps += 1;
+        if self.steps > self.max_steps {
+            return Err("step limit exceeded".into());
+        }
+        match op {
+            0x0e => Ok(Step::Return(None)),
+            0x0f | 0x10 | 0x11 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let v = th.frames.last().unwrap().regs[a].clone();
+                Ok(Step::Return(Some(v)))
+            }
+            0x27 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let exc = th.frames.last().unwrap().regs[a].clone();
+                match exc {
+                    Value::Object(_) => Err(Fault::Exc(exc)),
+                    Value::Null | Value::Int(0) => {
+                        Err(Fault::Exc(throwable("Ljava/lang/NullPointerException;")))
+                    }
+                    other => Err(format!("throw on non-reference {}", value_desc(&other)).into()),
+                }
+            }
+            0x1d => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let obj = match &th.frames.last().unwrap().regs[a] {
+                    Value::Object(o) => o.clone(),
+                    _ => return Err("monitor-enter on non-object".into()),
+                };
+                let ptr = Rc::as_ptr(&obj) as usize;
+                let free = {
+                    let b = obj.borrow();
+                    b.monitor_owner.is_none() || b.monitor_owner == Some(tid)
+                };
+                if free {
+                    obj.borrow_mut().monitor_owner = Some(tid);
+                    th.frames.last_mut().unwrap().pc += 1;
+                    Ok(Step::Next)
+                } else {
+                    th.status = ThreadStatus::WaitingMonitor(ptr);
+                    Ok(Step::Yield)
+                }
+            }
+            0x1e => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let obj = match &th.frames.last().unwrap().regs[a] {
+                    Value::Object(o) => o.clone(),
+                    _ => return Err("monitor-exit on non-object".into()),
+                };
+                let ptr = Rc::as_ptr(&obj) as usize;
+                obj.borrow_mut().monitor_owner = None;
+                self.wake_monitor_waiters(ptr);
+                th.frames.last_mut().unwrap().pc += 1;
+                Ok(Step::Next)
+            }
+            0x6e..=0x72 => {
+                let kind = op - 0x6e;
+                let count = ((w0 >> 12) & 0xf) as usize;
+                let g = ((w0 >> 8) & 0xf) as usize;
+                let mid = unit_at(th, 1)?;
+                let w2 = unit_at(th, 2)?;
+                let c = (w2 & 0xf) as usize;
+                let d = ((w2 >> 4) & 0xf) as usize;
+                let e = ((w2 >> 8) & 0xf) as usize;
+                let f = ((w2 >> 12) & 0xf) as usize;
+                let list = [c, d, e, f, g];
+                let mut argv = Vec::with_capacity(count);
+                {
+                    let fr = th.frames.last().unwrap();
+                    for &r in list.iter().take(count) {
+                        argv.push(fr.regs[r].clone());
+                    }
+                }
+                let caller_dex = th.frames.last().unwrap().dex_idx;
+                let outcome =
+                    self.invoke_dispatch(th, tid, caller_dex, mid, kind, &argv)?;
+                self.apply_invoke(th, outcome, &argv, tid)
+            }
+            0x74..=0x78 => {
+                let kind = op - 0x74;
+                let count = ((w0 >> 8) & 0xff) as usize;
+                let mid = unit_at(th, 1)?;
+                let first = unit_at(th, 2)? as usize;
+                let mut argv = Vec::with_capacity(count);
+                {
+                    let fr = th.frames.last().unwrap();
+                    for i in 0..count {
+                        argv.push(fr.regs[first + i].clone());
+                    }
+                }
+                let caller_dex = th.frames.last().unwrap().dex_idx;
+                let outcome =
+                    self.invoke_dispatch(th, tid, caller_dex, mid, kind, &argv)?;
+                self.apply_invoke(th, outcome, &argv, tid)
+            }
+            0xfc | 0xfd => {
+                let (cs_idx, argv) = if op == 0xfc {
+                    let count = ((w0 >> 12) & 0xf) as usize;
+                    let g = ((w0 >> 8) & 0xf) as usize;
+                    let idx = unit_at(th, 1)?;
+                    let w2 = unit_at(th, 2)?;
+                    let c = (w2 & 0xf) as usize;
+                    let d = ((w2 >> 4) & 0xf) as usize;
+                    let e = ((w2 >> 8) & 0xf) as usize;
+                    let f = ((w2 >> 12) & 0xf) as usize;
+                    let list = [c, d, e, f, g];
+                    let fr = th.frames.last().unwrap();
+                    let mut argv = Vec::with_capacity(count);
+                    for &r in list.iter().take(count) {
+                        argv.push(fr.regs[r].clone());
+                    }
+                    (idx, argv)
+                } else {
+                    let count = ((w0 >> 8) & 0xff) as usize;
+                    let idx = unit_at(th, 1)?;
+                    let first = unit_at(th, 2)? as usize;
+                    let fr = th.frames.last().unwrap();
+                    let mut argv = Vec::with_capacity(count);
+                    for i in 0..count {
+                        argv.push(fr.regs[first + i].clone());
+                    }
+                    (idx, argv)
+                };
+                let caller_dex = th.frames.last().unwrap().dex_idx;
+                let res = self.invoke_custom(caller_dex, cs_idx, &argv)?;
+                let fr = th.frames.last_mut().unwrap();
+                fr.last_result = res;
+                fr.pc += 3;
+                Ok(Step::Next)
+            }
+            _ => {
+                let frame = th.frames.last_mut().unwrap();
+                self.exec_simple(frame)?;
+                Ok(Step::Next)
+            }
+        }
+    }
+
+    fn exec_simple(&mut self, frame: &mut Frame) -> VRes<()> {
+        let method_key = frame.method_key.clone();
+        macro_rules! unit {
+            ($i:expr) => {{
+                *frame
+                    .code
+                    .insns
+                    .get(frame.pc + $i)
+                    .ok_or_else(|| format!("{method_key}: pc {} out of bounds", frame.pc))?
+                    as u32
+            }};
+        }
+        let w0 = unit!(0);
+        let op = (w0 & 0xff) as u8;
+        match op {
+            0x00 => frame.pc += 1,
+            0x01 | 0x04 | 0x07 => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let b = ((w0 >> 12) & 0xf) as usize;
+                frame.regs[a] = frame.regs[b].clone();
+                frame.pc += 1;
+            }
+            0x02 | 0x05 | 0x08 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let b = unit!(1) as usize;
+                frame.regs[a] = frame.regs[b].clone();
+                frame.pc += 2;
+            }
+            0x03 | 0x06 | 0x09 => {
+                let a = unit!(1) as usize;
+                let b = unit!(2) as usize;
+                frame.regs[a] = frame.regs[b].clone();
+                frame.pc += 3;
+            }
+            0x0a | 0x0b | 0x0c => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let fallback = if op == 0x0c { Value::Null } else { Value::Int(0) };
+                frame.regs[a] = frame.last_result.take().unwrap_or(fallback);
+                frame.pc += 1;
+            }
+            0x0d => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                frame.regs[a] = frame.pending_exception.take().unwrap_or(Value::Null);
+                frame.pc += 1;
+            }
+            0x12 => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let lit = sign_extend((w0 >> 12) & 0xf, 4);
+                frame.regs[a] = Value::Int(lit);
+                frame.pc += 1;
+            }
+            0x13 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                frame.regs[a] = Value::Int(unit!(1) as i16 as i32);
+                frame.pc += 2;
+            }
+            0x14 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let lit = (unit!(1) | (unit!(2) << 16)) as i32;
+                frame.regs[a] = Value::Int(lit);
+                frame.pc += 3;
+            }
+            0x15 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                frame.regs[a] = Value::Int((unit!(1) as i32) << 16);
+                frame.pc += 2;
+            }
+            0x16 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                frame.regs[a] = Value::Long(unit!(1) as i16 as i64);
+                frame.pc += 2;
+            }
+            0x17 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let lit = (unit!(1) | (unit!(2) << 16)) as i32 as i64;
+                frame.regs[a] = Value::Long(lit);
+                frame.pc += 3;
+            }
+            0x18 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let lo = unit!(1) as u64 | (unit!(2) as u64) << 16;
+                let hi = unit!(3) as u64 | (unit!(4) as u64) << 16;
+                frame.regs[a] = Value::Long((lo | hi << 32) as i64);
+                frame.pc += 5;
+            }
+            0x19 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                frame.regs[a] = Value::Long((unit!(1) as u64 as i64) << 48);
+                frame.pc += 2;
+            }
+            0x1a => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let s = self.dexs[frame.dex_idx].string(unit!(1));
+                frame.regs[a] = self.intern_string(s);
+                frame.pc += 2;
+            }
+            0x1b => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let idx = unit!(1) | (unit!(2) << 16);
+                let s = self.dexs[frame.dex_idx].string(idx);
+                frame.regs[a] = self.intern_string(s);
+                frame.pc += 3;
+            }
+            0x1c => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let desc = self.dexs[frame.dex_idx].type_name(unit!(1));
+                frame.regs[a] = alloc_obj(Object {
+                    class: "Ljava/lang/Class;".into(),
+                    string: Some(desc),
+                    ..Default::default()
+                });
+                frame.pc += 2;
+            }
+            0x1f => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let want = self.dexs[frame.dex_idx].type_name(unit!(1));
+                let ok = match &frame.regs[a] {
+                    Value::Object(o) => {
+                        let cls = o.borrow().class.clone();
+                        self.is_assignable(&cls, &want)
+                    }
+                    Value::Null => true,
+                    _ => true,
+                };
+                if !ok {
+                    return Err(Fault::Exc(throwable("Ljava/lang/ClassCastException;")));
+                }
+                frame.pc += 2;
+            }
+            0x20 => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let b = ((w0 >> 12) & 0xf) as usize;
+                let want = self.dexs[frame.dex_idx].type_name(unit!(1));
+                let hit = match &frame.regs[b] {
+                    Value::Object(o) => {
+                        let cls = o.borrow().class.clone();
+                        self.is_assignable(&cls, &want)
+                    }
+                    _ => false,
+                };
+                frame.regs[a] = Value::Int(hit as i32);
+                frame.pc += 2;
+            }
+            0x21 => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let b = ((w0 >> 12) & 0xf) as usize;
+                let len = match &frame.regs[b] {
+                    Value::Object(o) => o
+                        .borrow()
+                        .array
+                        .as_ref()
+                        .map(|v| v.len() as i32)
+                        .ok_or_else(|| "array-length on non-array".to_string())?,
+                    Value::Null | Value::Int(0) => {
+                        let msg = format!(
+                            "Cannot read the array length because \"{}\" is null",
+                            self.npe_local_name(frame, b)
+                        );
+                        return Err(Fault::Exc(throwable_with(
+                            "Ljava/lang/NullPointerException;",
+                            &msg,
+                        )));
+                    }
+                    _ => return Err("array-length on non-object".into()),
+                };
+                frame.regs[a] = Value::Int(len);
+                frame.pc += 1;
+            }
+            0x22 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let desc = self.dexs[frame.dex_idx].type_name(unit!(1));
+                self.init_class(&desc)?;
+                frame.regs[a] = object_value(&desc);
+                frame.pc += 2;
+            }
+            0x23 => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let b = ((w0 >> 12) & 0xf) as usize;
+                let desc = self.dexs[frame.dex_idx].type_name(unit!(1));
+                let count = frame.regs[b].as_int()?;
+                if count < 0 {
+                    return Err("new-array with negative length".into());
+                }
+                let default = default_for_type(&desc[1..]);
+                frame.regs[a] = alloc_obj(Object {
+                    class: desc,
+                    array: Some(vec![default; count as usize]),
+                    ..Default::default()
+                });
+                frame.pc += 2;
+            }
+            0x24 | 0x25 => {
+                let (type_idx, argv) = if op == 0x24 {
+                    let count = ((w0 >> 12) & 0xf) as usize;
+                    let g = ((w0 >> 8) & 0xf) as usize;
+                    let tidx = unit!(1) as u32;
+                    let w2 = unit!(2);
+                    let c = (w2 & 0xf) as usize;
+                    let d = ((w2 >> 4) & 0xf) as usize;
+                    let e = ((w2 >> 8) & 0xf) as usize;
+                    let f = ((w2 >> 12) & 0xf) as usize;
+                    let list = [c, d, e, f, g];
+                    let mut argv = Vec::with_capacity(count);
+                    for &r in list.iter().take(count) {
+                        argv.push(frame.regs[r].clone());
+                    }
+                    (tidx, argv)
+                } else {
+                    let count = ((w0 >> 8) & 0xff) as usize;
+                    let tidx = unit!(1) as u32;
+                    let first = unit!(2) as usize;
+                    let mut argv = Vec::with_capacity(count);
+                    for i in 0..count {
+                        argv.push(frame.regs[first + i].clone());
+                    }
+                    (tidx, argv)
+                };
+                let desc = self.dexs[frame.dex_idx].type_name(type_idx);
+                frame.last_result = Some(alloc_obj(Object {
+                    class: desc,
+                    array: Some(argv),
+                    ..Default::default()
+                }));
+                frame.pc += 3;
+            }
+            0x26 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let off = (unit!(1) | (unit!(2) << 16)) as i32;
+                let payload = (frame.pc as i32 + off) as usize;
+                let insns = &frame.code.insns;
+                let read = |i: usize| -> VRes<u32> {
+                    insns
+                        .get(i)
+                        .map(|&v| v as u32)
+                        .ok_or_else(|| format!("{method_key}: fill-array-data payload out of bounds").into())
+                };
+                if read(payload)? != 0x0300 {
+                    return Err(format!("{method_key}: bad fill-array-data payload").into());
+                }
+                let width = read(payload + 1)? as usize;
+                let count = (read(payload + 2)? | (read(payload + 3)? << 16)) as usize;
+                let byte_at = |i: usize| -> VRes<u8> {
+                    Ok(((read(payload + 4 + i / 2)? >> (8 * (i % 2))) & 0xff) as u8)
+                };
+                let desc = match &frame.regs[a] {
+                    Value::Object(o) => o.borrow().class.clone(),
+                    _ => return Err("fill-array-data on non-object".into()),
+                };
+                let mut values = Vec::with_capacity(count);
+                for j in 0..count {
+                    let mut raw: u64 = 0;
+                    for k in 0..width {
+                        raw |= (byte_at(j * width + k)? as u64) << (8 * k);
+                    }
+                    values.push(match (desc.as_str(), width) {
+                        ("[Z", _) => Value::Int((raw != 0) as i32),
+                        ("[B", _) => Value::Int(raw as i8 as i32),
+                        ("[C", _) => Value::Int(raw as u16 as i32),
+                        ("[S", _) => Value::Int(raw as i16 as i32),
+                        ("[F", _) => Value::Float(f32::from_bits(raw as u32)),
+                        ("[D", _) => Value::Double(f64::from_bits(raw)),
+                        (_, 8) => Value::Long(raw as i64),
+                        (_, 4) => Value::Int(raw as i32),
+                        _ => Value::Int(raw as i32),
+                    });
+                }
+                match &frame.regs[a] {
+                    Value::Object(o) => {
+                        let mut ob = o.borrow_mut();
+                        let arr = ob.array.as_mut().ok_or("fill-array-data target not array")?;
+                        if arr.len() < values.len() {
+                            return Err("fill-array-data array too small".into());
+                        }
+                        for (i, v) in values.into_iter().enumerate() {
+                            arr[i] = v;
+                        }
+                    }
+                    _ => return Err("fill-array-data on non-object".into()),
+                }
+                frame.pc += 3;
+            }
+            0x28 => {
+                let off = ((w0 >> 8) & 0xff) as u8 as i8 as i32;
+                frame.pc = (frame.pc as i32 + off) as usize;
+            }
+            0x29 => {
+                let off = unit!(1) as i16 as i32;
+                frame.pc = (frame.pc as i32 + off) as usize;
+            }
+            0x2a => {
+                let off = (unit!(1) | (unit!(2) << 16)) as i32;
+                frame.pc = (frame.pc as i32 + off) as usize;
+            }
+            0x2b | 0x2c => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let off = (unit!(1) | (unit!(2) << 16)) as i32;
+                let payload = (frame.pc as i32 + off) as usize;
+                let insns = &frame.code.insns;
+                let read = |i: usize| -> VRes<u32> {
+                    insns
+                        .get(i)
+                        .map(|&v| v as u32)
+                        .ok_or_else(|| format!("{method_key}: switch payload out of bounds").into())
+                };
+                let read_i32 = |i: usize| -> VRes<i32> { Ok((read(i)? | (read(i + 1)? << 16)) as i32) };
+                let value = frame.regs[a].as_int()? as i64;
+                let size = read(payload + 1)? as usize;
+                let mut target = None;
+                if op == 0x2b {
+                    if read(payload)? != 0x0100 {
+                        return Err(format!("{method_key}: bad packed-switch payload").into());
+                    }
+                    let first_key = read_i32(payload + 2)? as i64;
+                    let idx = value - first_key;
+                    if idx >= 0 && (idx as usize) < size {
+                        target = Some(read_i32(payload + 4 + 2 * idx as usize)?);
+                    }
+                } else {
+                    if read(payload)? != 0x0200 {
+                        return Err(format!("{method_key}: bad sparse-switch payload").into());
+                    }
+                    let mut keys = Vec::with_capacity(size);
+                    for i in 0..size {
+                        keys.push(read_i32(payload + 2 + 2 * i)? as i64);
+                    }
+                    if let Ok(idx) = keys.binary_search(&value) {
+                        target = Some(read_i32(payload + 2 + 2 * size + 2 * idx)?);
+                    }
+                }
+                match target {
+                    Some(t) => frame.pc = (frame.pc as i32 + t) as usize,
+                    None => frame.pc += 3,
+                }
+            }
+            0x2d..=0x31 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let b = (unit!(1) & 0xff) as usize;
+                let c = ((unit!(1) >> 8) & 0xff) as usize;
+                let r = if op == 0x31 {
+                    let x = frame.regs[b].as_i64()?;
+                    let y = frame.regs[c].as_i64()?;
+                    if x > y {
+                        1
+                    } else if x == y {
+                        0
+                    } else {
+                        -1
+                    }
+                } else if op <= 0x2e {
+                    let x = as_f32(&frame.regs[b])?;
+                    let y = as_f32(&frame.regs[c])?;
+                    if x.is_nan() || y.is_nan() {
+                        if op == 0x2d { -1 } else { 1 }
+                    } else if x > y {
+                        1
+                    } else if x == y {
+                        0
+                    } else {
+                        -1
+                    }
+                } else {
+                    let x = as_f64(&frame.regs[b])?;
+                    let y = as_f64(&frame.regs[c])?;
+                    if x.is_nan() || y.is_nan() {
+                        if op == 0x2f { -1 } else { 1 }
+                    } else if x > y {
+                        1
+                    } else if x == y {
+                        0
+                    } else {
+                        -1
+                    }
+                };
+                frame.regs[a] = Value::Int(r);
+                frame.pc += 2;
+            }
+            0x32..=0x37 => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let b = ((w0 >> 12) & 0xf) as usize;
+                let lhs = &frame.regs[a];
+                let rhs = &frame.regs[b];
+                let take = if op == 0x32 || op == 0x33 {
+                    let eq = if is_reference_value(lhs)
+                        || is_reference_value(rhs)
+                        || is_null_ref(lhs)
+                        || is_null_ref(rhs)
+                    {
+                        ref_values_eq(lhs, rhs)
+                    } else {
+                        lhs.as_int()? == rhs.as_int()?
+                    };
+                    if op == 0x32 {
+                        eq
+                    } else {
+                        !eq
+                    }
+                } else {
+                    let x = lhs.as_int()?;
+                    let y = rhs.as_int()?;
+                    match op {
+                        0x34 => x < y,
+                        0x35 => x >= y,
+                        0x36 => x > y,
+                        _ => x <= y,
+                    }
+                };
+                if take {
+                    frame.pc = (frame.pc as i32 + unit!(1) as i16 as i32) as usize;
+                } else {
+                    frame.pc += 2;
+                }
+            }
+            0x38..=0x3d => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let take = match &frame.regs[a] {
+                    Value::Object(o) => {
+                        if op == 0x38 || op == 0x39 {
+                            op == 0x39
+                        } else {
+                            return Err(format!("if-test on object {}", o.borrow().class).into());
+                        }
+                    }
+                    Value::Null => matches!(op, 0x38 | 0x3b | 0x3d),
+                    Value::Int(x) => match op {
+                        0x38 => *x == 0,
+                        0x39 => *x != 0,
+                        0x3a => *x < 0,
+                        0x3b => *x >= 0,
+                        0x3c => *x > 0,
+                        _ => *x <= 0,
+                    },
+                    Value::Long(x) => match op {
+                        0x38 => *x == 0,
+                        0x39 => *x != 0,
+                        0x3a => *x < 0,
+                        0x3b => *x >= 0,
+                        0x3c => *x > 0,
+                        _ => *x <= 0,
+                    },
+                    other => {
+                        return Err(format!("if-test on {}", value_desc(other)).into())
+                    }
+                };
+                if take {
+                    frame.pc = (frame.pc as i32 + unit!(1) as i16 as i32) as usize;
+                } else {
+                    frame.pc += 2;
+                }
+            }
+            0x44..=0x51 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let b = (unit!(1) & 0xff) as usize;
+                let c = ((unit!(1) >> 8) & 0xff) as usize;
+                let idx = frame.regs[c].as_int()?;
+                if op <= 0x4a {
+                    let v = match &frame.regs[b] {
+                        Value::Object(o) => {
+                            let ob = o.borrow();
+                            let arr = ob.array.as_ref().ok_or("aget on non-array")?;
+                            if idx < 0 || idx as usize >= arr.len() {
+                                return Err(Fault::Exc(throwable_with(
+                                    "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                                    &format!("Index {idx} out of bounds for length {}", arr.len()),
+                                )));
+                            }
+                            arr[idx as usize].clone()
+                        }
+                        Value::Null | Value::Int(0) => {
+                            let msg = format!(
+                                "Cannot load from array because \"{}\" is null",
+                                self.npe_local_name(frame, b)
+                            );
+                            return Err(Fault::Exc(throwable_with(
+                                "Ljava/lang/NullPointerException;",
+                                &msg,
+                            )));
+                        }
+                        _ => return Err("aget on non-object".into()),
+                    };
+                    frame.regs[a] = mask_aget(op, v);
+                } else {
+                    let val = mask_aget(op - 7, frame.regs[a].clone());
+                    match &frame.regs[b] {
+                        Value::Object(o) => {
+                            let mut ob = o.borrow_mut();
+                            let arr = ob.array.as_mut().ok_or("aput on non-array")?;
+                            if idx < 0 || idx as usize >= arr.len() {
+                                return Err(Fault::Exc(throwable_with(
+                                    "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                                    &format!("Index {idx} out of bounds for length {}", arr.len()),
+                                )));
+                            }
+                            arr[idx as usize] = val;
+                        }
+                        Value::Null | Value::Int(0) => {
+                            let msg = format!(
+                                "Cannot store to array because \"{}\" is null",
+                                self.npe_local_name(frame, b)
+                            );
+                            return Err(Fault::Exc(throwable_with(
+                                "Ljava/lang/NullPointerException;",
+                                &msg,
+                            )));
+                        }
+                        _ => return Err("aput on non-object".into()),
+                    }
+                }
+                frame.pc += 2;
+            }
+            0x52..=0x5f => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let b = ((w0 >> 12) & 0xf) as usize;
+                let fid = unit!(1);
+                let (decl_class, fname, ftype) = {
+                    let dex = &self.dexs[frame.dex_idx];
+                    (dex.field_class(fid), dex.field_name(fid), dex.field_type(fid))
+                };
+                let (_owner, key) = self.resolve_instance_field(&decl_class, &fname, &ftype);
+                let is_put = op >= 0x59;
+                if is_put {
+                    let val = frame.regs[a].clone();
+                    match &frame.regs[b] {
+                        Value::Object(o) => {
+                            o.borrow_mut().fields.insert(key, val);
+                        }
+                        Value::Null | Value::Int(0) => {
+                            let msg = format!(
+                                "Cannot assign field \"{fname}\" because \"{}\" is null",
+                                self.npe_local_name(frame, b)
+                            );
+                            return Err(Fault::Exc(throwable_with(
+                                "Ljava/lang/NullPointerException;",
+                                &msg,
+                            )));
+                        }
+                        _ => return Err("iput on non-object".into()),
+                    }
+                } else {
+                    let v = match &frame.regs[b] {
+                        Value::Object(o) => o.borrow().fields.get(&key).cloned(),
+                        Value::Null | Value::Int(0) => {
+                            let msg = format!(
+                                "Cannot read field \"{fname}\" because \"{}\" is null",
+                                self.npe_local_name(frame, b)
+                            );
+                            return Err(Fault::Exc(throwable_with(
+                                "Ljava/lang/NullPointerException;",
+                                &msg,
+                            )));
+                        }
+                        _ => return Err("iget on non-object".into()),
+                    };
+                    frame.regs[a] = v.unwrap_or_else(|| default_for_type(&ftype));
+                }
+                frame.pc += 2;
+            }
+            0x60..=0x6d => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let fid = unit!(1);
+                let (decl_class, fname, ftype) = {
+                    let dex = &self.dexs[frame.dex_idx];
+                    (dex.field_class(fid), dex.field_name(fid), dex.field_type(fid))
+                };
+                let (owner, key) = self.resolve_static_field(&decl_class, &fname, &ftype);
+                self.init_class(&owner)?;
+                let is_put = op >= 0x67;
+                if is_put {
+                    self.statics.insert(key, frame.regs[a].clone());
+                } else if key == "Ljava/lang/System;->out:Ljava/io/PrintStream;"
+                    || key == "Ljava/lang/System;->err:Ljava/io/PrintStream;"
+                {
+                    frame.regs[a] = alloc_obj(Object {
+                        class: "Ljava/io/PrintStream;".into(),
+                        native: Some(Native::PrintStream),
+                        ..Default::default()
+                    });
+                } else if let Some(v) = crate::natives_java::static_field(&key) {
+                    frame.regs[a] = v;
+                } else {
+                    frame.regs[a] = self
+                        .statics
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| default_for_type(&ftype));
+                }
+                frame.pc += 2;
+            }
+            0x7b..=0x80 => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let b = ((w0 >> 12) & 0xf) as usize;
+                let v = frame.regs[b].clone();
+                frame.regs[a] = match op {
+                    0x7b => Value::Int(v.as_int()?.wrapping_neg()),
+                    0x7c => Value::Int(!v.as_int()?),
+                    0x7d => Value::Long(v.as_i64()?.wrapping_neg()),
+                    0x7e => Value::Long(!v.as_i64()?),
+                    0x7f => Value::Float(-as_f32(&v)?),
+                    _ => Value::Double(-as_f64(&v)?),
+                };
+                frame.pc += 1;
+            }
+            0x81..=0x8f => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let b = ((w0 >> 12) & 0xf) as usize;
+                let v = frame.regs[b].clone();
+                frame.regs[a] = match op {
+                    0x81 => Value::Long(v.as_i64()?),
+                    0x82 => Value::Float(v.as_int()? as f32),
+                    0x83 => Value::Double(v.as_int()? as f64),
+                    0x84 => Value::Int(v.as_i64()? as i32),
+                    0x85 => Value::Float(v.as_i64()? as f32),
+                    0x86 => Value::Double(v.as_i64()? as f64),
+                    0x87 => Value::Int(as_f32(&v)? as i32),
+                    0x88 => Value::Long(as_f32(&v)? as i64),
+                    0x89 => Value::Double(as_f32(&v)? as f64),
+                    0x8a => Value::Int(as_f64(&v)? as i32),
+                    0x8b => Value::Long(as_f64(&v)? as i64),
+                    0x8c => Value::Float(as_f64(&v)? as f32),
+                    0x8d => Value::Int(v.as_int()? as i8 as i32),
+                    0x8e => Value::Int(v.as_int()? as u16 as i32),
+                    0x8f => Value::Int(v.as_int()? as i16 as i32),
+                    _ => unreachable!(),
+                };
+                frame.pc += 1;
+            }
+            0x90..=0xaf => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let b = (unit!(1) & 0xff) as usize;
+                let c = ((unit!(1) >> 8) & 0xff) as usize;
+                frame.regs[a] = typed_binop(op, &frame.regs[b], &frame.regs[c])?;
+                frame.pc += 2;
+            }
+            0xb0..=0xcf => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let b = ((w0 >> 12) & 0xf) as usize;
+                frame.regs[a] = typed_binop(op, &frame.regs[a], &frame.regs[b])?;
+                frame.pc += 1;
+            }
+            0xd0..=0xd7 => {
+                let a = ((w0 >> 8) & 0xf) as usize;
+                let b = ((w0 >> 12) & 0xf) as usize;
+                let lit = unit!(1) as i16 as i32;
+                let x = frame.regs[b].as_int()?;
+                let kind = op - 0xd0;
+                if kind == 1 {
+                    frame.regs[a] = Value::Int(lit.wrapping_sub(x));
+                } else {
+                    let opidx = match kind {
+                        0 => 0,
+                        2 => 2,
+                        3 => 3,
+                        4 => 4,
+                        5 => 5,
+                        6 => 6,
+                        _ => 7,
+                    };
+                    frame.regs[a] = int_binop(opidx, x, lit)?;
+                }
+                frame.pc += 2;
+            }
+            0xd8..=0xe2 => {
+                let a = ((w0 >> 8) & 0xff) as usize;
+                let b = (unit!(1) & 0xff) as usize;
+                let lit = ((unit!(1) >> 8) & 0xff) as u8 as i8 as i32;
+                let x = frame.regs[b].as_int()?;
+                let kind = op - 0xd8;
+                if kind == 1 {
+                    frame.regs[a] = Value::Int(lit.wrapping_sub(x));
+                } else {
+                    let opidx = match kind {
+                        0 => 0,
+                        2 => 2,
+                        3 => 3,
+                        4 => 4,
+                        5 => 5,
+                        6 => 6,
+                        7 => 7,
+                        8 => 8,
+                        9 => 9,
+                        _ => 10,
+                    };
+                    frame.regs[a] = int_binop(opidx, x, lit)?;
+                }
+                frame.pc += 2;
+            }
+            _ => {
+                return Err(format!(
+                    "{method_key}: unimplemented opcode 0x{op:02x} at pc {}",
+                    frame.pc
+                )
+                .into())
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_invoke(
+        &mut self,
+        th: &mut ThreadState,
+        outcome: InvokeOutcome,
+        argv: &[Value],
+        _tid: usize,
+    ) -> VRes<Step> {
+        match outcome {
+            InvokeOutcome::Done(val) => {
+                let f = th.frames.last_mut().unwrap();
+                f.last_result = val;
+                f.pc += 3;
+                Ok(Step::Next)
+            }
+            InvokeOutcome::Call(dex_idx, midx, codeoff) => {
+                self.push_call_frame(th, dex_idx, midx, codeoff, argv)?;
+                Ok(Step::Next)
+            }
+            InvokeOutcome::CallArgs(dex_idx, midx, codeoff, call_args) => {
+                self.push_call_frame(th, dex_idx, midx, codeoff, &call_args)?;
+                Ok(Step::Next)
+            }
+            InvokeOutcome::YieldAdvance => {
+                th.frames.last_mut().unwrap().pc += 3;
+                Ok(Step::Yield)
+            }
+            InvokeOutcome::YieldSame => Ok(Step::Yield),
+        }
+    }
+
+    fn raw_call_site(&self, dex_idx: usize, idx: u32) -> Option<RawCallSite> {
+        let dex = &self.dexs[dex_idx];
+        let data = &dex.data;
+        let (size, off) = dex_map_entry(data, 0x0007)?;
+        if idx >= size {
+            return None;
+        }
+        let o = off as usize + 4 * idx as usize;
+        if o + 4 > data.len() {
+            return None;
+        }
+        let site_off =
+            u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as usize;
+        let (n, mut p) = raw_uleb(data, site_off);
+        let mut vals = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let (v, q) = raw_encoded_value(dex, p);
+            p = q;
+            vals.push(v);
+        }
+        let mut it = vals.into_iter();
+        let handle_idx = match it.next() {
+            Some(RawArg::MethodHandle(i)) => i,
+            _ => return None,
+        };
+        let handle = dex.method_handle(handle_idx)?;
+        let name = match it.next() {
+            Some(RawArg::String(s)) => s,
+            _ => String::new(),
+        };
+        let proto = match it.next() {
+            Some(RawArg::MethodType(s)) => s,
+            _ => String::new(),
+        };
+        Some(RawCallSite {
+            handle,
+            name,
+            proto,
+            extra: it.collect(),
+        })
+    }
+
+    fn invoke_custom(
+        &mut self,
+        caller_dex: usize,
+        cs_idx: u32,
+        args: &[Value],
+    ) -> VRes<Option<Value>> {
+        let site = self
+            .raw_call_site(caller_dex, cs_idx)
+            .ok_or_else(|| format!("bad call site {cs_idx}"))?;
+        let handle_key = self.dexs[caller_dex].method_key(site.handle.method_idx);
+        if handle_key.starts_with("Ljava/lang/invoke/StringConcatFactory;->makeConcat") {
+            let mut out = String::new();
+            let params = proto_params(&site.proto);
+            if handle_key.contains("makeConcatWithConstants") {
+                let recipe = match site.extra.first() {
+                    Some(RawArg::String(s)) => s.clone(),
+                    _ => String::new(),
+                };
+                let mut arg_i = 0usize;
+                let mut const_i = 1usize;
+                for ch in recipe.chars() {
+                    if ch == '\u{1}' {
+                        if let Some(v) = args.get(arg_i) {
+                            let desc = params
+                                .get(arg_i)
+                                .map(String::as_str)
+                                .unwrap_or("Ljava/lang/Object;");
+                            out.push_str(&self.concat_arg_text(v, desc));
+                        }
+                        arg_i += 1;
+                    } else if ch == '\u{2}' {
+                        if let Some(ev) = site.extra.get(const_i) {
+                            let v = match ev {
+                                RawArg::String(s) => string_value(s.clone()),
+                                RawArg::Int(i) => Value::Int(*i as i32),
+                                _ => Value::Null,
+                            };
+                            out.push_str(&self.object_to_string(&v));
+                        }
+                        const_i += 1;
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            } else {
+                for (i, v) in args.iter().enumerate() {
+                    let desc = params
+                        .get(i)
+                        .map(String::as_str)
+                        .unwrap_or("Ljava/lang/Object;");
+                    out.push_str(&self.concat_arg_text(v, desc));
+                }
+            }
+            return Ok(Some(string_value(out)));
+        }
+        if handle_key.starts_with("Ljava/lang/invoke/LambdaMetafactory;->metafactory")
+            || handle_key.starts_with("Ljava/lang/invoke/LambdaMetafactory;->altMetafactory")
+        {
+            let (sam_proto, impl_handle) = match (site.extra.first(), site.extra.get(1)) {
+                (Some(RawArg::MethodType(sam)), Some(RawArg::MethodHandle(h))) => {
+                    let mh = self.dexs[caller_dex]
+                        .method_handle(*h)
+                        .ok_or_else(|| format!("bad lambda impl handle {h}"))?;
+                    (sam.clone(), mh)
+                }
+                _ => return Err(format!("bad LambdaMetafactory arguments: {handle_key}").into()),
+            };
+            let func_class = match site.proto.rsplit_once(')') {
+                Some((_, r)) if !r.is_empty() => r.to_string(),
+                _ => return Err("bad lambda invoked type".into()),
+            };
+            let obj = alloc_obj(Object {
+                class: func_class.clone(),
+                lambda: Some(LambdaState {
+                    dex_idx: caller_dex,
+                    impl_method_idx: impl_handle.method_idx,
+                    impl_kind: impl_handle.kind,
+                    captured: args.to_vec(),
+                    sam_name: site.name.clone(),
+                    sam_proto,
+                    func_class,
+                }),
+                ..Default::default()
+            });
+            return Ok(Some(obj));
+        }
+        Err(format!("unimplemented invoke-custom bootstrap: {handle_key}").into())
+    }
+
+    fn invoke_lambda(&mut self, lam: &LambdaState, args: &[Value]) -> VRes<InvokeOutcome> {
+        let call_args = if args.is_empty() { &args[..] } else { &args[1..] };
+        let mut full: Vec<Value> = Vec::with_capacity(lam.captured.len() + call_args.len());
+        full.extend_from_slice(&lam.captured);
+        full.extend_from_slice(call_args);
+        let (mclass, mname, mproto) = {
+            let dex = &self.dexs[lam.dex_idx];
+            (
+                dex.method_class(lam.impl_method_idx),
+                dex.method_name(lam.impl_method_idx),
+                dex.method_proto(lam.impl_method_idx),
+            )
+        };
+        let key = format!("{mclass}->{mname}{mproto}");
+        match lam.impl_kind {
+            0x04 | 0x07 => {
+                self.init_class(&mclass)?;
+                if let Some((cdi, tmid, code_off, _)) =
+                    self.resolve_method(&mclass, &mname, &mproto)
+                {
+                    return Ok(InvokeOutcome::CallArgs(cdi, tmid, code_off, full));
+                }
+                if let Some(r) = self.try_native(&key, &full)? {
+                    return Ok(InvokeOutcome::Done(r));
+                }
+            }
+            0x05 | 0x08 => {
+                let search = if lam.impl_kind == 0x08 {
+                    mclass.clone()
+                } else {
+                    match full.first() {
+                        Some(Value::Object(o)) => o.borrow().class.clone(),
+                        _ => {
+                            return Err(Fault::Exc(throwable("Ljava/lang/NullPointerException;")));
+                        }
+                    }
+                };
+                if let Some((cdi, tmid, code_off, declaring)) =
+                    self.resolve_method(&search, &mname, &mproto)
+                {
+                    if declaring != mclass {
+                        self.init_class(&declaring)?;
+                    }
+                    return Ok(InvokeOutcome::CallArgs(cdi, tmid, code_off, full));
+                }
+                if let Some(Value::Object(o)) = full.first() {
+                    let rc = o.borrow().class.clone();
+                    let mut cur = Some(rc);
+                    while let Some(c) = cur {
+                        let k = format!("{c}->{mname}{mproto}");
+                        if let Some(r) = self.try_native(&k, &full)? {
+                            return Ok(InvokeOutcome::Done(r));
+                        }
+                        cur = self.super_of(&c);
+                    }
+                }
+                if let Some(r) = self.try_native(&key, &full)? {
+                    return Ok(InvokeOutcome::Done(r));
+                }
+            }
+            0x06 => {
+                self.init_class(&mclass)?;
+                let obj = alloc_obj(Object {
+                    class: mclass.clone(),
+                    ..Default::default()
+                });
+                full.insert(0, obj.clone());
+                let ctor_key = format!("{mclass}-><init>{mproto}");
+                if let Some((cdi, tmid, code_off, _)) =
+                    self.resolve_method(&mclass, "<init>", &mproto)
+                {
+                    let mut th = ThreadState::new("ctor");
+                    self.push_call_frame(&mut th, cdi, tmid, code_off, &full)?;
+                    self.run_thread_to_completion(&mut th, usize::MAX)?;
+                } else if self.try_native(&ctor_key, &full)?.is_none() {
+                    return Err(format!("unresolved constructor ref: {ctor_key}").into());
+                }
+                return Ok(InvokeOutcome::Done(Some(obj)));
+            }
+            k => return Err(format!("unsupported lambda impl handle kind {k} for {key}").into()),
+        }
+        Err(format!("unresolved lambda target: {key}").into())
+    }
+
+    fn invoke_dispatch(
+        &mut self,
+        th: &mut ThreadState,
+        tid: usize,
+        caller_dex: usize,
+        mid: u32,
+        kind: u8,
+        args: &[Value],
+    ) -> VRes<InvokeOutcome> {
+        let decl_class = self.dexs[caller_dex].method_class(mid);
+        let name = self.dexs[caller_dex].method_name(mid);
+        let proto = self.dexs[caller_dex].method_proto(mid);
+        let decl_key = format!("{decl_class}->{name}{proto}");
+        let is_static = kind == 3;
+
+        if !is_static {
+            if let Some(r) = self.try_services_native(&decl_class, &name, &proto, args)? {
+                return Ok(InvokeOutcome::Done(r));
+            }
+            if let Some(r) = self.try_resources_native(&decl_class, &name, &proto, args)? {
+                return Ok(InvokeOutcome::Done(r));
+            }
+        }
+
+        let receiver_class = if is_static {
+            self.init_class(&decl_class)?;
+            None
+        } else {
+            match args.first() {
+                Some(Value::Object(o)) => Some(o.borrow().class.clone()),
+                Some(Value::Null) | Some(Value::Int(0)) | None => {
+                    let msg = self.npe_invoke_message(th, &decl_class, &name, &proto);
+                    return Err(Fault::Exc(throwable_with(
+                        "Ljava/lang/NullPointerException;",
+                        &msg,
+                    )));
+                }
+                _ => {
+                    if let Some(r) = self.try_native(&decl_key, args)? {
+                        return Ok(InvokeOutcome::Done(r));
+                    }
+                    return Err(format!("receiver is not an object for {decl_key}").into());
+                }
+            }
+        };
+
+        if let Some(outcome) = self.monitor_native(th, tid, &decl_key, args)? {
+            return Ok(outcome);
+        }
+        if let Some(outcome) = self.thread_native(th, tid, &decl_key, args)? {
+            return Ok(outcome);
+        }
+
+        if !is_static {
+            if let Some(Value::Object(o)) = args.first() {
+                let lam = o.borrow().lambda.clone();
+                if let Some(lam) = lam {
+                    if name == lam.sam_name && proto == lam.sam_proto {
+                        return self.invoke_lambda(&lam, args);
+                    }
+                }
+            }
+        }
+
+        if !is_static && name == "inflate" && is_layout_inflate_proto(&proto) {
+            if let Some(rc) = &receiver_class {
+                if self.is_assignable(rc, "Landroid/view/LayoutInflater;") {
+                    let k = format!("Landroid/view/LayoutInflater;->inflate{proto}");
+                    if let Some(r) = self.try_native_android(&k, args)? {
+                        return Ok(InvokeOutcome::Done(r));
+                    }
+                }
+            }
+        }
+
+        let search_class = if kind == 0 || kind == 4 {
+            receiver_class.clone().unwrap_or_else(|| decl_class.clone())
+        } else {
+            decl_class.clone()
+        };
+        if let Some((cdi, tmid, code_off, declaring)) =
+            self.resolve_method(&search_class, &name, &proto)
+        {
+            if declaring != decl_class {
+                self.init_class(&declaring)?;
+            }
+            return Ok(InvokeOutcome::Call(cdi, tmid, code_off));
+        }
+
+        if let Some(rc) = &receiver_class {
+            let mut cur = Some(rc.clone());
+            while let Some(c) = cur {
+                let k = format!("{c}->{name}{proto}");
+                if let Some(r) = self.try_native(&k, args)? {
+                    return Ok(InvokeOutcome::Done(r));
+                }
+                cur = self.super_of(&c);
+            }
+        }
+        if let Some(r) = self.try_native(&decl_key, args)? {
+            return Ok(InvokeOutcome::Done(r));
+        }
+        Err(format!("unresolved method: {decl_key}").into())
+    }
+
+    fn wake_monitor_waiters(&mut self, ptr: usize) {
+        for other in self.threads.iter_mut().flatten() {
+            if other.status == ThreadStatus::WaitingMonitor(ptr) {
+                other.status = ThreadStatus::Runnable;
+            }
+        }
+    }
+
+    fn monitor_native(
+        &mut self,
+        th: &mut ThreadState,
+        tid: usize,
+        key: &str,
+        args: &[Value],
+    ) -> VRes<Option<InvokeOutcome>> {
+        let kind = match key {
+            "Ljava/lang/Object;->wait()V" => 0u8,
+            "Ljava/lang/Object;->wait(J)V" => 1,
+            "Ljava/lang/Object;->wait(JI)V" => 2,
+            "Ljava/lang/Object;->notify()V" => 3,
+            "Ljava/lang/Object;->notifyAll()V" => 4,
+            _ => return Ok(None),
+        };
+        let obj = match args.first() {
+            Some(Value::Object(o)) => o.clone(),
+            _ => return Err(Fault::Exc(throwable("Ljava/lang/NullPointerException;"))),
+        };
+        let ptr = Rc::as_ptr(&obj) as usize;
+        if kind <= 2 {
+            if th.wait_return == Some(ptr) {
+                let free = {
+                    let b = obj.borrow();
+                    b.monitor_owner.is_none() || b.monitor_owner == Some(tid)
+                };
+                if free {
+                    obj.borrow_mut().monitor_owner = Some(tid);
+                    th.wait_return = None;
+                    return Ok(Some(InvokeOutcome::Done(None)));
+                }
+                th.status = ThreadStatus::WaitingMonitor(ptr);
+                return Ok(Some(InvokeOutcome::YieldSame));
+            }
+            if obj.borrow().monitor_owner != Some(tid) {
+                return Err(Fault::Exc(throwable(
+                    "Ljava/lang/IllegalMonitorStateException;",
+                )));
+            }
+            let ticks = match kind {
+                1 | 2 => {
+                    let ms = args.get(1).map(|v| v.as_i64()).transpose()?.unwrap_or(0);
+                    let ns = if kind == 2 {
+                        args.get(2).map(|v| v.as_int()).transpose()?.unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if ms > 0 || ns > 0 {
+                        let total = ms.max(0) as u64 + if ns > 0 { 1 } else { 0 };
+                        Some(total / 10 + 1)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            obj.borrow_mut().monitor_owner = None;
+            self.wake_monitor_waiters(ptr);
+            th.status = ThreadStatus::WaitingObject(ptr, ticks);
+            return Ok(Some(InvokeOutcome::YieldSame));
+        }
+        if obj.borrow().monitor_owner != Some(tid) {
+            return Err(Fault::Exc(throwable(
+                "Ljava/lang/IllegalMonitorStateException;",
+            )));
+        }
+        for other in self.threads.iter_mut().flatten() {
+            if matches!(other.status, ThreadStatus::WaitingObject(p, _) if p == ptr) {
+                other.wait_return = Some(ptr);
+                other.status = ThreadStatus::WaitingMonitor(ptr);
+                if kind == 3 {
+                    break;
+                }
+            }
+        }
+        Ok(Some(InvokeOutcome::Done(None)))
+    }
+
+    fn frame_elements(&self, th: &ThreadState) -> Vec<Value> {
+        th.frames
+            .iter()
+            .rev()
+            .map(|f| stack_trace_element_from_key(&f.method_key))
+            .collect()
+    }
+
+    fn capture_trace(&self, th: &ThreadState, exc: &Value) {
+        let Value::Object(o) = exc else {
+            return;
+        };
+        if o.borrow().fields.contains_key("stackTrace") {
+            return;
+        }
+        let arr = alloc_obj(Object {
+            class: "[Ljava/lang/StackTraceElement;".into(),
+            array: Some(self.frame_elements(th)),
+            ..Default::default()
+        });
+        o.borrow_mut().fields.insert("stackTrace".into(), arr);
+    }
+
+    fn atomic_stack_trace(&self, th: &ThreadState) -> Value {
+        alloc_obj(Object {
+            class: "[Ljava/lang/StackTraceElement;".into(),
+            array: Some(self.frame_elements(th)),
+            ..Default::default()
+        })
+    }
+
+    fn throwable_header(&self, v: &Value) -> String {
+        match v {
+            Value::Object(o) => {
+                let ob = o.borrow();
+                let cls = descriptor_to_canonical(&ob.class);
+                let msg = ob
+                    .fields
+                    .get("detailMessage")
+                    .map(|m| self.value_to_string(m))
+                    .unwrap_or_default();
+                if msg.is_empty() {
+                    cls
+                } else {
+                    format!("{cls}: {msg}")
+                }
+            }
+            _ => self.value_to_string(v),
+        }
+    }
+
+    fn stack_trace_element_text(&self, v: &Value) -> String {
+        let Value::Object(o) = v else {
+            return self.value_to_string(v);
+        };
+        let ob = o.borrow();
+        let cls = ob
+            .fields
+            .get("className")
+            .map(|x| self.value_to_string(x))
+            .unwrap_or_else(|| "<unknown>".into());
+        let method = ob
+            .fields
+            .get("methodName")
+            .map(|x| self.value_to_string(x))
+            .unwrap_or_else(|| "<unknown>".into());
+        let file = ob.fields.get("fileName").cloned().unwrap_or(Value::Null);
+        let line = match ob.fields.get("lineNumber") {
+            Some(Value::Int(i)) => *i,
+            _ => -1,
+        };
+        let location = if matches!(file, Value::Null) {
+            "Unknown Source".to_string()
+        } else {
+            let f = self.value_to_string(&file);
+            if line >= 0 {
+                format!("{f}:{line}")
+            } else {
+                f
+            }
+        };
+        format!("{cls}.{method}({location})")
+    }
+
+    fn exception_trace_text(&self, exc: Option<&Value>) -> String {
+        let mut text = String::new();
+        let mut cur = exc.cloned();
+        let mut depth = 0;
+        let mut seen = Vec::new();
+        while let Some(v) = cur {
+            if depth > 0 {
+                text.push_str("Caused by: ");
+            }
+            text.push_str(&self.throwable_header(&v));
+            text.push('\n');
+            let Value::Object(o) = &v else {
+                break;
+            };
+            let ptr = Rc::as_ptr(o) as usize;
+            if seen.contains(&ptr) {
+                break;
+            }
+            seen.push(ptr);
+            let (frames, cause) = {
+                let ob = o.borrow();
+                let frames = match ob.fields.get("stackTrace") {
+                    Some(Value::Object(arr)) => arr.borrow().array.clone().unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let cause = ob
+                    .fields
+                    .get("cause")
+                    .cloned()
+                    .filter(|c| !matches!(c, Value::Null));
+                (frames, cause)
+            };
+            for item in &frames {
+                text.push_str("\tat ");
+                text.push_str(&self.stack_trace_element_text(item));
+                text.push('\n');
+            }
+            cur = cause;
+            depth += 1;
+            if depth > 8 {
+                break;
+            }
+        }
+        text
+    }
+
+    fn thread_native(
+        &mut self,
+        th: &mut ThreadState,
+        tid: usize,
+        key: &str,
+        args: &[Value],
+    ) -> VRes<Option<InvokeOutcome>> {
+        if !key.starts_with("Ljava/lang/Thread;->") {
+            return Ok(None);
+        }
+        match key {
+            "Ljava/lang/Thread;->getStackTrace()[Ljava/lang/StackTraceElement;" => {
+                let arr = self.atomic_stack_trace(th);
+                return Ok(Some(InvokeOutcome::Done(Some(arr))));
+            }
+            "Ljava/lang/Thread;-><init>()V" => return Ok(Some(InvokeOutcome::Done(None))),
+            "Ljava/lang/Thread;-><init>(Ljava/lang/Runnable;)V" => {
+                if let (Some(Value::Object(o)), Some(target)) = (args.first(), args.get(1)) {
+                    o.borrow_mut().fields.insert("target".into(), target.clone());
+                }
+                return Ok(Some(InvokeOutcome::Done(None)));
+            }
+            "Ljava/lang/Thread;-><init>(Ljava/lang/String;)V" => {
+                if let (Some(Value::Object(o)), Some(name)) = (args.first(), args.get(1)) {
+                    let v = string_value(self.value_to_string(name));
+                    o.borrow_mut().fields.insert("name".into(), v);
+                }
+                return Ok(Some(InvokeOutcome::Done(None)));
+            }
+            "Ljava/lang/Thread;->start()V" => {
+                let obj = args.first().cloned().unwrap_or(Value::Null);
+                let rc = match &obj {
+                    Value::Object(o) => o.clone(),
+                    _ => return Err("Thread.start on non-object".into()),
+                };
+                let cls = rc.borrow().class.clone();
+                let new_tid = self.threads.len();
+                let mut new_th = ThreadState::new(&format!("Thread-{new_tid}"));
+                if let Some((rdi, rmid, rcode, _)) = self.resolve_method(&cls, "run", "()V") {
+                    self.push_call_frame(&mut new_th, rdi, rmid, rcode, &[obj.clone()])?;
+                } else if let Some(target) = rc.borrow().fields.get("target").cloned() {
+                    if let Value::Object(tob) = &target {
+                        let tcls = tob.borrow().class.clone();
+                        if let Some((rdi, rmid, rcode, _)) =
+                            self.resolve_method(&tcls, "run", "()V")
+                        {
+                            self.push_call_frame(&mut new_th, rdi, rmid, rcode, &[target.clone()])?;
+                        }
+                    }
+                }
+                new_th.thread_obj = Some(obj.clone());
+                self.threads.push(Some(new_th));
+                self.thread_objects
+                    .insert(Rc::as_ptr(&rc) as usize, new_tid);
+                return Ok(Some(InvokeOutcome::Done(None)));
+            }
+            "Ljava/lang/Thread;->join()V" | "Ljava/lang/Thread;->join(J)V" => {
+                let ptr = match args.first() {
+                    Some(Value::Object(o)) => Rc::as_ptr(o) as usize,
+                    _ => return Ok(Some(InvokeOutcome::Done(None))),
+                };
+                if let Some(&target) = self.thread_objects.get(&ptr) {
+                    if target != tid {
+                        let alive = self
+                            .threads
+                            .get(target)
+                            .and_then(|x| x.as_ref())
+                            .map(|t| t.status != ThreadStatus::Dead && !t.frames.is_empty())
+                            .unwrap_or(false);
+                        if alive {
+                            th.status = ThreadStatus::Joining(target);
+                            return Ok(Some(InvokeOutcome::YieldSame));
+                        }
+                    }
+                }
+                return Ok(Some(InvokeOutcome::Done(None)));
+            }
+            "Ljava/lang/Thread;->yield()V" => {
+                return Ok(Some(InvokeOutcome::YieldAdvance));
+            }
+            "Ljava/lang/Thread;->sleep(J)V" | "Ljava/lang/Thread;->sleep(JI)V" => {
+                let ms = args.first().map(|v| v.as_i64()).transpose()?.unwrap_or(0);
+                let ticks = (ms / 10).max(0) as u64 + 1;
+                th.status = ThreadStatus::Sleeping(ticks);
+                return Ok(Some(InvokeOutcome::YieldAdvance));
+            }
+            "Ljava/lang/Thread;->currentThread()Ljava/lang/Thread;" => {
+                if th.thread_obj.is_none() {
+                    let obj = alloc_obj(Object {
+                        class: "Ljava/lang/Thread;".into(),
+                        ..Default::default()
+                    });
+                    if let Value::Object(o) = &obj {
+                        let name = string_value(th.name.clone());
+                        o.borrow_mut().fields.insert("name".into(), name);
+                    }
+                    th.thread_obj = Some(obj);
+                }
+                return Ok(Some(InvokeOutcome::Done(th.thread_obj.clone())));
+            }
+            "Ljava/lang/Thread;->getName()Ljava/lang/String;" => {
+                let name = match args.first() {
+                    Some(Value::Object(o)) => o
+                        .borrow()
+                        .fields
+                        .get("name")
+                        .cloned()
+                        .map(|v| string_value(self.value_to_string(&v))),
+                    _ => None,
+                };
+                let v = name.unwrap_or_else(|| string_value(th.name.clone()));
+                return Ok(Some(InvokeOutcome::Done(Some(v))));
+            }
+            "Ljava/lang/Thread;->setName(Ljava/lang/String;)V" => {
+                if let (Some(Value::Object(o)), Some(name)) = (args.first(), args.get(1)) {
+                    let v = string_value(self.value_to_string(name));
+                    o.borrow_mut().fields.insert("name".into(), v);
+                }
+                return Ok(Some(InvokeOutcome::Done(None)));
+            }
+            "Ljava/lang/Thread;->isAlive()Z" => {
+                let alive = match args.first() {
+                    Some(Value::Object(o)) => self
+                        .thread_objects
+                        .get(&(Rc::as_ptr(o) as usize))
+                        .and_then(|&t| self.threads.get(t))
+                        .and_then(|x| x.as_ref())
+                        .map(|th| th.status != ThreadStatus::Dead && !th.frames.is_empty())
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                return Ok(Some(InvokeOutcome::Done(Some(Value::Int(alive as i32)))));
+            }
+            "Ljava/lang/Thread;->interrupted()Z" => {
+                return Ok(Some(InvokeOutcome::Done(Some(Value::Int(0)))));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn none_if_unhandled(&self, handled: bool) -> VRes<Option<Option<Value>>> {
+        Ok(if handled { Some(None) } else { None })
+    }
+
+    fn try_native(&mut self, key: &str, args: &[Value]) -> VRes<Option<Option<Value>>> {
+        match key {
+            "Ljava/lang/Object;-><init>()V" => return self.none_if_unhandled(true),
+            "Ljava/lang/Throwable;-><init>(Ljava/lang/String;)V"
+            | "Ljava/lang/Exception;-><init>(Ljava/lang/String;)V"
+            | "Ljava/lang/RuntimeException;-><init>(Ljava/lang/String;)V"
+            | "Ljava/lang/IllegalArgumentException;-><init>(Ljava/lang/String;)V"
+            | "Ljava/lang/IllegalStateException;-><init>(Ljava/lang/String;)V" => {
+                if let (Some(Value::Object(o)), Some(msg)) = (args.first(), args.get(1)) {
+                    let v = string_value(self.value_to_string(msg));
+                    o.borrow_mut().fields.insert("detailMessage".into(), v);
+                }
+                return self.none_if_unhandled(true);
+            }
+            "Ljava/lang/Throwable;-><init>()V"
+            | "Ljava/lang/Exception;-><init>()V"
+            | "Ljava/lang/RuntimeException;-><init>()V"
+            | "Ljava/lang/IllegalArgumentException;-><init>()V"
+            | "Ljava/lang/IllegalStateException;-><init>()V" => {
+                return self.none_if_unhandled(true);
+            }
+            "Ljava/lang/Throwable;->getMessage()Ljava/lang/String;" => {
+                if let Some(Value::Object(o)) = args.first() {
+                    let v = o
+                        .borrow()
+                        .fields
+                        .get("detailMessage")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    return Ok(Some(Some(v)));
+                }
+                return Ok(Some(Some(Value::Null)));
+            }
+            "Ljava/lang/Throwable;-><init>(Ljava/lang/String;Ljava/lang/Throwable;)V"
+            | "Ljava/lang/Exception;-><init>(Ljava/lang/String;Ljava/lang/Throwable;)V"
+            | "Ljava/lang/RuntimeException;-><init>(Ljava/lang/String;Ljava/lang/Throwable;)V" => {
+                if let Some(Value::Object(o)) = args.first() {
+                    let mut ob = o.borrow_mut();
+                    if let Some(msg) = args.get(1) {
+                        if !matches!(msg, Value::Null) {
+                            let v = string_value(self.value_to_string(msg));
+                            ob.fields.insert("detailMessage".into(), v);
+                        }
+                    }
+                    if let Some(cause) = args.get(2) {
+                        if !matches!(cause, Value::Null) {
+                            ob.fields.insert("cause".into(), cause.clone());
+                        }
+                    }
+                }
+                return self.none_if_unhandled(true);
+            }
+            "Ljava/lang/Throwable;-><init>(Ljava/lang/Throwable;)V"
+            | "Ljava/lang/Exception;-><init>(Ljava/lang/Throwable;)V"
+            | "Ljava/lang/RuntimeException;-><init>(Ljava/lang/Throwable;)V" => {
+                if let Some(Value::Object(o)) = args.first() {
+                    let mut ob = o.borrow_mut();
+                    if let Some(cause) = args.get(1) {
+                        if !matches!(cause, Value::Null) {
+                            let text = self.value_to_string(cause);
+                            ob.fields
+                                .insert("detailMessage".into(), string_value(text));
+                            ob.fields.insert("cause".into(), cause.clone());
+                        }
+                    }
+                }
+                return self.none_if_unhandled(true);
+            }
+            "Ljava/lang/Throwable;->getStackTrace()[Ljava/lang/StackTraceElement;" => {
+                let items = match args.first() {
+                    Some(Value::Object(o)) => match o.borrow().fields.get("stackTrace") {
+                        Some(Value::Object(arr)) => {
+                            arr.borrow().array.clone().unwrap_or_default()
+                        }
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                return Ok(Some(Some(alloc_obj(Object {
+                    class: "[Ljava/lang/StackTraceElement;".into(),
+                    array: Some(items),
+                    ..Default::default()
+                }))));
+            }
+            "Ljava/lang/Throwable;->getSuppressed()[Ljava/lang/Throwable;" => {
+                return Ok(Some(Some(alloc_obj(Object {
+                    class: "[Ljava/lang/Throwable;".into(),
+                    array: Some(Vec::new()),
+                    ..Default::default()
+                }))));
+            }
+            "Ljava/lang/Throwable;->getCause()Ljava/lang/Throwable;" => {
+                if let Some(Value::Object(o)) = args.first() {
+                    let cause = o.borrow().fields.get("cause").cloned().unwrap_or(Value::Null);
+                    return Ok(Some(Some(cause)));
+                }
+                return Ok(Some(Some(Value::Null)));
+            }
+            "Ljava/lang/Throwable;->initCause(Ljava/lang/Throwable;)Ljava/lang/Throwable;" => {
+                if let (Some(Value::Object(o)), Some(cause)) = (args.first(), args.get(1)) {
+                    if !matches!(cause, Value::Null) {
+                        o.borrow_mut().fields.insert("cause".into(), cause.clone());
+                    }
+                }
+                return Ok(Some(Some(args.first().cloned().unwrap_or(Value::Null))));
+            }
+            "Ljava/lang/Throwable;->printStackTrace()V"
+            | "Ljava/lang/Throwable;->printStackTrace(Ljava/io/PrintStream;)V" => {
+                let text = self.exception_trace_text(args.first());
+                write!(self.out, "{text}").map_err(|e| e.to_string())?;
+                return self.none_if_unhandled(true);
+            }
+            "Ljava/lang/Throwable;->addSuppressed(Ljava/lang/Throwable;)V" => {
+                return self.none_if_unhandled(true);
+            }
+            "Ljava/lang/Throwable;->setStackTrace([Ljava/lang/StackTraceElement;)V" => {
+                if let (Some(Value::Object(o)), Some(trace)) = (args.first(), args.get(1)) {
+                    o.borrow_mut().fields.insert("stackTrace".into(), trace.clone());
+                }
+                return self.none_if_unhandled(true);
+            }
+            "Ljava/lang/StackTraceElement;-><init>(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V" => {
+                if let Some(Value::Object(o)) = args.first() {
+                    let mut ob = o.borrow_mut();
+                    if let Some(v) = args.get(1) {
+                        ob.fields.insert("className".into(), v.clone());
+                    }
+                    if let Some(v) = args.get(2) {
+                        ob.fields.insert("methodName".into(), v.clone());
+                    }
+                    if let Some(v) = args.get(3) {
+                        ob.fields.insert("fileName".into(), v.clone());
+                    }
+                    if let Some(v) = args.get(4) {
+                        ob.fields.insert("lineNumber".into(), v.clone());
+                    }
+                }
+                return self.none_if_unhandled(true);
+            }
+            "Ljava/lang/StackTraceElement;->getClassName()Ljava/lang/String;"
+            | "Ljava/lang/StackTraceElement;->getMethodName()Ljava/lang/String;"
+            | "Ljava/lang/StackTraceElement;->getFileName()Ljava/lang/String;" => {
+                let field = match key {
+                    "Ljava/lang/StackTraceElement;->getClassName()Ljava/lang/String;" => "className",
+                    "Ljava/lang/StackTraceElement;->getMethodName()Ljava/lang/String;" => "methodName",
+                    _ => "fileName",
+                };
+                let v = match args.first() {
+                    Some(Value::Object(o)) => o
+                        .borrow()
+                        .fields
+                        .get(field)
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                };
+                return Ok(Some(Some(v)));
+            }
+            "Ljava/lang/StackTraceElement;->getLineNumber()I" => {
+                let n = match args.first() {
+                    Some(Value::Object(o)) => match o.borrow().fields.get("lineNumber") {
+                        Some(Value::Int(i)) => *i,
+                        _ => -1,
+                    },
+                    _ => -1,
+                };
+                return Ok(Some(Some(Value::Int(n))));
+            }
+            "Ljava/lang/StackTraceElement;->isNativeMethod()Z" => {
+                return Ok(Some(Some(Value::Int(0))));
+            }
+            "Ljava/lang/StackTraceElement;->toString()Ljava/lang/String;" => {
+                let text = match args.first() {
+                    Some(v) => self.stack_trace_element_text(v),
+                    None => String::new(),
+                };
+                return Ok(Some(Some(string_value(text))));
+            }
+            "Ljava/lang/Throwable;->fillInStackTrace()Ljava/lang/Throwable;" => {
+                return Ok(Some(Some(args.first().cloned().unwrap_or(Value::Null))));
+            }
+            "Ljava/lang/Throwable;->toString()Ljava/lang/String;" => {
+                if let Some(Value::Object(o)) = args.first() {
+                    let ob = o.borrow();
+                    let cls = descriptor_to_canonical(&ob.class);
+                    let msg = ob
+                        .fields
+                        .get("detailMessage")
+                        .map(|v| self.value_to_string(v))
+                        .unwrap_or_default();
+                    let text = if msg.is_empty() {
+                        cls
+                    } else {
+                        format!("{cls}: {msg}")
+                    };
+                    return Ok(Some(Some(string_value(text))));
+                }
+                return Ok(Some(Some(string_value("Throwable".into()))));
+            }
+            "Ljava/lang/Float;->toString()Ljava/lang/String;" => {
+                let f = boxed_f32(args.first());
+                return Ok(Some(Some(string_value(java_float_text_f32(f)))));
+            }
+            "Ljava/lang/Float;->toString(F)Ljava/lang/String;" => {
+                let f = args.first().map(as_f32).transpose()?.unwrap_or(0.0);
+                return Ok(Some(Some(string_value(java_float_text_f32(f)))));
+            }
+            "Ljava/lang/Double;->toString()Ljava/lang/String;" => {
+                let d = boxed_f64(args.first());
+                return Ok(Some(Some(string_value(java_float_text_f64(d)))));
+            }
+            "Ljava/lang/Double;->toString(D)Ljava/lang/String;" => {
+                let d = args.first().map(as_f64).transpose()?.unwrap_or(0.0);
+                return Ok(Some(Some(string_value(java_float_text_f64(d)))));
+            }
+            "Ljava/lang/Object;->toString()Ljava/lang/String;" => {
+                if let Some(Value::Object(o)) = args.first() {
+                    let ob = o.borrow();
+                    if let Some(s) = &ob.string {
+                        return Ok(Some(Some(string_value(s.clone()))));
+                    }
+                    return Ok(Some(Some(string_value(format!(
+                        "{}@{:x}",
+                        class_display_name(&ob.class),
+                        Rc::as_ptr(o) as usize
+                    )))));
+                }
+                return Ok(Some(Some(string_value("null".into()))));
+            }
+            "Ljava/lang/Object;->equals(Ljava/lang/Object;)Z" => {
+                let same = match (args.first(), args.get(1)) {
+                    (Some(Value::Object(a)), Some(Value::Object(b))) => Rc::ptr_eq(a, b),
+                    _ => false,
+                };
+                return Ok(Some(Some(Value::Int(same as i32))));
+            }
+            "Ljava/lang/Object;->hashCode()I" => {
+                let h = match args.first() {
+                    Some(Value::Object(o)) => Rc::as_ptr(o) as usize as i32,
+                    _ => 0,
+                };
+                return Ok(Some(Some(Value::Int(h))));
+            }
+            _ => {}
+        }
+
+        if let Some(r) = self.try_native_class(key, args)? {
+            return Ok(Some(r));
+        }
+        if let Some(r) = self.try_native_string(key, args)? {
+            return Ok(Some(r));
+        }
+        if let Some(r) = self.try_native_string_builder(key, args)? {
+            return Ok(Some(r));
+        }
+        if let Some(r) = self.try_native_printstream(key, args)? {
+            return Ok(Some(r));
+        }
+        if key == "Ljava/lang/System;->currentTimeMillis()J" {
+            return Ok(Some(Some(Value::Long(0))));
+        }
+        if let Some(r) = crate::natives_java::try_native(self, key, args)? {
+            return Ok(Some(r));
+        }
+        if let Some(r) = self.try_native_android(key, args)? {
+            return Ok(Some(r));
+        }
+        if key == "Ljava/lang/System;->arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V" {
+            let is_null = |v: Option<&Value>| match v {
+                Some(Value::Null) | Some(Value::Int(0)) | None => true,
+                _ => false,
+            };
+            if is_null(args.first()) || is_null(args.get(2)) {
+                return Err(Fault::Exc(throwable("Ljava/lang/NullPointerException;")));
+            }
+            let (Some(Value::Object(src)), Some(Value::Object(dst))) =
+                (args.first(), args.get(2))
+            else {
+                return Err(Fault::Exc(throwable("Ljava/lang/ArrayStoreException;")));
+            };
+            let src_pos = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+            let dst_pos = args.get(3).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+            let len = args.get(4).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+            let oob = || Fault::Exc(throwable("Ljava/lang/ArrayIndexOutOfBoundsException;"));
+            if src_pos < 0 || dst_pos < 0 || len < 0 {
+                return Err(oob());
+            }
+            let (sp, dp, n) = (src_pos as usize, dst_pos as usize, len as usize);
+            let vals: Vec<Value> = {
+                let s = src.borrow();
+                let arr = s.array.as_ref().ok_or("arraycopy src not array")?;
+                if n > arr.len().saturating_sub(sp) {
+                    return Err(oob());
+                }
+                arr[sp..sp + n].to_vec()
+            };
+            let mut d = dst.borrow_mut();
+            let arr = d.array.as_mut().ok_or("arraycopy dst not array")?;
+            if n > arr.len().saturating_sub(dp) {
+                return Err(oob());
+            }
+            for (i, v) in vals.into_iter().enumerate() {
+                arr[dp + i] = v;
+            }
+            return self.none_if_unhandled(true);
+        }
+        Ok(None)
+    }
+
+    /// Host-backed Android service stubs (`PackageManager`, `ActivityManager`,
+    /// `WindowManager`/`Display`). They answer from the manifest attached via
+    /// [`Vm::attach_manifest`]; without one they return `Ok(None)` so bare-DEX
+    /// runs keep the bundled Java stub behaviour.
+    fn try_services_native(
+        &mut self,
+        class: &str,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        if self.manifest.is_none() {
+            return Ok(None);
+        }
+        match (name, proto) {
+            (
+                "getPackageInfo",
+                "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+            )
+            | (
+                "getPackageInfo",
+                "(Ljava/lang/String;Landroid/content/pm/PackageManager$PackageInfoFlags;)Landroid/content/pm/PackageInfo;",
+            ) => {
+                if !self.service_receiver_ok(class, args, "Landroid/content/pm/PackageManager;") {
+                    return Ok(None);
+                }
+                let pkg = self.arg_text(args, 1);
+                if pkg != self.manifest_package() {
+                    return Err(self.name_not_found(&pkg));
+                }
+                let info = self.build_package_info()?;
+                Ok(Some(Some(info)))
+            }
+            (
+                "getApplicationInfo",
+                "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;",
+            )
+            | (
+                "getApplicationInfo",
+                "(Ljava/lang/String;Landroid/content/pm/PackageManager$ApplicationInfoFlags;)Landroid/content/pm/ApplicationInfo;",
+            ) => {
+                if !self.service_receiver_ok(class, args, "Landroid/content/pm/PackageManager;") {
+                    return Ok(None);
+                }
+                let pkg = self.arg_text(args, 1);
+                if pkg != self.manifest_package() {
+                    return Err(self.name_not_found(&pkg));
+                }
+                let info = self.build_application_info()?;
+                Ok(Some(Some(info)))
+            }
+            (
+                "getApplicationLabel",
+                "(Landroid/content/pm/ApplicationInfo;)Ljava/lang/CharSequence;",
+            ) => {
+                if !self.service_receiver_ok(class, args, "Landroid/content/pm/PackageManager;") {
+                    return Ok(None);
+                }
+                if !matches!(args.get(1), Some(Value::Object(_))) {
+                    return Err(Fault::Exc(throwable("Ljava/lang/NullPointerException;")));
+                }
+                let label = self.application_label();
+                Ok(Some(Some(self.make_string(label))))
+            }
+            (
+                "getLaunchIntentForPackage",
+                "(Ljava/lang/String;)Landroid/content/Intent;",
+            ) => {
+                if !self.service_receiver_ok(class, args, "Landroid/content/pm/PackageManager;") {
+                    return Ok(None);
+                }
+                let pkg = self.arg_text(args, 1);
+                if pkg != self.manifest_package() {
+                    return Ok(Some(Some(Value::Null)));
+                }
+                let Some(activity) = self
+                    .manifest
+                    .as_ref()
+                    .and_then(|m| m.main_activity.clone())
+                else {
+                    return Ok(Some(Some(Value::Null)));
+                };
+                let intent = self.build_launch_intent(&pkg, &activity)?;
+                Ok(Some(Some(intent)))
+            }
+            ("hasSystemFeature", "(Ljava/lang/String;)Z") => {
+                if !self.service_receiver_ok(class, args, "Landroid/content/pm/PackageManager;") {
+                    return Ok(None);
+                }
+                let feature = self.arg_text(args, 1);
+                let supported = matches!(feature.as_str(), "android.hardware.touchscreen");
+                Ok(Some(Some(Value::Int(if supported { 1 } else { 0 }))))
+            }
+            ("isLowRamDevice", "()Z") => {
+                if !self.service_receiver_ok(class, args, "Landroid/app/ActivityManager;") {
+                    return Ok(None);
+                }
+                Ok(Some(Some(Value::Int(0))))
+            }
+            ("getMemoryInfo", "(Landroid/app/ActivityManager$MemoryInfo;)V") => {
+                if !self.service_receiver_ok(class, args, "Landroid/app/ActivityManager;") {
+                    return Ok(None);
+                }
+                if let Some(info @ Value::Object(_)) = args.get(1) {
+                    let cls = "Landroid/app/ActivityManager$MemoryInfo;";
+                    self.fw_put(info, cls, "totalMem", "J", Value::Long(HOST_TOTAL_MEM));
+                    self.fw_put(info, cls, "availMem", "J", Value::Long(HOST_AVAIL_MEM));
+                    self.fw_put(info, cls, "threshold", "J", Value::Long(HOST_MEM_THRESHOLD));
+                    self.fw_put(info, cls, "lowMemory", "Z", Value::Int(0));
+                }
+                Ok(Some(Some(Value::Null)))
+            }
+            ("getRunningAppProcesses", "()Ljava/util/List;") => {
+                if !self.service_receiver_ok(class, args, "Landroid/app/ActivityManager;") {
+                    return Ok(None);
+                }
+                let pkg = self.make_string(self.manifest_package());
+                let proc = self.new_service_instance(
+                    "Landroid/app/ActivityManager$RunningAppProcessInfo;",
+                    "(Ljava/lang/String;II)V",
+                    &[pkg, Value::Int(1), Value::Int(10068)],
+                )?;
+                let list = self.new_service_instance("Ljava/util/ArrayList;", "()V", &[])?;
+                self.call_method(
+                    "Ljava/util/ArrayList;",
+                    "add",
+                    "(Ljava/lang/Object;)Z",
+                    &[list.clone(), proc],
+                )?;
+                Ok(Some(Some(list)))
+            }
+            ("getDeviceConfigurationInfo", "()Landroid/content/pm/ConfigurationInfo;") => {
+                if !self.service_receiver_ok(class, args, "Landroid/app/ActivityManager;") {
+                    return Ok(None);
+                }
+                let ci = self.new_service_instance(
+                    "Landroid/content/pm/ConfigurationInfo;",
+                    "()V",
+                    &[],
+                )?;
+                let cls = "Landroid/content/pm/ConfigurationInfo;";
+                self.fw_put(&ci, cls, "reqGlEsVersion", "I", Value::Int(0x0003_0002));
+                self.fw_put(&ci, cls, "reqTouchScreen", "I", Value::Int(3));
+                self.fw_put(&ci, cls, "reqKeyboardType", "I", Value::Int(1));
+                self.fw_put(&ci, cls, "reqNavigation", "I", Value::Int(1));
+                self.fw_put(&ci, cls, "reqInputFeatures", "I", Value::Int(0));
+                Ok(Some(Some(ci)))
+            }
+            ("getDefaultDisplay", "()Landroid/view/Display;") => {
+                if !self.service_receiver_ok(class, args, "Landroid/view/WindowManager;") {
+                    return Ok(None);
+                }
+                let display = self.new_service_instance("Landroid/view/Display;", "()V", &[])?;
+                Ok(Some(Some(display)))
+            }
+            ("getMetrics", "(Landroid/util/DisplayMetrics;)V")
+            | ("getRealMetrics", "(Landroid/util/DisplayMetrics;)V") => {
+                if !self.service_receiver_ok(class, args, "Landroid/view/Display;") {
+                    return Ok(None);
+                }
+                if let Some(dm @ Value::Object(_)) = args.get(1) {
+                    let cls = "Landroid/util/DisplayMetrics;";
+                    let density = HOST_DISPLAY_DENSITY_DPI as f32 / 160.0;
+                    self.fw_put(dm, cls, "widthPixels", "I", Value::Int(HOST_DISPLAY_WIDTH));
+                    self.fw_put(dm, cls, "heightPixels", "I", Value::Int(HOST_DISPLAY_HEIGHT));
+                    self.fw_put(dm, cls, "density", "F", Value::Float(density));
+                    self.fw_put(dm, cls, "densityDpi", "I", Value::Int(HOST_DISPLAY_DENSITY_DPI));
+                    self.fw_put(dm, cls, "scaledDensity", "F", Value::Float(density));
+                    self.fw_put(dm, cls, "xdpi", "F", Value::Float(HOST_DISPLAY_DENSITY_DPI as f32));
+                    self.fw_put(dm, cls, "ydpi", "F", Value::Float(HOST_DISPLAY_DENSITY_DPI as f32));
+                }
+                Ok(Some(Some(Value::Null)))
+            }
+            ("getWidth", "()I") => {
+                if !self.service_receiver_ok(class, args, "Landroid/view/Display;") {
+                    return Ok(None);
+                }
+                Ok(Some(Some(Value::Int(HOST_DISPLAY_WIDTH))))
+            }
+            ("getHeight", "()I") => {
+                if !self.service_receiver_ok(class, args, "Landroid/view/Display;") {
+                    return Ok(None);
+                }
+                Ok(Some(Some(Value::Int(HOST_DISPLAY_HEIGHT))))
+            }
+            ("getSize", "(Landroid/graphics/Point;)V")
+            | ("getRealSize", "(Landroid/graphics/Point;)V") => {
+                if !self.service_receiver_ok(class, args, "Landroid/view/Display;") {
+                    return Ok(None);
+                }
+                if let Some(point @ Value::Object(_)) = args.get(1) {
+                    let cls = "Landroid/graphics/Point;";
+                    self.fw_put(point, cls, "x", "I", Value::Int(HOST_DISPLAY_WIDTH));
+                    self.fw_put(point, cls, "y", "I", Value::Int(HOST_DISPLAY_HEIGHT));
+                }
+                Ok(Some(Some(Value::Null)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn manifest_package(&self) -> String {
+        self.manifest
+            .as_ref()
+            .map(|m| m.package.clone())
+            .unwrap_or_default()
+    }
+
+    fn application_label(&self) -> String {
+        match self.manifest.as_ref() {
+            Some(m) => m
+                .application_label
+                .clone()
+                .unwrap_or_else(|| m.package.clone()),
+            None => String::new(),
+        }
+    }
+
+    fn arg_text(&self, args: &[Value], idx: usize) -> String {
+        args.get(idx).map(|v| self.as_text(v)).unwrap_or_default()
+    }
+
+    /// `class` (the method reference's declaring class) and the receiver must
+    /// both be assignable to `target` (the framework service class).
+    fn service_receiver_ok(&self, class: &str, args: &[Value], target: &str) -> bool {
+        if !self.is_assignable(class, target) {
+            return false;
+        }
+        match args.first() {
+            Some(Value::Object(o)) => {
+                let rc = o.borrow().class.clone();
+                self.is_assignable(&rc, target)
+            }
+            _ => false,
+        }
+    }
+
+    /// Write a framework field by its resolved full key
+    /// (`Lclass;->name:type`), so guest `iget`/`iput` bytecode sees it.
+    fn fw_put(&self, obj: &Value, class: &str, name: &str, ftype: &str, v: Value) {
+        let (_, key) = self.resolve_instance_field(class, name, ftype);
+        self.field_set(obj, &key, v);
+    }
+
+    /// Allocate `class` and run its Java constructor so stub field defaults
+    /// and constructor bodies apply before the host overwrites fields.
+    fn new_service_instance(
+        &mut self,
+        class: &str,
+        ctor_proto: &str,
+        args: &[Value],
+    ) -> VRes<Value> {
+        let obj = self.new_object(class)?;
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push(obj.clone());
+        full.extend_from_slice(args);
+        self.call_method(class, "<init>", ctor_proto, &full)?;
+        Ok(obj)
+    }
+
+    fn name_not_found(&self, name: &str) -> Fault {
+        Fault::Exc(throwable_with(
+            "Landroid/content/pm/PackageManager$NameNotFoundException;",
+            name,
+        ))
+    }
+
+    fn build_application_info(&mut self) -> VRes<Value> {
+        let m = self
+            .manifest
+            .clone()
+            .ok_or_else(|| "no manifest attached to the VM".to_string())?;
+        let cls = "Landroid/content/pm/ApplicationInfo;";
+        let pkg = self.make_string(m.package.clone());
+        let app = self.new_service_instance(cls, "(Ljava/lang/String;)V", &[pkg])?;
+        let version_code = m.version_code.unwrap_or(1) as i32;
+        let version_name = m.version_name.clone().unwrap_or_else(|| "1.0".to_string());
+        let min_sdk = m.min_sdk.unwrap_or(1) as i32;
+        let target_sdk = m.target_sdk.or(m.min_sdk).unwrap_or(1) as i32;
+        let pkg_val = self.make_string(m.package.clone());
+        let label_val = self.make_string(self.application_label());
+        let vn_val = self.make_string(version_name);
+        let proc_val = self.make_string(m.package.clone());
+        let dir_val = self.make_string(format!("/data/data/{}", m.package));
+        self.fw_put(&app, cls, "packageName", "Ljava/lang/String;", pkg_val);
+        self.fw_put(&app, cls, "name", "Ljava/lang/String;", self.make_string(m.package.clone()));
+        self.fw_put(&app, cls, "nonLocalizedLabel", "Ljava/lang/CharSequence;", label_val);
+        self.fw_put(&app, cls, "versionCode", "I", Value::Int(version_code));
+        self.fw_put(&app, cls, "versionName", "Ljava/lang/String;", vn_val);
+        self.fw_put(&app, cls, "minSdkVersion", "I", Value::Int(min_sdk));
+        self.fw_put(&app, cls, "targetSdkVersion", "I", Value::Int(target_sdk));
+        self.fw_put(&app, cls, "processName", "Ljava/lang/String;", proc_val);
+        self.fw_put(&app, cls, "dataDir", "Ljava/lang/String;", dir_val);
+        if let Some(path) = self.apk.as_ref().map(|a| a.path.clone()) {
+            let val = self.make_string(path);
+            self.fw_put(&app, cls, "sourceDir", "Ljava/lang/String;", val.clone());
+            self.fw_put(&app, cls, "publicSourceDir", "Ljava/lang/String;", val);
+        }
+        Ok(app)
+    }
+
+    fn build_package_info(&mut self) -> VRes<Value> {
+        let m = self
+            .manifest
+            .clone()
+            .ok_or_else(|| "no manifest attached to the VM".to_string())?;
+        let cls = "Landroid/content/pm/PackageInfo;";
+        let app = self.build_application_info()?;
+        let pkg = self.make_string(m.package.clone());
+        let info = self.new_service_instance(cls, "(Ljava/lang/String;)V", &[pkg])?;
+        let version_code = m.version_code.unwrap_or(1) as i32;
+        let version_name = m.version_name.clone().unwrap_or_else(|| "1.0".to_string());
+        let min_sdk = m.min_sdk.unwrap_or(1) as i32;
+        let target_sdk = m.target_sdk.or(m.min_sdk).unwrap_or(1) as i32;
+        let pkg_val = self.make_string(m.package.clone());
+        let vn_val = self.make_string(version_name);
+        self.fw_put(&info, cls, "packageName", "Ljava/lang/String;", pkg_val);
+        self.fw_put(&info, cls, "versionCode", "I", Value::Int(version_code));
+        self.fw_put(&info, cls, "longVersionCode", "J", Value::Long(version_code as i64));
+        self.fw_put(&info, cls, "versionName", "Ljava/lang/String;", vn_val);
+        self.fw_put(&info, cls, "minSdkVersion", "I", Value::Int(min_sdk));
+        self.fw_put(&info, cls, "targetSdkVersion", "I", Value::Int(target_sdk));
+        self.fw_put(&info, cls, "applicationInfo", "Landroid/content/pm/ApplicationInfo;", app.clone());
+
+        let mut activities = Vec::new();
+        let mut services = Vec::new();
+        let mut receivers = Vec::new();
+        let mut providers = Vec::new();
+        for c in &m.components {
+            let info_cls = match c.kind {
+                ComponentKind::Activity
+                | ComponentKind::ActivityAlias
+                | ComponentKind::Receiver => "Landroid/content/pm/ActivityInfo;",
+                ComponentKind::Service => "Landroid/content/pm/ServiceInfo;",
+                ComponentKind::Provider => "Landroid/content/pm/ProviderInfo;",
+            };
+            let ci = self.new_service_instance(info_cls, "()V", &[])?;
+            self.fw_put(&ci, info_cls, "name", "Ljava/lang/String;", self.make_string(c.name.clone()));
+            self.fw_put(&ci, info_cls, "packageName", "Ljava/lang/String;", self.make_string(m.package.clone()));
+            self.fw_put(&ci, info_cls, "applicationInfo", "Landroid/content/pm/ApplicationInfo;", app.clone());
+            if let Some(exported) = c.exported {
+                self.fw_put(&ci, info_cls, "exported", "Z", Value::Int(if exported { 1 } else { 0 }));
+            }
+            match c.kind {
+                ComponentKind::Activity | ComponentKind::ActivityAlias => activities.push(ci),
+                ComponentKind::Service => services.push(ci),
+                ComponentKind::Receiver => receivers.push(ci),
+                ComponentKind::Provider => providers.push(ci),
+            }
+        }
+        let arrays = [
+            ("activities", "[Landroid/content/pm/ActivityInfo;", activities),
+            ("receivers", "[Landroid/content/pm/ActivityInfo;", receivers),
+            ("services", "[Landroid/content/pm/ServiceInfo;", services),
+            ("providers", "[Landroid/content/pm/ProviderInfo;", providers),
+        ];
+        for (field, arr_cls, items) in arrays {
+            let arr = alloc_obj(Object {
+                class: arr_cls.into(),
+                array: Some(items),
+                ..Default::default()
+            });
+            self.fw_put(&info, cls, field, arr_cls, arr);
+        }
+        Ok(info)
+    }
+
+    fn build_launch_intent(&mut self, package: &str, activity: &str) -> VRes<Value> {
+        let cls = "Landroid/content/Intent;";
+        let intent = self.new_service_instance(cls, "()V", &[])?;
+        let pkg = self.make_string(package.to_string());
+        let act = self.make_string(activity.to_string());
+        self.call_method(
+            cls,
+            "setClassName",
+            "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+            &[intent.clone(), pkg, act],
+        )?;
+        let action = self.make_string("android.intent.action.MAIN".to_string());
+        self.call_method(
+            cls,
+            "setAction",
+            "(Ljava/lang/String;)Landroid/content/Intent;",
+            &[intent.clone(), action],
+        )?;
+        let category = self.make_string("android.intent.category.LAUNCHER".to_string());
+        self.call_method(
+            cls,
+            "addCategory",
+            "(Ljava/lang/String;)Landroid/content/Intent;",
+            &[intent.clone(), category],
+        )?;
+        self.call_method(
+            cls,
+            "setFlags",
+            "(I)Landroid/content/Intent;",
+            &[intent.clone(), Value::Int(0x1000_0000)],
+        )?;
+        Ok(intent)
+    }
+
+    fn try_resources_native(
+        &mut self,
+        class: &str,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        let kind = match (name, proto) {
+            ("getString", "(I)Ljava/lang/String;")
+            | ("getText", "(I)Ljava/lang/CharSequence;") => 0u8,
+            ("getInteger", "(I)I") => 1,
+            ("getBoolean", "(I)Z") => 2,
+            ("getLayout", "(I)I") => 3,
+            ("getStringArray", "(I)[Ljava/lang/String;") => 4,
+            ("getIntArray", "(I)[I") => 5,
+            ("getColor", "(I)I") => 6,
+            ("getDimension", "(I)F") => 7,
+            ("getDimensionPixelSize", "(I)I") => 8,
+            ("getDimensionPixelOffset", "(I)I") => 9,
+            _ => return Ok(None),
+        };
+        let applicable = self.is_assignable(class, "Landroid/content/res/Resources;")
+            || self.is_assignable(class, "Landroid/content/Context;");
+        if !applicable {
+            return Ok(None);
+        }
+        let receiver_ok = match args.first() {
+            Some(Value::Object(o)) => {
+                let rc = o.borrow().class.clone();
+                self.is_assignable(&rc, "Landroid/content/res/Resources;")
+                    || self.is_assignable(&rc, "Landroid/content/Context;")
+            }
+            _ => false,
+        };
+        if !receiver_ok || self.resources.is_none() {
+            return Ok(None);
+        }
+        let id = match args.get(1) {
+            Some(Value::Int(i)) => *i,
+            Some(Value::Long(l)) => *l as i32,
+            _ => return Ok(None),
+        };
+        let uid = id as u32;
+        match kind {
+            0 => {
+                let s = self.resources.as_ref().and_then(|r| r.string(uid));
+                match s {
+                    Some(s) => Ok(Some(Some(string_value(s)))),
+                    None => Err(self.not_found(uid)),
+                }
+            }
+            1 => {
+                let i = self.resources.as_ref().and_then(|r| r.int(uid));
+                match i {
+                    Some(i) => Ok(Some(Some(Value::Int(i)))),
+                    None => Err(self.not_found(uid)),
+                }
+            }
+            2 => {
+                let b = self.resources.as_ref().and_then(|r| r.bool(uid));
+                match b {
+                    Some(b) => Ok(Some(Some(Value::Int(if b { 1 } else { 0 })))),
+                    None => Err(self.not_found(uid)),
+                }
+            }
+            4 => {
+                let items = self.resources.as_ref().and_then(|r| r.string_array(uid));
+                match items {
+                    Some(items) => {
+                        let values = items.into_iter().map(string_value).collect();
+                        Ok(Some(Some(alloc_obj(Object {
+                            class: "[Ljava/lang/String;".into(),
+                            array: Some(values),
+                            ..Default::default()
+                        }))))
+                    }
+                    None => Err(self.not_found(uid)),
+                }
+            }
+            5 => {
+                let items = self.resources.as_ref().and_then(|r| r.int_array(uid));
+                match items {
+                    Some(items) => {
+                        let values = items.into_iter().map(Value::Int).collect();
+                        Ok(Some(Some(alloc_obj(Object {
+                            class: "[I".into(),
+                            array: Some(values),
+                            ..Default::default()
+                        }))))
+                    }
+                    None => Err(self.not_found(uid)),
+                }
+            }
+            6 => {
+                let color = self.color_raw(uid);
+                match color {
+                    Some(data) => Ok(Some(Some(Value::Int(data as i32)))),
+                    None => Err(self.not_found(uid)),
+                }
+            }
+            7 => {
+                let data = self.resources.as_ref().and_then(|r| r.dimension_raw(uid));
+                match data {
+                    Some(data) => Ok(Some(Some(Value::Float(dimension_to_px(data))))),
+                    None => Err(self.not_found(uid)),
+                }
+            }
+            8 | 9 => {
+                let data = self.resources.as_ref().and_then(|r| r.dimension_raw(uid));
+                match data {
+                    Some(data) => {
+                        let px = if kind == 8 {
+                            dimension_to_pixel_size(data)
+                        } else {
+                            dimension_to_px(data) as i32
+                        };
+                        Ok(Some(Some(Value::Int(px))))
+                    }
+                    None => Err(self.not_found(uid)),
+                }
+            }
+            _ => {
+                let is_layout = self
+                    .resources
+                    .as_ref()
+                    .map_or(false, |r| r.layout_path(uid).is_some());
+                Ok(Some(Some(Value::Int(if is_layout { id } else { 0 }))))
+            }
+        }
+    }
+
+    /// Raw color value of a `color` resource id (TYPE_INT_COLOR_* data).
+    fn color_raw(&self, uid: u32) -> Option<u32> {
+        let (dt, data) = self.resources.as_ref()?.raw(uid)?;
+        if (0x1c..=0x1f).contains(&dt) {
+            Some(data)
+        } else {
+            None
+        }
+    }
+
+    fn not_found(&self, id: u32) -> Fault {
+        let exc = throwable("Landroid/content/res/Resources$NotFoundException;");
+        if let Value::Object(o) = &exc {
+            o.borrow_mut().fields.insert(
+                "detailMessage".into(),
+                string_value(format!("Resource ID #0x{id:08x} not found")),
+            );
+        }
+        Fault::Exc(exc)
+    }
+
+    fn try_native_android(&mut self, key: &str, args: &[Value]) -> VRes<Option<Option<Value>>> {
+        if key == "Landroid/app/Activity;->setContentView(I)V" {
+            self.native_set_content_view(args)?;
+            return Ok(Some(Some(Value::Null)));
+        }
+        if let Some((cls, proto)) = key.split_once("->inflate") {
+            if is_layout_inflate_proto(proto) && self.is_assignable(cls, "Landroid/view/LayoutInflater;")
+            {
+                return self.native_layout_inflate(proto, args);
+            }
+        }
+        let level = match key {
+            "Landroid/util/Log;->v(Ljava/lang/String;Ljava/lang/String;)I" => "V",
+            "Landroid/util/Log;->d(Ljava/lang/String;Ljava/lang/String;)I" => "D",
+            "Landroid/util/Log;->i(Ljava/lang/String;Ljava/lang/String;)I" => "I",
+            "Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I" => "W",
+            "Landroid/util/Log;->e(Ljava/lang/String;Ljava/lang/String;)I" => "E",
+            _ => return Ok(None),
+        };
+        let tag = args.first().map(|v| self.as_text(v)).unwrap_or_default();
+        let msg = args.get(1).map(|v| self.as_text(v)).unwrap_or_default();
+        let _ = writeln!(self.out, "{level}/{tag}: {msg}");
+        Ok(Some(Some(Value::Int(msg.len() as i32))))
+    }
+
+    fn native_set_content_view(&mut self, args: &[Value]) -> VRes<()> {
+        let activity = args.first().cloned().unwrap_or(Value::Null);
+        let layout_id = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+        let path = match self
+            .resources
+            .as_ref()
+            .and_then(|r| r.layout_path(layout_id as u32))
+        {
+            Some(p) => p,
+            None => {
+                return Err(
+                    format!("setContentView: no layout resource for id 0x{layout_id:08x}").into(),
+                )
+            }
+        };
+        let bytes = match self.apk.as_ref() {
+            Some(apk) => apk
+                .read(&path)
+                .map_err(|e| format!("setContentView: cannot read {path}: {e}"))?,
+            None => return Err("setContentView: no APK attached to the VM".into()),
+        };
+        let node = crate::layout_xml::parse_layout(&bytes)
+            .map_err(|e| format!("setContentView: invalid layout {path}: {e}"))?;
+        let root = crate::inflater::inflate(self, &activity, &node)
+            .map_err(|e| format!("setContentView: inflate {path}: {e}"))?;
+        self.add_root(&root);
+        self.field_set(
+            &activity,
+            "Landroid/app/Activity;->contentView:Landroid/view/View;",
+            root,
+        );
+        Ok(())
+    }
+
+    /// Inflates a layout resource for a `LayoutInflater.inflate` call. Returns
+    /// `Ok(None)` when the id has no layout payload so the stub Java body (or an
+    /// unresolved-method fault) stays in charge.
+    fn native_layout_inflate(
+        &mut self,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        let is_null = |v: Option<&Value>| matches!(v, None | Some(Value::Null));
+        let (layout_id, root_idx, attach) = match proto {
+            "(ILandroid/view/ViewGroup;)Landroid/view/View;" => {
+                let id = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+                (id, 2usize, !is_null(args.get(2)))
+            }
+            "(ILandroid/view/ViewGroup;Z)Landroid/view/View;" => {
+                let id = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+                let attach = args.get(3).map(|v| v.as_int()).transpose()?.unwrap_or(0) != 0;
+                (id, 2usize, attach)
+            }
+            _ => return Ok(None),
+        };
+        let path = match self
+            .resources
+            .as_ref()
+            .and_then(|r| r.layout_path(layout_id as u32))
+        {
+            Some(p) => p,
+            None => {
+                return Ok(None);
+            }
+        };
+        let bytes = match self.apk.as_ref().map(|apk| apk.read(&path)) {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(e)) => {
+                let _ = writeln!(
+                    self.out,
+                    "W/LayoutInflater: cannot read {path}: {e}; falling back to stub view"
+                );
+                return Ok(None);
+            }
+            None => return Ok(None),
+        };
+        let node = crate::layout_xml::parse_layout(&bytes)
+            .map_err(|e| format!("LayoutInflater.inflate: invalid layout {path}: {e}"))?;
+        let this = args.first().cloned().unwrap_or(Value::Null);
+        let context = self
+            .field_get(
+                &this,
+                "Landroid/view/LayoutInflater;->context:Landroid/content/Context;",
+            )
+            .unwrap_or(Value::Null);
+        let view = crate::inflater::inflate(self, &context, &node)
+            .map_err(|e| format!("LayoutInflater.inflate: inflate {path}: {e}"))?;
+        let parent = match args.get(root_idx) {
+            Some(v @ Value::Object(_)) if attach => Some(v.clone()),
+            _ => None,
+        };
+        if let Some(parent) = parent {
+            let cls = match &parent {
+                Value::Object(o) => o.borrow().class.clone(),
+                _ => unreachable!(),
+            };
+            self.call_method(
+                &cls,
+                "addView",
+                "(Landroid/view/View;)V",
+                &[parent.clone(), view],
+            )
+            .map_err(|e| format!("LayoutInflater.inflate: addView: {e}"))?;
+            self.add_root(&parent);
+            return Ok(Some(Some(parent)));
+        }
+        self.add_root(&view);
+        Ok(Some(Some(view)))
+    }
+
+    fn string_arg(&self, v: Option<&Value>) -> VRes<String> {
+        match v {
+            Some(Value::Object(o)) => match &o.borrow().string {
+                Some(s) => Ok(s.clone()),
+                None => Err(Fault::Exc(throwable("Ljava/lang/NullPointerException;"))),
+            },
+            _ => Err(Fault::Exc(throwable("Ljava/lang/NullPointerException;"))),
+        }
+    }
+
+    fn as_text(&self, v: &Value) -> String {
+        match v {
+            Value::Object(o) => {
+                if let Some(s) = &o.borrow().string {
+                    return s.clone();
+                }
+                self.value_to_string(v)
+            }
+            _ => self.value_to_string(v),
+        }
+    }
+
+    fn concat_arg_text(&mut self, v: &Value, desc: &str) -> String {
+        let is_ref = desc.starts_with('L') || desc.starts_with('[');
+        if is_ref {
+            if is_null_ref(v) {
+                return "null".into();
+            }
+            return self.object_to_string(v);
+        }
+        self.object_to_string(v)
+    }
+
+    fn try_native_class(&mut self, key: &str, args: &[Value]) -> VRes<Option<Option<Value>>> {
+        let desc_of = |args: &[Value]| -> Option<String> {
+            match args.first() {
+                Some(Value::Object(o)) => o.borrow().string.clone(),
+                _ => None,
+            }
+        };
+        match key {
+            "Ljava/lang/Class;->getCanonicalName()Ljava/lang/String;"
+            | "Ljava/lang/Class;->getTypeName()Ljava/lang/String;" => {
+                let name = desc_of(args)
+                    .map(|d| descriptor_to_canonical(&d))
+                    .unwrap_or_default();
+                return Ok(Some(Some(string_value(name))));
+            }
+            "Ljava/lang/Class;->toString()Ljava/lang/String;" => {
+                let d = desc_of(args).unwrap_or_default();
+                let text = if d.starts_with('L') || d.starts_with('[') {
+                    format!("class {}", descriptor_to_canonical(&d))
+                } else {
+                    descriptor_to_canonical(&d)
+                };
+                return Ok(Some(Some(string_value(text))));
+            }
+            "Ljava/lang/Class;->getSuperclass()Ljava/lang/Class;" => {
+                let sup = desc_of(args)
+                    .and_then(|d| self.find_class_any(&d))
+                    .and_then(|(_, c)| c.superclass);
+                return Ok(Some(Some(match sup {
+                    Some(d) => alloc_obj(Object {
+                        class: "Ljava/lang/Class;".into(),
+                        string: Some(d),
+                        ..Default::default()
+                    }),
+                    None => Value::Null,
+                })));
+            }
+            "Ljava/lang/Class;->getInterfaces()[Ljava/lang/Class;" => {
+                return Ok(Some(Some(alloc_obj(Object {
+                    class: "[Ljava/lang/Class;".into(),
+                    array: Some(Vec::new()),
+                    ..Default::default()
+                }))));
+            }
+            "Ljava/lang/Class;->getClassLoader()Ljava/lang/ClassLoader;" => {
+                return Ok(Some(Some(Value::Null)));
+            }
+            "Ljava/lang/Class;->isInterface()Z"
+            | "Ljava/lang/Class;->isEnum()Z"
+            | "Ljava/lang/Class;->isAnnotation()Z" => {
+                return Ok(Some(Some(Value::Int(0))));
+            }
+            "Ljava/lang/Class;->getEnumConstants()[Ljava/lang/Object;" => {
+                return Ok(Some(Some(Value::Null)));
+            }
+            "Ljava/lang/Class;->getPackage()Ljava/lang/Package;" => {
+                let pkg = desc_of(args)
+                    .map(|d| {
+                        let inner = d
+                            .strip_prefix('L')
+                            .and_then(|x| x.strip_suffix(';'))
+                            .unwrap_or(&d);
+                        match inner.rfind('/') {
+                            Some(i) => inner[..i].replace('/', "."),
+                            None => String::new(),
+                        }
+                    })
+                    .unwrap_or_default();
+                let obj = alloc_obj(Object {
+                    class: "Ljava/lang/Package;".into(),
+                    ..Default::default()
+                });
+                if let Value::Object(o) = &obj {
+                    let mut ob = o.borrow_mut();
+                    ob.fields
+                        .insert("Ljava/lang/Package;->name:Ljava/lang/String;".into(), string_value(pkg.clone()));
+                    ob.fields.insert("name".into(), string_value(pkg));
+                }
+                return Ok(Some(Some(obj)));
+            }
+            "Ljava/lang/Class;->getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;"
+            | "Ljava/lang/Class;->getResource(Ljava/lang/String;)Ljava/net/URL;" => {
+                return Ok(Some(Some(Value::Null)));
+            }
+            "Ljava/lang/Class;->isAssignableFrom(Ljava/lang/Class;)Z" => {
+                let sup = desc_of(args).unwrap_or_default();
+                let sub = match args.get(1) {
+                    Some(Value::Object(o)) => o.borrow().string.clone().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                return Ok(Some(Some(Value::Int(
+                    (!sub.is_empty() && self.is_assignable(&sub, &sup)) as i32,
+                ))));
+            }
+            "Ljava/lang/Class;->isInstance(Ljava/lang/Object;)Z" => {
+                let sup = desc_of(args).unwrap_or_default();
+                let sub = match args.get(1) {
+                    Some(Value::Object(o)) => o.borrow().class.clone(),
+                    _ => String::new(),
+                };
+                return Ok(Some(Some(Value::Int(
+                    (!sub.is_empty() && self.is_assignable(&sub, &sup)) as i32,
+                ))));
+            }
+            "Ljava/lang/Class;->cast(Ljava/lang/Object;)Ljava/lang/Object;" => {
+                return Ok(Some(Some(args.get(1).cloned().unwrap_or(Value::Null))));
+            }
+            "Ljava/lang/Class;->getModifiers()I"
+            | "Ljava/lang/Class;->desiredAssertionStatus()Z" => {
+                return Ok(Some(Some(Value::Int(0))));
+            }
+            "Ljava/lang/Class;->getDeclaringClass()Ljava/lang/Class;"
+            | "Ljava/lang/Class;->getEnclosingClass()Ljava/lang/Class;"
+            | "Ljava/lang/Class;->getGenericSuperclass()Ljava/lang/reflect/Type;" => {
+                return Ok(Some(Some(Value::Null)));
+            }
+            "Ljava/lang/Class;->getSimpleName()Ljava/lang/String;" => {
+                return Ok(None);
+            }
+            "Ljava/lang/Class;->getComponentTypeType()Ljava/lang/Class;" => {}
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn try_native_string(&mut self, key: &str, args: &[Value]) -> VRes<Option<Option<Value>>> {
+        match key {
+            "Ljava/lang/String;-><init>()V" => {
+                if let Some(Value::Object(o)) = args.first() {
+                    o.borrow_mut().string = Some(String::new());
+                }
+                return Ok(Some(None));
+            }
+            "Ljava/lang/String;-><init>(Ljava/lang/String;)V" => {
+                let s = self.as_text(args.get(1).unwrap_or(&Value::Null));
+                if let Some(Value::Object(o)) = args.first() {
+                    o.borrow_mut().string = Some(s);
+                }
+                return Ok(Some(None));
+            }
+            "Ljava/lang/String;->length()I" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                Ok(Some(Some(Value::Int(s.encode_utf16().count() as i32))))
+            }
+            "Ljava/lang/String;->isEmpty()Z" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                Ok(Some(Some(Value::Int(s.is_empty() as i32))))
+            }
+            "Ljava/lang/String;->charAt(I)C" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                let idx = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0) as usize;
+                let units: Vec<u16> = s.encode_utf16().collect();
+                if idx >= units.len() {
+                    return Err(Fault::Exc(throwable("Ljava/lang/StringIndexOutOfBoundsException;")));
+                }
+                Ok(Some(Some(Value::Int(units[idx] as i32))))
+            }
+            "Ljava/lang/String;->hashCode()I" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                let mut h: i32 = 0;
+                for u in s.encode_utf16() {
+                    h = h.wrapping_mul(31).wrapping_add(u as i32);
+                }
+                Ok(Some(Some(Value::Int(h))))
+            }
+            "Ljava/lang/String;->equals(Ljava/lang/Object;)Z" => {
+                let a = self.as_text(args.first().unwrap_or(&Value::Null));
+                let b = match args.get(1) {
+                    Some(Value::Object(o)) => {
+                        let ob = o.borrow();
+                        if ob.class == "Ljava/lang/String;" {
+                            ob.string.clone()
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                Ok(Some(Some(Value::Int(
+                    (b.as_deref() == Some(a.as_str())) as i32,
+                ))))
+            }
+            "Ljava/lang/String;->substring(I)Ljava/lang/String;" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                let start = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0) as usize;
+                let units: Vec<u16> = s.encode_utf16().collect();
+                if start > units.len() {
+                    return Err(Fault::Exc(throwable("Ljava/lang/StringIndexOutOfBoundsException;")));
+                }
+                Ok(Some(Some(string_value(String::from_utf16_lossy(&units[start..])))))
+            }
+            "Ljava/lang/String;->substring(II)Ljava/lang/String;" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                let start = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0) as usize;
+                let end = args.get(2).map(|v| v.as_int()).transpose()?.unwrap_or(0) as usize;
+                let units: Vec<u16> = s.encode_utf16().collect();
+                if start > end || end > units.len() {
+                    return Err(Fault::Exc(throwable("Ljava/lang/StringIndexOutOfBoundsException;")));
+                }
+                Ok(Some(Some(string_value(String::from_utf16_lossy(&units[start..end])))))
+            }
+            "Ljava/lang/String;->toString()Ljava/lang/String;" => {
+                Ok(Some(Some(args.first().cloned().unwrap_or(Value::Null))))
+            }
+            "Ljava/lang/String;->concat(Ljava/lang/String;)Ljava/lang/String;" => {
+                let mut s = self.as_text(args.first().unwrap_or(&Value::Null));
+                let arg = args.get(1).unwrap_or(&Value::Null);
+                if is_null_ref(arg) {
+                    s.push_str("null");
+                } else {
+                    s.push_str(&self.as_text(arg));
+                }
+                Ok(Some(Some(string_value(s))))
+            }
+            "Ljava/lang/String;->startsWith(Ljava/lang/String;)Z" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                let p = self.as_text(args.get(1).unwrap_or(&Value::Null));
+                Ok(Some(Some(Value::Int(s.starts_with(&p) as i32))))
+            }
+            "Ljava/lang/String;->indexOf(Ljava/lang/String;)I" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                let p = self.string_arg(args.get(1))?;
+                let hay = utf16_units(&s);
+                let needle = utf16_units(&p);
+                Ok(Some(Some(Value::Int(java_index_of(&hay, &needle, 0)))))
+            }
+            "Ljava/lang/String;->indexOf(Ljava/lang/String;I)I" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                let p = self.string_arg(args.get(1))?;
+                let from = args.get(2).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+                let hay = utf16_units(&s);
+                let needle = utf16_units(&p);
+                Ok(Some(Some(Value::Int(java_index_of(&hay, &needle, from)))))
+            }
+            "Ljava/lang/String;->lastIndexOf(Ljava/lang/String;)I" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                let p = self.string_arg(args.get(1))?;
+                let hay = utf16_units(&s);
+                let needle = utf16_units(&p);
+                let from = hay.len() as i32;
+                Ok(Some(Some(Value::Int(java_last_index_of(&hay, &needle, from)))))
+            }
+            "Ljava/lang/String;->lastIndexOf(Ljava/lang/String;I)I" => {
+                let s = self.as_text(args.first().unwrap_or(&Value::Null));
+                let p = self.string_arg(args.get(1))?;
+                let from = args.get(2).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+                let hay = utf16_units(&s);
+                let needle = utf16_units(&p);
+                Ok(Some(Some(Value::Int(java_last_index_of(&hay, &needle, from)))))
+            }
+            "Ljava/lang/String;->valueOf(I)Ljava/lang/String;" => {
+                let v = args.first().map(|v| v.as_int()).transpose()?.unwrap_or(0);
+                Ok(Some(Some(string_value(v.to_string()))))
+            }
+            "Ljava/lang/String;->valueOf(J)Ljava/lang/String;" => {
+                let v = args.first().map(|v| v.as_i64()).transpose()?.unwrap_or(0);
+                Ok(Some(Some(string_value(v.to_string()))))
+            }
+            "Ljava/lang/String;->valueOf(Z)Ljava/lang/String;" => {
+                let v = args.first().map(|v| v.as_int()).transpose()?.unwrap_or(0) != 0;
+                Ok(Some(Some(string_value(v.to_string()))))
+            }
+            "Ljava/lang/String;->valueOf(C)Ljava/lang/String;" => {
+                let v = args.first().map(|v| v.as_int()).transpose()?.unwrap_or(0) as u16;
+                Ok(Some(Some(string_value(String::from_utf16_lossy(&[v])))))
+            }
+            "Ljava/lang/String;->valueOf(Ljava/lang/Object;)Ljava/lang/String;" => {
+                let arg = args.first().unwrap_or(&Value::Null);
+                let s = if is_null_ref(arg) {
+                    "null".to_string()
+                } else {
+                    self.object_to_string(arg)
+                };
+                Ok(Some(Some(string_value(s))))
+            }
+            "Ljava/lang/String;->valueOf(F)Ljava/lang/String;" => {
+                let f = args.first().map(as_f32).transpose()?.unwrap_or(0.0);
+                Ok(Some(Some(string_value(java_float_text_f32(f)))))
+            }
+            "Ljava/lang/String;->valueOf(D)Ljava/lang/String;" => {
+                let d = args.first().map(as_f64).transpose()?.unwrap_or(0.0);
+                Ok(Some(Some(string_value(java_float_text_f64(d)))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn try_native_string_builder(
+        &mut self,
+        key: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        if !key.starts_with("Ljava/lang/StringBuilder;->") {
+            return Ok(None);
+        }
+        let this = match args.first() {
+            Some(Value::Object(o)) => o.clone(),
+            _ => return Err("StringBuilder call without receiver".into()),
+        };
+        match key {
+            "Ljava/lang/StringBuilder;-><init>()V" => {
+                this.borrow_mut().string = Some(String::new());
+                Ok(Some(None))
+            }
+            "Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V" => {
+                let s = self.as_text(args.get(1).unwrap_or(&Value::Null));
+                this.borrow_mut().string = Some(s);
+                Ok(Some(None))
+            }
+            "Ljava/lang/StringBuilder;->toString()Ljava/lang/String;" => {
+                let s = this.borrow().string.clone().unwrap_or_default();
+                Ok(Some(Some(string_value(s))))
+            }
+            "Ljava/lang/StringBuilder;->length()I" => {
+                let s = this.borrow().string.clone().unwrap_or_default();
+                Ok(Some(Some(Value::Int(s.encode_utf16().count() as i32))))
+            }
+            "Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;"
+            | "Ljava/lang/StringBuilder;->append(Ljava/lang/Object;)Ljava/lang/StringBuilder;" => {
+                let add = match args.get(1) {
+                    None | Some(Value::Null) => "null".to_string(),
+                    Some(v) if is_null_ref(v) => "null".to_string(),
+                    Some(v) => self.object_to_string(v),
+                };
+                let mut b = this.borrow_mut();
+                let s = b.string.get_or_insert_with(String::new);
+                s.push_str(&add);
+                drop(b);
+                Ok(Some(Some(args[0].clone())))
+            }
+            "Ljava/lang/StringBuilder;->append(I)Ljava/lang/StringBuilder;" => {
+                let n = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+                let mut b = this.borrow_mut();
+                let s = b.string.get_or_insert_with(String::new);
+                s.push_str(&n.to_string());
+                drop(b);
+                Ok(Some(Some(args[0].clone())))
+            }
+            "Ljava/lang/StringBuilder;->append(J)Ljava/lang/StringBuilder;" => {
+                let n = args.get(1).map(|v| v.as_i64()).transpose()?.unwrap_or(0);
+                let mut b = this.borrow_mut();
+                let s = b.string.get_or_insert_with(String::new);
+                s.push_str(&n.to_string());
+                drop(b);
+                Ok(Some(Some(args[0].clone())))
+            }
+            "Ljava/lang/StringBuilder;->append(C)Ljava/lang/StringBuilder;" => {
+                let c = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0) as u16;
+                let mut b = this.borrow_mut();
+                let s = b.string.get_or_insert_with(String::new);
+                s.push_str(&String::from_utf16_lossy(&[c]));
+                drop(b);
+                Ok(Some(Some(args[0].clone())))
+            }
+            "Ljava/lang/StringBuilder;->append(Z)Ljava/lang/StringBuilder;" => {
+                let z = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0) != 0;
+                let mut b = this.borrow_mut();
+                let s = b.string.get_or_insert_with(String::new);
+                s.push_str(if z { "true" } else { "false" });
+                drop(b);
+                Ok(Some(Some(args[0].clone())))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn try_native_printstream(
+        &mut self,
+        key: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        if !key.starts_with("Ljava/io/PrintStream;->") {
+            return Ok(None);
+        }
+        let name = key
+            .trim_start_matches("Ljava/io/PrintStream;->")
+            .split('(')
+            .next()
+            .unwrap_or("");
+        if name != "println" && name != "print" {
+            return Ok(None);
+        }
+        let params = key
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(p, _)| p)
+            .unwrap_or("");
+        let value = if key.starts_with("Ljava/io/PrintStream;->println()V") {
+            String::new()
+        } else {
+            let arg = args.get(1).ok_or("print missing argument")?;
+            if key.ends_with("(C)V") {
+                let c = arg.as_int()? as u16;
+                String::from_utf16_lossy(&[c])
+            } else if key.ends_with("(Z)V") {
+                if arg.as_int()? != 0 { "true" } else { "false" }.to_string()
+            } else if key.ends_with("(F)V") {
+                let f = as_f32(arg)?;
+                java_float_text_f32(f)
+            } else if key.ends_with("(D)V") {
+                let d = as_f64(arg)?;
+                java_float_text_f64(d)
+            } else if params.starts_with('L') && is_null_ref(arg) {
+                "null".to_string()
+            } else {
+                self.object_to_string(arg)
+            }
+        };
+        if name == "println" {
+            writeln!(self.out, "{value}").map_err(|e| e.to_string())?;
+        } else {
+            write!(self.out, "{value}").map_err(|e| e.to_string())?;
+        }
+        Ok(Some(None))
+    }
+
+    fn value_to_string(&self, v: &Value) -> String {
+        match v {
+            Value::Int(i) => i.to_string(),
+            Value::Long(l) => l.to_string(),
+            Value::Float(f) => java_float_text_f32(*f),
+            Value::Double(d) => java_float_text_f64(*d),
+            Value::Null => "null".into(),
+            Value::Object(o) => {
+                let ob = o.borrow();
+                if let Some(s) = &ob.string {
+                    return s.clone();
+                }
+                match &ob.native {
+                    Some(Native::PrintStream) => "PrintStream".into(),
+                    None => format!("[{}]", ob.class),
+                }
+            }
+        }
+    }
+
+    fn default_object_text(&self, v: &Value) -> String {
+        match v {
+            Value::Object(o) => {
+                let ob = o.borrow();
+                if let Some(s) = &ob.string {
+                    return s.clone();
+                }
+                format!(
+                    "{}@{:x}",
+                    class_display_name(&ob.class),
+                    Rc::as_ptr(o) as usize
+                )
+            }
+            other => self.value_to_string(other),
+        }
+    }
+
+    /// Java-level object-to-String conversion: virtual-dispatches `toString()`
+    /// on the runtime class (DEX override, then native toString along the
+    /// superclass chain), falling back to `Object.toString()` formatting.
+    pub(crate) fn object_to_string(&mut self, v: &Value) -> String {
+        let Value::Object(o) = v else {
+            return self.value_to_string(v);
+        };
+        let (class, is_string, is_print, is_array, is_lambda) = {
+            let ob = o.borrow();
+            (
+                ob.class.clone(),
+                ob.string.is_some(),
+                matches!(ob.native, Some(Native::PrintStream)),
+                ob.array.is_some(),
+                ob.lambda.is_some(),
+            )
+        };
+        if is_string {
+            return o.borrow().string.clone().unwrap_or_default();
+        }
+        if is_print {
+            return "PrintStream".into();
+        }
+        if !is_array && !is_lambda {
+            if let Ok(Some(s)) = self.try_object_tostring(v, &class) {
+                return s;
+            }
+        }
+        self.default_object_text(v)
+    }
+
+    fn try_object_tostring(&mut self, v: &Value, class: &str) -> VRes<Option<String>> {
+        if let Some((_, _, _, declaring)) =
+            self.resolve_method(class, "toString", "()Ljava/lang/String;")
+        {
+            self.init_class(&declaring)?;
+            let ret = self.call_method(
+                &declaring,
+                "toString",
+                "()Ljava/lang/String;",
+                std::slice::from_ref(v),
+            )?;
+            let s = match ret {
+                Some(Value::Object(o)) => match o.borrow().string.clone() {
+                    Some(s) => s,
+                    None => self.default_object_text(&Value::Object(o.clone())),
+                },
+                Some(Value::Null) | None => "null".into(),
+                Some(other) => self.value_to_string(&other),
+            };
+            return Ok(Some(s));
+        }
+        let mut cur = Some(class.to_string());
+        let mut guard = 0;
+        while let Some(c) = cur {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            let key = format!("{c}->toString()Ljava/lang/String;");
+            if let Some(r) = self.try_native(&key, std::slice::from_ref(v))? {
+                if let Some(val) = r {
+                    let s = match &val {
+                        Value::Object(s) => match s.borrow().string.clone() {
+                            Some(text) => text,
+                            None => self.default_object_text(&val),
+                        },
+                        other => self.value_to_string(other),
+                    };
+                    return Ok(Some(s));
+                }
+            }
+            cur = self.super_of(&c);
+        }
+        Ok(None)
+    }
+
+}
+
+fn class_display_name(desc: &str) -> String {
+    if desc.starts_with('[') {
+        desc.to_string()
+    } else {
+        descriptor_to_canonical(desc)
+    }
+}
+
+fn simple_class_name(desc: &str) -> String {
+    let canon = descriptor_to_canonical(desc);
+    canon.rsplit('.').next().unwrap_or(&canon).to_string()
+}
+
+fn proto_params(proto: &str) -> Vec<String> {
+    let inner = proto
+        .strip_prefix('(')
+        .and_then(|p| p.split(')').next())
+        .unwrap_or("");
+    let mut params = Vec::new();
+    let mut i = 0usize;
+    let bytes = inner.as_bytes();
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] == b'[' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'L' {
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else if i < bytes.len() {
+            i += 1;
+        }
+        params.push(inner[start..i].to_string());
+    }
+    params
+}
+
+fn proto_simple(proto: &str) -> String {
+    let inner = proto
+        .strip_prefix('(')
+        .and_then(|p| p.split(')').next())
+        .unwrap_or("");
+    let mut params = Vec::new();
+    let mut i = 0usize;
+    let bytes = inner.as_bytes();
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] == b'[' {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'L' {
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else if i < bytes.len() {
+            i += 1;
+        }
+        params.push(simple_class_name(&inner[start..i]));
+    }
+    format!("({})", params.join(", "))
+}
+
+fn java_float_body(digits: &str, exp: i32) -> String {
+    if (-3..=6).contains(&exp) {
+        if exp >= 0 {
+            let int_len = exp as usize + 1;
+            if digits.len() <= int_len {
+                let mut s = digits.to_string();
+                s.push_str(&"0".repeat(int_len - digits.len()));
+                s.push_str(".0");
+                s
+            } else {
+                format!("{}.{}", &digits[..int_len], &digits[int_len..])
+            }
+        } else {
+            let zeros = "0".repeat((-exp - 1) as usize);
+            format!("0.{zeros}{digits}")
+        }
+    } else {
+        let frac = if digits.len() > 1 { &digits[1..] } else { "0" };
+        format!("{}.{}E{}", &digits[..1], frac, exp)
+    }
+}
+
+pub(crate) fn java_float_text_f32(v: f32) -> String {
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    let neg = v.is_sign_negative();
+    let a = v.abs();
+    if a == 0.0 {
+        return if neg { "-0.0".into() } else { "0.0".into() };
+    }
+    let sci = format!("{:e}", a);
+    let (mant, exp_s) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp_s.parse().unwrap_or(0);
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let body = java_float_body(&digits, exp);
+    if neg {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+fn boxed_f32(v: Option<&Value>) -> f32 {
+    match v {
+        Some(Value::Object(o)) => match o.borrow().fields.get("value") {
+            Some(Value::Float(f)) => *f,
+            Some(Value::Double(d)) => *d as f32,
+            Some(Value::Int(i)) => *i as f32,
+            Some(Value::Long(l)) => *l as f32,
+            _ => 0.0,
+        },
+        Some(Value::Float(f)) => *f,
+        Some(Value::Double(d)) => *d as f32,
+        _ => 0.0,
+    }
+}
+
+fn boxed_f64(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Object(o)) => match o.borrow().fields.get("value") {
+            Some(Value::Double(d)) => *d,
+            Some(Value::Float(f)) => *f as f64,
+            Some(Value::Int(i)) => *i as f64,
+            Some(Value::Long(l)) => *l as f64,
+            _ => 0.0,
+        },
+        Some(Value::Double(d)) => *d,
+        Some(Value::Float(f)) => *f as f64,
+        _ => 0.0,
+    }
+}
+
+pub(crate) fn java_float_text_f64(v: f64) -> String {
+    if v.is_nan() {
+        return "NaN".into();
+    }
+    if v.is_infinite() {
+        return if v > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+    let neg = v.is_sign_negative();
+    let a = v.abs();
+    if a == 0.0 {
+        return if neg { "-0.0".into() } else { "0.0".into() };
+    }
+    let sci = format!("{:e}", a);
+    let (mant, exp_s) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp_s.parse().unwrap_or(0);
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let body = java_float_body(&digits, exp);
+    if neg {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+fn stack_trace_element_from_key(key: &str) -> Value {
+    let (class_desc, rest) = key.split_once("->").unwrap_or(("", key));
+    let method = rest.split('(').next().unwrap_or(rest);
+    let mut ob = Object {
+        class: "Ljava/lang/StackTraceElement;".into(),
+        ..Default::default()
+    };
+    ob.fields.insert(
+        "className".into(),
+        string_value(descriptor_to_canonical(class_desc)),
+    );
+    ob.fields
+        .insert("methodName".into(), string_value(method.to_string()));
+    ob.fields.insert("fileName".into(), Value::Null);
+    ob.fields.insert("lineNumber".into(), Value::Int(-1));
+    alloc_obj(ob)
+}
+
+fn descriptor_to_canonical(desc: &str) -> String {
+    if let Some(rest) = desc.strip_prefix('[') {
+        return format!("{}[]", descriptor_to_canonical(rest));
+    }
+    match desc {
+        "V" => "void".into(),
+        "Z" => "boolean".into(),
+        "B" => "byte".into(),
+        "C" => "char".into(),
+        "S" => "short".into(),
+        "I" => "int".into(),
+        "J" => "long".into(),
+        "F" => "float".into(),
+        "D" => "double".into(),
+        _ => {
+            let inner = desc
+                .strip_prefix('L')
+                .and_then(|d| d.strip_suffix(';'))
+                .unwrap_or(desc);
+            inner.replace('/', ".")
+        }
+    }
+}
+
+fn is_layout_inflate_proto(proto: &str) -> bool {
+    matches!(
+        proto,
+        "(ILandroid/view/ViewGroup;)Landroid/view/View;"
+            | "(ILandroid/view/ViewGroup;Z)Landroid/view/View;"
+            | "(Lorg/xmlpull/v1/XmlPullParser;Landroid/view/ViewGroup;)Landroid/view/View;"
+            | "(Lorg/xmlpull/v1/XmlPullParser;Landroid/view/ViewGroup;Z)Landroid/view/View;"
+    )
+}
+
+fn normalize_desc(name: &str) -> String {
+    if name.starts_with('L') && name.ends_with(';') {
+        name.to_string()
+    } else {
+        format!("L{};", name.replace('.', "/"))
+    }
+}
+
+fn default_for_type(desc: &str) -> Value {
+    match desc.as_bytes().first() {
+        Some(b'L') | Some(b'[') => Value::Null,
+        Some(b'J') => Value::Long(0),
+        Some(b'F') => Value::Float(0.0),
+        Some(b'D') => Value::Double(0.0),
+        _ => Value::Int(0),
+    }
+}
+
+fn utf16_units(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn java_index_of(hay: &[u16], needle: &[u16], from_in: i32) -> i32 {
+    let from = from_in.max(0) as usize;
+    if needle.is_empty() {
+        return from.min(hay.len()) as i32;
+    }
+    if needle.len() > hay.len() || from > hay.len() - needle.len() {
+        return -1;
+    }
+    for i in from..=hay.len() - needle.len() {
+        if hay[i..i + needle.len()] == *needle {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+fn java_last_index_of(hay: &[u16], needle: &[u16], from_in: i32) -> i32 {
+    if from_in < 0 {
+        return -1;
+    }
+    let from = (from_in as usize).min(hay.len());
+    if needle.is_empty() {
+        return from as i32;
+    }
+    if needle.len() > hay.len() {
+        return -1;
+    }
+    let max = from.min(hay.len() - needle.len());
+    for i in (0..=max).rev() {
+        if hay[i..i + needle.len()] == *needle {
+            return i as i32;
+        }
+    }
+    -1
+}
+
+fn mask_aget(op: u8, v: Value) -> Value {
+    match op {
+        0x47 => Value::Int((v.as_int().unwrap_or(0) != 0) as i32),
+        0x48 => Value::Int(v.as_int().unwrap_or(0) as i8 as i32),
+        0x49 => Value::Int(v.as_int().unwrap_or(0) as u16 as i32),
+        0x4a => Value::Int(v.as_int().unwrap_or(0) as i16 as i32),
+        _ => v,
+    }
+}
+
+fn as_f32(v: &Value) -> VRes<f32> {
+    match v {
+        Value::Float(x) => Ok(*x),
+        Value::Double(x) => Ok(*x as f32),
+        Value::Int(bits) => Ok(f32::from_bits(*bits as u32)),
+        _ => Err(format!("expected float, got {v:?}").into()),
+    }
+}
+
+fn as_f64(v: &Value) -> VRes<f64> {
+    match v {
+        Value::Double(x) => Ok(*x),
+        Value::Float(x) => Ok(*x as f64),
+        Value::Long(bits) => Ok(f64::from_bits(*bits as u64)),
+        Value::Int(bits) => Ok(f32::from_bits(*bits as u32) as f64),
+        _ => Err(format!("expected double, got {v:?}").into()),
+    }
+}
+
+fn float_binop(op: u8, x: f32, y: f32) -> f32 {
+    match op {
+        0 => x + y,
+        1 => x - y,
+        2 => x * y,
+        3 => x / y,
+        _ => x % y,
+    }
+}
+
+fn double_binop(op: u8, x: f64, y: f64) -> f64 {
+    match op {
+        0 => x + y,
+        1 => x - y,
+        2 => x * y,
+        3 => x / y,
+        _ => x % y,
+    }
+}
+
+fn typed_binop(op: u8, a: &Value, b: &Value) -> VRes<Value> {
+    if op <= 0xaf {
+        match op {
+            0x90..=0x9a => int_binop(op - 0x90, a.as_int()?, b.as_int()?),
+            0x9b..=0xa5 => long_binop(op - 0x9b, a.as_i64()?, b.as_i64()?),
+            0xa6..=0xaa => Ok(Value::Float(float_binop(op - 0xa6, as_f32(a)?, as_f32(b)?))),
+            _ => Ok(Value::Double(double_binop(op - 0xab, as_f64(a)?, as_f64(b)?))),
+        }
+    } else {
+        let k = op - 0xb0;
+        if k < 11 {
+            int_binop(k, a.as_int()?, b.as_int()?)
+        } else if k < 22 {
+            long_binop(k - 11, a.as_i64()?, b.as_i64()?)
+        } else if k < 27 {
+            Ok(Value::Float(float_binop(k - 22, as_f32(a)?, as_f32(b)?)))
+        } else {
+            Ok(Value::Double(double_binop(k - 27, as_f64(a)?, as_f64(b)?)))
+        }
+    }
+}
+
+fn int_binop(op: u8, x: i32, y: i32) -> VRes<Value> {
+    let r = match op {
+        0 => x.wrapping_add(y),
+        1 => x.wrapping_sub(y),
+        2 => x.wrapping_mul(y),
+        3 => {
+            if y == 0 {
+                return Err(Fault::Exc(throwable_with(
+                    "Ljava/lang/ArithmeticException;",
+                    "/ by zero",
+                )));
+            }
+            x.wrapping_div(y)
+        }
+        4 => {
+            if y == 0 {
+                return Err(Fault::Exc(throwable_with(
+                    "Ljava/lang/ArithmeticException;",
+                    "/ by zero",
+                )));
+            }
+            x.wrapping_rem(y)
+        }
+        5 => x & y,
+        6 => x | y,
+        7 => x ^ y,
+        8 => x.wrapping_shl(y as u32),
+        9 => x >> (y & 31),
+        _ => ((x as u32) >> (y & 31)) as i32,
+    };
+    Ok(Value::Int(r))
+}
+
+fn long_binop(op: u8, x: i64, y: i64) -> VRes<Value> {
+    let r = match op {
+        0 => x.wrapping_add(y),
+        1 => x.wrapping_sub(y),
+        2 => x.wrapping_mul(y),
+        3 => {
+            if y == 0 {
+                return Err(Fault::Exc(throwable_with(
+                    "Ljava/lang/ArithmeticException;",
+                    "/ by zero",
+                )));
+            }
+            x.wrapping_div(y)
+        }
+        4 => {
+            if y == 0 {
+                return Err(Fault::Exc(throwable_with(
+                    "Ljava/lang/ArithmeticException;",
+                    "/ by zero",
+                )));
+            }
+            x.wrapping_rem(y)
+        }
+        5 => x & y,
+        6 => x | y,
+        7 => x ^ y,
+        8 => x.wrapping_shl(y as u32),
+        9 => x >> (y & 63),
+        _ => ((x as u64) >> (y & 63)) as i64,
+    };
+    Ok(Value::Long(r))
+}
+
+fn unit_at(th: &ThreadState, off: usize) -> VRes<u32> {
+    let f = th.frames.last().ok_or_else(|| "no frame".to_string())?;
+    Ok(*f
+        .code
+        .insns
+        .get(f.pc + off)
+        .ok_or_else(|| format!("{}: pc {} out of bounds", f.method_key, f.pc))? as u32)
+}
