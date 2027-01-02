@@ -1794,6 +1794,12 @@ fn arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers() {
     rt.cpu.x[0] = data_va;
     rt.call(0x0040_8000, 1000).unwrap();
 
+    eprintln!(
+        "[atomics] pc=0x{:x} x[0..=11]={:?} mem={}",
+        rt.cpu.pc,
+        &rt.cpu.x[0..=11],
+        rt.mem.read_u64(data_va).unwrap()
+    );
     assert_eq!(rt.cpu.x[1], 100);
     assert_eq!(rt.cpu.x[3], 0);
     assert_eq!(rt.cpu.x[4], 123);
