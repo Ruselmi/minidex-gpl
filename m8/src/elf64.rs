@@ -27,9 +27,12 @@ pub const DT_RELAENT: i64 = 9;
 pub const DT_STRSZ: i64 = 10;
 pub const DT_SYMENT: i64 = 11;
 pub const DT_INIT: i64 = 12;
+pub const DT_FINI: i64 = 13;
 pub const DT_JMPREL: i64 = 23;
 pub const DT_INIT_ARRAY: i64 = 25;
+pub const DT_FINI_ARRAY: i64 = 26;
 pub const DT_INIT_ARRAYSZ: i64 = 27;
+pub const DT_FINI_ARRAYSZ: i64 = 28;
 
 pub const R_AARCH64_ABS64: u32 = 257;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
@@ -37,6 +40,18 @@ pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
 pub const R_AARCH64_RELATIVE: u32 = 1027;
 
 pub const SHN_UNDEF: u16 = 0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Elf64ProgramHeader {
+    pub p_type: u32,
+    pub p_flags: u32,
+    pub p_offset: u64,
+    pub p_vaddr: u64,
+    pub p_paddr: u64,
+    pub p_filesz: u64,
+    pub p_memsz: u64,
+    pub p_align: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct Elf64Image {
@@ -46,7 +61,17 @@ pub struct Elf64Image {
     pub exports: HashMap<String, u64>,
     pub imports: HashMap<u64, String>,
     pub reloc_count: usize,
+    /// Constructor call order: `DT_INIT` followed by `DT_INIT_ARRAY` entries.
     pub init_fns: Vec<u64>,
+    /// Destructor call order: `DT_FINI_ARRAY` entries reversed, then `DT_FINI`.
+    pub fini_fns: Vec<u64>,
+    pub dt_init: Option<u64>,
+    pub dt_init_array: Vec<u64>,
+    pub dt_fini: Option<u64>,
+    pub dt_fini_array: Vec<u64>,
+    pub program_headers: Vec<Elf64ProgramHeader>,
+    pub phdr_va: u64,
+    pub phnum: u16,
 }
 
 fn read_u16(b: &[u8], off: usize) -> Result<u16> {
@@ -110,16 +135,29 @@ impl Elf64Image {
 
         let mut dyn_va: Option<u64> = None;
         let mut dyn_sz: usize = 0;
+        let mut program_headers = Vec::with_capacity(e_phnum);
 
-        // 1. Map all PT_LOAD segments.
+        // 1. Map all PT_LOAD segments and retain safe program-header metadata.
         for i in 0..e_phnum {
             let ph = e_phoff + i * e_phentsize;
             let p_type = read_u32(bytes, ph)?;
             let p_flags = read_u32(bytes, ph + 4)?;
-            let p_offset = read_u64(bytes, ph + 8)? as usize;
+            let p_offset = read_u64(bytes, ph + 8)?;
             let p_vaddr = read_u64(bytes, ph + 16)?;
-            let p_filesz = read_u64(bytes, ph + 32)? as usize;
+            let p_paddr = read_u64(bytes, ph + 24)?;
+            let p_filesz = read_u64(bytes, ph + 32)?;
             let p_memsz = read_u64(bytes, ph + 40)?;
+            let p_align = read_u64(bytes, ph + 48)?;
+            program_headers.push(Elf64ProgramHeader {
+                p_type,
+                p_flags,
+                p_offset,
+                p_vaddr,
+                p_paddr,
+                p_filesz,
+                p_memsz,
+                p_align,
+            });
 
             match p_type {
                 PT_LOAD => {
@@ -134,21 +172,45 @@ impl Elf64Image {
                     if p_flags & PF_X != 0 {
                         prot |= PROT_EXEC;
                     }
-                    mem.alloc_at(seg_va, p_memsz.max(p_filesz as u64), prot)?;
+                    mem.alloc_at(seg_va, p_memsz.max(p_filesz), prot)?;
                     if p_filesz > 0 {
+                        let filesz = p_filesz as usize;
+                        let off = p_offset as usize;
                         let seg_bytes = bytes
-                            .get(p_offset..p_offset + p_filesz)
+                            .get(off..off + filesz)
                             .ok_or_else(|| anyhow::anyhow!("PT_LOAD out of bounds"))?;
                         mem.write_bytes(seg_va, seg_bytes)?;
                     }
                 }
                 PT_DYNAMIC => {
                     dyn_va = Some(base_va.wrapping_add(p_vaddr));
-                    dyn_sz = p_memsz.max(p_filesz as u64) as usize;
+                    dyn_sz = p_memsz.max(p_filesz) as usize;
                 }
                 _ => {}
             }
         }
+
+        // Materialize a guest-readable copy of the program-header table.
+        let phdr_table_size = e_phnum.saturating_mul(e_phentsize);
+        let preferred_phdr_va = base_va.wrapping_add(e_phoff as u64);
+        let phdr_va = if phdr_table_size == 0 {
+            preferred_phdr_va
+        } else {
+            let mut probe = vec![0u8; phdr_table_size];
+            if mem.read_bytes(preferred_phdr_va, &mut probe).is_ok() {
+                preferred_phdr_va
+            } else {
+                let raw = bytes.get(e_phoff..e_phoff + phdr_table_size).ok_or_else(|| {
+                    anyhow::anyhow!("program-header table out of bounds")
+                })?;
+                let copy_va = mem.malloc_simple(phdr_table_size as u64);
+                if copy_va == 0 {
+                    bail!("failed to allocate guest phdr table");
+                }
+                mem.write_bytes(copy_va, raw)?;
+                copy_va
+            }
+        };
 
         let mut needed_offs = Vec::new();
         let mut strtab_va: Option<u64> = None;
@@ -163,6 +225,9 @@ impl Elf64Image {
         let mut init_va: Option<u64> = None;
         let mut init_array_va: Option<u64> = None;
         let mut init_arraysz: usize = 0;
+        let mut fini_va: Option<u64> = None;
+        let mut fini_array_va: Option<u64> = None;
+        let mut fini_arraysz: usize = 0;
 
         // 2. Parse PT_DYNAMIC table from mapped guest memory.
         if let Some(dva) = dyn_va {
@@ -194,6 +259,17 @@ impl Elf64Image {
                         }
                     }
                     DT_INIT_ARRAYSZ => init_arraysz = val as usize,
+                    DT_FINI => {
+                        if val != 0 {
+                            fini_va = Some(base_va.wrapping_add(val));
+                        }
+                    }
+                    DT_FINI_ARRAY => {
+                        if val != 0 {
+                            fini_array_va = Some(base_va.wrapping_add(val));
+                        }
+                    }
+                    DT_FINI_ARRAYSZ => fini_arraysz = val as usize,
                     _ => {}
                 }
             }
@@ -311,21 +387,19 @@ impl Elf64Image {
             }
         }
 
+        let dt_init = init_va.filter(|&v| v != 0);
+        let dt_init_array = read_fn_array(mem, init_array_va, init_arraysz);
         let mut init_fns = Vec::new();
-        if let Some(iva) = init_va {
-            if iva != 0 {
-                init_fns.push(iva);
-            }
+        if let Some(iva) = dt_init {
+            init_fns.push(iva);
         }
-        if let Some(arr_va) = init_array_va {
-            let count = (init_arraysz / 8).min(512);
-            for i in 0..count {
-                if let Ok(fn_va) = mem.read_u64(arr_va + (i * 8) as u64) {
-                    if fn_va != 0 && fn_va != u64::MAX {
-                        init_fns.push(fn_va);
-                    }
-                }
-            }
+        init_fns.extend(dt_init_array.iter().copied());
+
+        let dt_fini = fini_va.filter(|&v| v != 0);
+        let dt_fini_array = read_fn_array(mem, fini_array_va, fini_arraysz);
+        let mut fini_fns: Vec<u64> = dt_fini_array.iter().rev().copied().collect();
+        if let Some(fva) = dt_fini {
+            fini_fns.push(fva);
         }
 
         let _ = read_i64;
@@ -337,10 +411,51 @@ impl Elf64Image {
             imports,
             reloc_count,
             init_fns,
+            fini_fns,
+            dt_init,
+            dt_init_array,
+            dt_fini,
+            dt_fini_array,
+            program_headers,
+            phdr_va,
+            phnum: e_phnum.min(u16::MAX as usize) as u16,
         })
     }
 }
 
 fn read_i64_from_mem(mem: &GuestMemory, va: u64) -> Result<i64> {
     Ok(mem.read_u64(va)? as i64)
+}
+
+fn read_fn_array(mem: &GuestMemory, va: Option<u64>, size: usize) -> Vec<u64> {
+    let Some(va) = va else {
+        return Vec::new();
+    };
+    let count = (size / 8).min(512);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        if let Ok(fn_va) = mem.read_u64(va + (i as u64) * 8) {
+            if fn_va != 0 && fn_va != u64::MAX {
+                out.push(fn_va);
+            }
+        }
+    }
+    out
+}
+
+impl Elf64Image {
+    /// Stable snapshot of the loaded program headers for safe external inspection.
+    pub fn phdrs(&self) -> &[Elf64ProgramHeader] {
+        &self.program_headers
+    }
+
+    /// First program header matching `p_type`, if any.
+    pub fn find_phdr(&self, p_type: u32) -> Option<&Elf64ProgramHeader> {
+        self.program_headers.iter().find(|ph| ph.p_type == p_type)
+    }
+
+    /// Constructor and destructor addresses in execution order.
+    pub fn lifecycle_fns(&self) -> (Vec<u64>, Vec<u64>) {
+        (self.init_fns.clone(), self.fini_fns.clone())
+    }
 }

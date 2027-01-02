@@ -1473,6 +1473,36 @@ impl Arm64Backend for CraneliftArm64Jit {
                         cpu.x[0] = 0;
                     }
                 }
+                if let Some(call) = hle.pending_phdr_callback.take() {
+                    let saved_cpu = cpu.clone();
+                    let mut pending = Some(call);
+                    while let Some(call) = pending {
+                        let mut worker_cpu = Arm64CpuState::default();
+                        worker_cpu.pc = call.callback;
+                        worker_cpu.sp = saved_cpu.sp;
+                        worker_cpu.x[0] = call.info_va;
+                        worker_cpu.x[1] = call.info_size;
+                        worker_cpu.x[2] = call.data;
+                        worker_cpu.x[30] = EXIT_SENTINEL_VA;
+                        self.run(
+                            &mut worker_cpu,
+                            mem,
+                            syscalls,
+                            hle,
+                            gpu.as_deref_mut(),
+                            angle.as_deref_mut(),
+                            50_000,
+                        )?;
+                        let ret = worker_cpu.x[0];
+                        pending = hle.after_phdr_callback(mem, ret);
+                        if let Some(next) = pending {
+                            hle.pending_phdr_callback = Some(next);
+                        }
+                    }
+                    let result = hle.take_phdr_result();
+                    *cpu = saved_cpu;
+                    cpu.x[0] = result;
+                }
                 cpu.pc = cpu.x[30]; // return to caller LR
                 blocks_executed += 1;
                 continue;
@@ -2787,6 +2817,37 @@ pub mod dynarmic {
                             cpu.x[0] = 0;
                             self.ctx.mem = mem as *mut GuestMemory;
                         }
+                    }
+                    if let Some(call) = hle.pending_phdr_callback.take() {
+                        let saved_cpu = cpu.clone();
+                        let mut pending = Some(call);
+                        while let Some(call) = pending {
+                            let mut worker_cpu = Arm64CpuState::default();
+                            worker_cpu.pc = call.callback;
+                            worker_cpu.sp = saved_cpu.sp;
+                            worker_cpu.x[0] = call.info_va;
+                            worker_cpu.x[1] = call.info_size;
+                            worker_cpu.x[2] = call.data;
+                            worker_cpu.x[30] = EXIT_SENTINEL_VA;
+                            self.run(
+                                &mut worker_cpu,
+                                mem,
+                                syscalls,
+                                hle,
+                                gpu.as_deref_mut(),
+                                angle.as_deref_mut(),
+                                50_000,
+                            )?;
+                            let ret = worker_cpu.x[0];
+                            pending = hle.after_phdr_callback(mem, ret);
+                            if let Some(next) = pending {
+                                hle.pending_phdr_callback = Some(next);
+                            }
+                        }
+                        let result = hle.take_phdr_result();
+                        *cpu = saved_cpu;
+                        cpu.x[0] = result;
+                        self.ctx.mem = mem as *mut GuestMemory;
                     }
                     cpu.pc = cpu.x[30];
                     steps += 1;

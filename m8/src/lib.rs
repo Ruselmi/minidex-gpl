@@ -42,6 +42,17 @@ pub const DEFAULT_STACK_SIZE: u64 = 0x0010_0000; // 1 MiB
 const NEXT_SO_BASE_START: u64 = 0x1000_0000;
 const SO_BASE_STRIDE: u64 = 0x0100_0000; // 16 MiB per shared library
 
+/// Snapshot of one loaded shared object's execution metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedObjectMetadata {
+    pub name: String,
+    pub base_va: u64,
+    pub phdr_va: u64,
+    pub phnum: u16,
+    pub init_fns: Vec<u64>,
+    pub fini_fns: Vec<u64>,
+}
+
 pub struct M8Runtime {
     pub cpu: Arm64CpuState,
     pub mem: GuestMemory,
@@ -56,6 +67,7 @@ pub struct M8Runtime {
     pub angle: AngleProbe,
     pub loaded_libs: Vec<(String, Elf64Image)>,
     next_so_base: u64,
+    fini_ran: bool,
 }
 
 impl M8Runtime {
@@ -88,6 +100,7 @@ impl M8Runtime {
             angle,
             loaded_libs: Vec::new(),
             next_so_base: NEXT_SO_BASE_START,
+            fini_ran: false,
         })
     }
 
@@ -122,6 +135,14 @@ impl M8Runtime {
             &self.hle.global_exports,
         )?;
         self.hle.register_exports(&img.exports);
+        self.hle.register_loaded_module(
+            &mut self.mem,
+            name,
+            img.base_va,
+            img.phdr_va,
+            img.phnum,
+        );
+        self.fini_ran = false;
 
         for &init_va in &img.init_fns {
             self.call(init_va, 100_000)?;
@@ -136,6 +157,40 @@ impl M8Runtime {
 
         self.loaded_libs.push((name.to_string(), img.clone()));
         Ok(img)
+    }
+
+    /// Safe snapshot of loaded-object metadata without exposing mutable references.
+    pub fn loaded_object_metadata(&self) -> Vec<LoadedObjectMetadata> {
+        self.loaded_libs
+            .iter()
+            .map(|(name, img)| LoadedObjectMetadata {
+                name: name.clone(),
+                base_va: img.base_va,
+                phdr_va: img.phdr_va,
+                phnum: img.phnum,
+                init_fns: img.init_fns.clone(),
+                fini_fns: img.fini_fns.clone(),
+            })
+            .collect()
+    }
+
+    /// Run `DT_FINI_ARRAY` (reverse order) then `DT_FINI` for loaded objects in
+    /// reverse load order. Runs at most once per load generation.
+    pub fn run_loaded_fini(&mut self) -> Result<()> {
+        if self.fini_ran {
+            return Ok(());
+        }
+        let mut calls = Vec::new();
+        for (_, img) in self.loaded_libs.iter().rev() {
+            calls.extend(img.fini_fns.iter().copied());
+        }
+        self.fini_ran = true;
+        for va in calls {
+            if va != 0 {
+                self.call(va, 100_000)?;
+            }
+        }
+        Ok(())
     }
 
     /// Load assets and all `lib/arm64-v8a/*.so` libraries from an APK bundle,

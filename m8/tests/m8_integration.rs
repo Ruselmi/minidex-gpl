@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use minidex_m8::elf64::{
-    Elf64Image, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_JMPREL, DT_NEEDED, DT_NULL, DT_PLTRELSZ,
-    DT_RELA, DT_RELAENT, DT_RELASZ, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, ELFCLASS64,
-    ELFDATA2LSB, ELF_MAGIC, EM_AARCH64, PF_R, PF_W, PF_X, PT_DYNAMIC, PT_LOAD,
-    R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE,
+    Elf64Image, DT_FINI, DT_FINI_ARRAY, DT_FINI_ARRAYSZ, DT_INIT, DT_INIT_ARRAY, DT_INIT_ARRAYSZ,
+    DT_JMPREL, DT_NEEDED, DT_NULL, DT_PLTRELSZ, DT_RELA, DT_RELAENT, DT_RELASZ, DT_STRSZ,
+    DT_STRTAB, DT_SYMENT, DT_SYMTAB, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_AARCH64, PF_R, PF_W,
+    PF_X, PT_DYNAMIC, PT_LOAD, R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE,
 };
 use minidex_m8::memory::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use minidex_m8::M8Runtime;
@@ -2920,4 +2920,248 @@ fn android_shell_package_manager_intent_clipboard_and_webview() {
     let eval_count = wv.eval_js("console.log('ok')");
     assert_eq!(eval_count, 1);
     let _ = wv.webview2_available();
+}
+
+
+fn adr_insn(rd: u32, delta: i32) -> u32 {
+    let imm = (delta as u32) & 0x1F_FFFF;
+    let immlo = imm & 3;
+    let immhi = (imm >> 2) & 0x7_FFFF;
+    0x1000_0000 | (immlo << 29) | (immhi << 5) | rd
+}
+
+fn str_u64(rt: u32, rn: u32, off_bytes: u32) -> u32 {
+    0xF900_0000 | ((off_bytes / 8) << 10) | (rn << 5) | rt
+}
+
+fn add_imm(rd: u32, rn: u32, imm: u32) -> u32 {
+    0x9100_0000 | ((imm & 0xFFF) << 10) | (rn << 5) | rd
+}
+
+fn push_mov64(c: &mut Vec<u32>, rd: u32, value: u64) {
+    c.push(movz64(rd, (value & 0xFFFF) as u16, 0));
+    for hw in 1..4 {
+        let chunk = ((value >> (16 * hw)) & 0xFFFF) as u16;
+        if chunk != 0 {
+            c.push(movk64(rd, chunk, hw));
+        }
+    }
+}
+
+fn write_marker_fn(buf: &mut [u8], off: usize, tag: u16) {
+    let delta = 0x0900i32 - off as i32;
+    let insns = [
+        adr_insn(9, delta),
+        0xF940_012A,        // LDR X10, [X9]
+        movz64(11, tag, 0),
+        0xF800_854B,        // STR X11, [X10], #8
+        0xF900_012A,        // STR X10, [X9]
+        0xD65F_03C0,        // RET
+    ];
+    for (i, w) in insns.iter().enumerate() {
+        buf[off + i * 4..off + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+fn build_lifecycle_elf64() -> Vec<u8> {
+    let mut buf = vec![0u8; 0x1000];
+    buf[0..4].copy_from_slice(&ELF_MAGIC);
+    buf[4] = ELFCLASS64;
+    buf[5] = ELFDATA2LSB;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    let write_ph = |b: &mut [u8], off: usize, p_type: u32, p_flags: u32, p_off: u64, p_va: u64, p_sz: u64| {
+        b[off..off + 4].copy_from_slice(&p_type.to_le_bytes());
+        b[off + 4..off + 8].copy_from_slice(&p_flags.to_le_bytes());
+        b[off + 8..off + 16].copy_from_slice(&p_off.to_le_bytes());
+        b[off + 16..off + 24].copy_from_slice(&p_va.to_le_bytes());
+        b[off + 24..off + 32].copy_from_slice(&p_va.to_le_bytes());
+        b[off + 32..off + 40].copy_from_slice(&p_sz.to_le_bytes());
+        b[off + 40..off + 48].copy_from_slice(&p_sz.to_le_bytes());
+        b[off + 48..off + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    };
+    write_ph(&mut buf, 0x40, PT_LOAD, PF_R | PF_W | PF_X, 0, 0, 0x1000);
+    write_ph(&mut buf, 0x78, PT_DYNAMIC, PF_R | PF_W, 0x0700, 0x0700, 0x0100);
+
+    for (off, tag) in [
+        (0x0200usize, 1u16), // DT_INIT
+        (0x0240, 2),         // init_array[0]
+        (0x0280, 3),         // init_array[1]
+        (0x02C0, 4),         // fini_array[0] (runs second)
+        (0x0300, 5),         // fini_array[1] (runs first)
+        (0x0340, 6),         // DT_FINI
+    ] {
+        write_marker_fn(&mut buf, off, tag);
+    }
+
+    // relocations: init/fini arrays and the log pointer at 0x0900.
+    let mut rela = Vec::new();
+    for (at, addend) in [
+        (0x0600u64, 0x0240u64),
+        (0x0608, 0x0280),
+        (0x0620, 0x02C0),
+        (0x0628, 0x0300),
+        (0x0900, 0x0910),
+    ] {
+        push_u64(&mut rela, at);
+        push_u64(&mut rela, R_AARCH64_RELATIVE as u64);
+        push_u64(&mut rela, addend);
+    }
+    buf[0x0500..0x0500 + rela.len()].copy_from_slice(&rela);
+
+    let mut dyn_tbl = Vec::new();
+    for (tag, val) in [
+        (DT_RELA, 0x0500u64),
+        (DT_RELASZ, rela.len() as u64),
+        (DT_RELAENT, 24u64),
+        (DT_INIT, 0x0200u64),
+        (DT_INIT_ARRAY, 0x0600u64),
+        (DT_INIT_ARRAYSZ, 16u64),
+        (DT_FINI_ARRAY, 0x0620u64),
+        (DT_FINI_ARRAYSZ, 16u64),
+        (DT_FINI, 0x0340u64),
+        (DT_NULL, 0u64),
+    ] {
+        push_u64(&mut dyn_tbl, tag as u64);
+        push_u64(&mut dyn_tbl, val);
+    }
+    buf[0x0700..0x0700 + dyn_tbl.len()].copy_from_slice(&dyn_tbl);
+    buf
+}
+
+#[test]
+fn elf64_init_fini_metadata_and_execution_order() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let img = rt.load_arm64_so("liblife.so", &build_lifecycle_elf64()).unwrap();
+    let base = img.base_va;
+
+    assert_eq!(img.dt_init, Some(base + 0x0200));
+    assert_eq!(img.dt_init_array, vec![base + 0x0240, base + 0x0280]);
+    assert_eq!(img.init_fns, vec![base + 0x0200, base + 0x0240, base + 0x0280]);
+    assert_eq!(img.dt_fini_array, vec![base + 0x02C0, base + 0x0300]);
+    assert_eq!(img.dt_fini, Some(base + 0x0340));
+    assert_eq!(img.fini_fns, vec![base + 0x0300, base + 0x02C0, base + 0x0340]);
+    assert_eq!(img.phnum, 2);
+    assert_eq!(img.phdrs().len(), 2);
+    assert!(img.find_phdr(PT_LOAD).is_some());
+    assert!(img.find_phdr(PT_DYNAMIC).is_some());
+    assert_eq!(img.phdr_va, base + 0x40);
+
+    let meta = rt.loaded_object_metadata();
+    assert_eq!(meta.len(), 1);
+    assert_eq!(meta[0].name, "liblife.so");
+    assert_eq!(meta[0].fini_fns, img.fini_fns);
+    assert_eq!(rt.hle.loaded_modules()[0].phdr_va, img.phdr_va);
+
+    let log_start = base + 0x0910;
+    let after_init_ptr = rt.mem.read_u64(base + 0x0900).unwrap();
+    assert_eq!(after_init_ptr, log_start + 3 * 8);
+    for (i, expected) in [1u64, 2, 3].iter().enumerate() {
+        assert_eq!(rt.mem.read_u64(log_start + i as u64 * 8).unwrap(), *expected);
+    }
+
+    rt.run_loaded_fini().unwrap();
+    rt.run_loaded_fini().unwrap(); // idempotent within one load generation
+    let after_fini_ptr = rt.mem.read_u64(base + 0x0900).unwrap();
+    assert_eq!(after_fini_ptr, log_start + 6 * 8);
+    let tags: Vec<u64> = (0..6u64)
+        .map(|i| rt.mem.read_u64(log_start + i * 8).unwrap())
+        .collect();
+    assert_eq!(tags, vec![1, 2, 3, 5, 4, 6]);
+}
+
+fn emit_phdr_callback(rt: &mut M8Runtime, va: u64, stop_after_first: bool) {
+    let mut cb = vec![
+        ldr_u64(9, 2, 0),     // X9 = *data (write pointer)
+        ldr_u64(10, 0, 0),    // dlpi_addr
+        str_u64(10, 9, 0),
+        ldr_u64(11, 0, 24),   // dlpi_phnum (zero-padded u16 in 64-byte struct)
+        str_u64(11, 9, 8),
+        ldr_u64(11, 0, 16),   // dlpi_phdr
+        str_u64(11, 9, 16),
+        ldr_u64(11, 0, 8),    // dlpi_name
+        str_u64(11, 9, 24),
+        add_imm(9, 9, 32),
+        str_u64(9, 2, 0),
+        movz64(0, if stop_after_first { 7 } else { 0 }, 0),
+        0xD65F_03C0,
+    ];
+    emit_code(rt, va, &mut cb);
+}
+
+fn emit_dl_iterate_caller(rt: &mut M8Runtime, va: u64, callback_va: u64, dl_slot: u64, data_va: u64) {
+    let mut c = vec![stp_pre(29, 30, -2)];
+    push_mov64(&mut c, 0, callback_va);
+    push_mov64(&mut c, 1, data_va);
+    push_mov64(&mut c, 9, dl_slot);
+    c.push(blr(9));
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+    emit_code(rt, va, &c);
+}
+
+#[test]
+fn dl_iterate_phdr_enumerates_loaded_objects_and_honors_early_stop() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let img_a = rt.load_arm64_so("libalpha.so", &build_libmath_elf64()).unwrap();
+    let img_b = rt.load_arm64_so("libbeta.so", &build_libmath_elf64()).unwrap();
+    assert_eq!(rt.hle.loaded_modules().len(), 2);
+    assert_eq!(rt.hle.loaded_modules()[0].base_va, img_a.base_va);
+    assert_eq!(rt.hle.loaded_modules()[1].base_va, img_b.base_va);
+
+    let dl_slot = rt.mem.allocate_hle_slot("dl_iterate_phdr").unwrap();
+    let data_va = 0x0050_0000u64;
+    let entries_va = 0x0050_1000u64;
+    rt.mem
+        .alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE)
+        .unwrap();
+
+    // Full enumeration.
+    emit_phdr_callback(&mut rt, 0x0040_1000, false);
+    emit_dl_iterate_caller(&mut rt, 0x0040_2000, 0x0040_1000, dl_slot, data_va);
+    rt.mem.write_u64(data_va, entries_va).unwrap();
+    rt.call(0x0040_2000, 10_000).unwrap();
+    assert_eq!(rt.cpu.x[0], 0);
+    let end_ptr = rt.mem.read_u64(data_va).unwrap();
+    assert_eq!((end_ptr - entries_va) / 32, 2);
+
+    let entries: Vec<(u64, u64, u64, u64)> = (0..2)
+        .map(|i| {
+            let p = entries_va + i * 32;
+            (
+                rt.mem.read_u64(p).unwrap(),
+                rt.mem.read_u64(p + 8).unwrap(),
+                rt.mem.read_u64(p + 16).unwrap(),
+                rt.mem.read_u64(p + 24).unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(entries[0].0, img_a.base_va);
+    assert_eq!(entries[1].0, img_b.base_va);
+    assert_eq!(entries[0].1, img_a.phnum as u64);
+    assert_eq!(entries[1].1, img_b.phnum as u64);
+    assert_eq!(entries[0].2, img_a.phdr_va);
+    assert_eq!(entries[1].2, img_b.phdr_va);
+    assert_eq!(rt.mem.read_cstr(entries[0].3, 64).unwrap(), "libalpha.so");
+    assert_eq!(rt.mem.read_cstr(entries[1].3, 64).unwrap(), "libbeta.so");
+    assert_eq!(rt.mem.read_u32(entries[0].2).unwrap(), PT_LOAD);
+    // dlpi_adds / dlpi_subs live after phnum in the 64-byte bionic struct.
+    // The first info struct was overwritten by the second iteration; verifying
+    // count and pointer validity above is sufficient for callback enumeration.
+
+    // Early stop: callback returning non-zero stops iteration and propagates result.
+    emit_phdr_callback(&mut rt, 0x0040_1400, true);
+    emit_dl_iterate_caller(&mut rt, 0x0040_2400, 0x0040_1400, dl_slot, data_va);
+    rt.mem.write_u64(data_va, entries_va).unwrap();
+    rt.call(0x0040_2400, 10_000).unwrap();
+    assert_eq!(rt.cpu.x[0], 7);
+    let stop_ptr = rt.mem.read_u64(data_va).unwrap();
+    assert_eq!((stop_ptr - entries_va) / 32, 1);
 }

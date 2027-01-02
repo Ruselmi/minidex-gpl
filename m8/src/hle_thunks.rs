@@ -344,6 +344,53 @@ struct MediaExtractorState {
     selected: Option<u64>,
 }
 
+/// Safe guest-visible metadata for one loaded shared object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedModuleInfo {
+    pub name: String,
+    pub name_va: u64,
+    pub base_va: u64,
+    pub phdr_va: u64,
+    pub phnum: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingPhdrCallback {
+    pub callback: u64,
+    pub data: u64,
+    pub info_va: u64,
+    pub info_size: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PhdrIterState {
+    callback: u64,
+    data: u64,
+    info_va: u64,
+    index: usize,
+    finished: bool,
+    result: u64,
+}
+
+pub const DL_PHDR_INFO_SIZE: u64 = 64;
+
+fn write_dl_phdr_info(
+    mem: &mut GuestMemory,
+    info_va: u64,
+    module: &LoadedModuleInfo,
+    adds: u64,
+    subs: u64,
+) {
+    let mut info = [0u8; DL_PHDR_INFO_SIZE as usize];
+    info[0..8].copy_from_slice(&module.base_va.to_le_bytes());
+    info[8..16].copy_from_slice(&module.name_va.to_le_bytes());
+    info[16..24].copy_from_slice(&module.phdr_va.to_le_bytes());
+    info[24..26].copy_from_slice(&module.phnum.to_le_bytes());
+    info[32..40].copy_from_slice(&adds.to_le_bytes());
+    info[40..48].copy_from_slice(&subs.to_le_bytes());
+    let _ = mem.write_bytes(info_va, &info);
+}
+
 pub struct HleRegistry {
     pub android_logs: Vec<(i32, String, String)>,
     pub call_count: u64,
@@ -376,6 +423,9 @@ pub struct HleRegistry {
     pub abort_message: String,
     pub min_log_priority: i32,
     dl_handles: HashMap<u64, String>,
+    loaded_modules: Vec<LoadedModuleInfo>,
+    phdr_iter: Option<PhdrIterState>,
+    pub pending_phdr_callback: Option<PendingPhdrCallback>,
     next_dl_handle: u64,
     vk: Option<VulkanHostBridge>,
     vk_probed: bool,
@@ -444,6 +494,9 @@ impl HleRegistry {
             abort_message: String::new(),
             min_log_priority: 2,
             dl_handles: HashMap::new(),
+            loaded_modules: Vec::new(),
+            phdr_iter: None,
+            pending_phdr_callback: None,
             next_dl_handle: 2,
             vk: None,
             vk_probed: false,
@@ -677,6 +730,131 @@ impl HleRegistry {
     pub fn register_exports(&mut self, exports: &HashMap<String, u64>) {
         for (k, &v) in exports {
             self.global_exports.insert(k.clone(), v);
+        }
+    }
+
+    /// Record loaded-object metadata used by `dl_iterate_phdr` and safe host inspection.
+    pub fn register_loaded_module(
+        &mut self,
+        mem: &mut GuestMemory,
+        name: &str,
+        base_va: u64,
+        phdr_va: u64,
+        phnum: u16,
+    ) {
+        if let Some(existing) = self.loaded_modules.iter_mut().find(|m| m.name == name) {
+            existing.base_va = base_va;
+            existing.phdr_va = phdr_va;
+            existing.phnum = phnum;
+            return;
+        }
+        let name_va = if name.is_empty() {
+            0
+        } else {
+            self.alloc_string(mem, name)
+        };
+        self.loaded_modules.push(LoadedModuleInfo {
+            name: name.to_string(),
+            name_va,
+            base_va,
+            phdr_va,
+            phnum,
+        });
+    }
+
+    /// Snapshot of loaded modules in load order, safe to read while the registry is borrowed.
+    pub fn loaded_modules(&self) -> &[LoadedModuleInfo] {
+        &self.loaded_modules
+    }
+
+    fn begin_dl_iterate_phdr(
+        &mut self,
+        mem: &mut GuestMemory,
+        callback: u64,
+        data: u64,
+    ) -> u64 {
+        if callback == 0
+            || self.phdr_iter.is_some()
+            || self.pending_phdr_callback.is_some()
+            || self.loaded_modules.is_empty()
+        {
+            return 0;
+        }
+        let info_va = mem.malloc_simple(DL_PHDR_INFO_SIZE);
+        if info_va == 0 {
+            return 0;
+        }
+        let adds = self.loaded_modules.len() as u64;
+        let module = self.loaded_modules[0].clone();
+        write_dl_phdr_info(mem, info_va, &module, adds, 0);
+        self.phdr_iter = Some(PhdrIterState {
+            callback,
+            data,
+            info_va,
+            index: 0,
+            finished: false,
+            result: 0,
+        });
+        self.pending_phdr_callback = Some(PendingPhdrCallback {
+            callback,
+            data,
+            info_va,
+            info_size: DL_PHDR_INFO_SIZE,
+        });
+        0
+    }
+
+    /// Advance the pending `dl_iterate_phdr` state after the guest callback returned `ret`.
+    pub fn after_phdr_callback(
+        &mut self,
+        mem: &mut GuestMemory,
+        ret: u64,
+    ) -> Option<PendingPhdrCallback> {
+        if self.phdr_iter.is_none() {
+            return None;
+        }
+        if ret != 0 {
+            if let Some(state) = self.phdr_iter.as_mut() {
+                state.result = ret;
+                state.finished = true;
+            }
+            self.pending_phdr_callback = None;
+            return None;
+        }
+        let next = self.phdr_iter.as_ref().map(|s| s.index + 1).unwrap_or(0);
+        if next >= self.loaded_modules.len() {
+            if let Some(state) = self.phdr_iter.as_mut() {
+                state.result = 0;
+                state.finished = true;
+            }
+            self.pending_phdr_callback = None;
+            return None;
+        }
+        let (callback, data, info_va) = {
+            let state = self.phdr_iter.as_mut().expect("checked above");
+            state.index = next;
+            (state.callback, state.data, state.info_va)
+        };
+        let adds = self.loaded_modules.len() as u64;
+        let module = self.loaded_modules[next].clone();
+        write_dl_phdr_info(mem, info_va, &module, adds, 0);
+        let pending = PendingPhdrCallback {
+            callback,
+            data,
+            info_va,
+            info_size: DL_PHDR_INFO_SIZE,
+        };
+        self.pending_phdr_callback = Some(pending);
+        Some(pending)
+    }
+
+    /// Consume the final `dl_iterate_phdr` return value after callback enumeration ends.
+    pub fn take_phdr_result(&mut self) -> u64 {
+        self.pending_phdr_callback = None;
+        match self.phdr_iter.take() {
+            Some(state) if state.finished => state.result,
+            Some(_) => 0,
+            None => 0,
         }
     }
 
@@ -943,6 +1121,11 @@ impl HleRegistry {
                 }
             }
             "dlclose" | "dlerror" => 0,
+            "dl_iterate_phdr" => {
+                let callback = cpu.x[0];
+                let data = cpu.x[1];
+                self.begin_dl_iterate_phdr(mem, callback, data)
+            }
 
             // bionic errno + networking libc thunks (offline/sane failure mapping)
             "__errno" | "__errno_location" => self.errno_ptr(mem),
