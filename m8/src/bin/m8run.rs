@@ -15,6 +15,7 @@ use minidex_m8::live_window::{
     run_live_window, run_software_window, LiveWindowConfig, SoftwareWindowConfig,
 };
 use minidex_m8::memory::{PROT_EXEC, PROT_READ, PROT_WRITE};
+use minidex_m8::native_lib::LoadedNativeLib;
 use minidex_m8::M8Runtime;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -379,6 +380,7 @@ fn main() -> Result<()> {
     let mut launcher_mode = false;
     let mut headless = false;
     let mut offline = false;
+    let mut native_lib_check = false;
     let mut launcher_events: Vec<HeadlessEvent> = Vec::new();
     let mut install_dir = PathBuf::from("m8_launcher_downloads");
     let mut i = 1;
@@ -400,6 +402,10 @@ fn main() -> Result<()> {
             }
             "--offline" => {
                 offline = true;
+                i += 1;
+            }
+            "--native-lib-check" => {
+                native_lib_check = true;
                 i += 1;
             }
             "--click" if i + 1 < args.len() => {
@@ -458,6 +464,16 @@ fn main() -> Result<()> {
             }
             _ => i += 1,
         }
+    }
+
+    if native_lib_check {
+        let loaded = LoadedNativeLib::load()?;
+        println!(
+            "[NATIVE] loaded={} | origin={}",
+            loaded.path().display(),
+            loaded.origin().label()
+        );
+        return Ok(());
     }
 
     if launcher_mode {

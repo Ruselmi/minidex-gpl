@@ -18,6 +18,7 @@ pub mod live_window;
 pub mod media_codec;
 pub mod memory;
 pub mod native_activity;
+pub mod native_lib;
 pub mod net_http;
 pub mod sqlite_store;
 pub mod syscall_bionic;
