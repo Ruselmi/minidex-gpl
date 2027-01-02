@@ -50,3 +50,11 @@ pub mod view_root;
 pub mod activity_stack;
 pub mod binder_full;
 pub mod services_lifecycle;
+
+pub mod drawable_render;
+pub mod accessibility;
+pub mod anr_trace;
+pub mod intent_filter;
+pub mod apk_install;
+pub mod webview_activity;
+pub mod lifecycle_host;
