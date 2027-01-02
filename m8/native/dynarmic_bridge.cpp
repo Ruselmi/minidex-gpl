@@ -64,6 +64,32 @@ public:
         MemoryWrite64(vaddr + 8, value[1]);
     }
 
+    bool MemoryWriteExclusive8(Dynarmic::A64::VAddr vaddr, std::uint8_t value, std::uint8_t expected) override {
+        if (MemoryRead8(vaddr) != expected) return false;
+        MemoryWrite8(vaddr, value);
+        return true;
+    }
+    bool MemoryWriteExclusive16(Dynarmic::A64::VAddr vaddr, std::uint16_t value, std::uint16_t expected) override {
+        if (MemoryRead16(vaddr) != expected) return false;
+        MemoryWrite16(vaddr, value);
+        return true;
+    }
+    bool MemoryWriteExclusive32(Dynarmic::A64::VAddr vaddr, std::uint32_t value, std::uint32_t expected) override {
+        if (MemoryRead32(vaddr) != expected) return false;
+        MemoryWrite32(vaddr, value);
+        return true;
+    }
+    bool MemoryWriteExclusive64(Dynarmic::A64::VAddr vaddr, std::uint64_t value, std::uint64_t expected) override {
+        if (MemoryRead64(vaddr) != expected) return false;
+        MemoryWrite64(vaddr, value);
+        return true;
+    }
+    bool MemoryWriteExclusive128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value, Dynarmic::A64::Vector expected) override {
+        if (MemoryRead128(vaddr) != expected) return false;
+        MemoryWrite128(vaddr, value);
+        return true;
+    }
+
     void InterpreterFallback(Dynarmic::A64::VAddr, std::size_t) override {}
     void CallSVC(std::uint32_t swi) override {
         if (cb_.call_svc) cb_.call_svc(cb_.ctx, swi);
