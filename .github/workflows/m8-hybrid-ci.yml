@@ -45,7 +45,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ libboost-dev libfmt-dev libvulkan1 mesa-vulkan-drivers
       - name: Build C++ Dynarmic A64 bridge
         run: |
-          cmake -S m8/native -B m8/native/build -G Ninja -DM8_FETCH_DYNARMIC=ON
+          cmake -S m8/native -B m8/native/build -G Ninja -DM8_FETCH_DYNARMIC=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build m8/native/build -j
       - name: Build and check minidex-m8 with dynarmic-ffi
         env:
