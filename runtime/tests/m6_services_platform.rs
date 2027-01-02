@@ -263,7 +263,7 @@ mod unix_mocks {
             &[pm.clone(), Value::Int(0)],
         );
         let size = call(&mut vm, "Ljava/util/ArrayList;", "size", "()I", &[list.clone()]);
-        assert_eq!(size, Value::Int(2));
+        assert!(matches!(size, Value::Int(2)), "unexpected size: {size:?}");
         let first = call(
             &mut vm,
             "Ljava/util/ArrayList;",
