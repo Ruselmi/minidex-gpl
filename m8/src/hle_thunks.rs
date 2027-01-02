@@ -5,6 +5,7 @@
 
 use crate::angle_gles::AngleGles;
 use crate::arm64_jit::Arm64CpuState;
+use crate::game_runtime::{AudioState, InputEvent, InputQueueState, PthreadState, AINPUT_EVENT_TYPE_KEY, AINPUT_EVENT_TYPE_MOTION};
 use crate::gpu_hw::HardwareGpu;
 use crate::jni_bridge::JniGuestState;
 use crate::memory::GuestMemory;
@@ -22,6 +23,9 @@ pub struct HleRegistry {
     pub vk_instances: u64,
     pub assets: HashMap<String, Vec<u8>>,
     pub jni: JniGuestState,
+    pub pthread: PthreadState,
+    pub audio: AudioState,
+    pub input: InputQueueState,
     open_assets: HashMap<u64, OpenAsset>,
     next_asset_handle: u64,
 }
@@ -34,6 +38,9 @@ impl HleRegistry {
             vk_instances: 0,
             assets: HashMap::new(),
             jni: JniGuestState::new(),
+            pthread: PthreadState::new(),
+            audio: AudioState::new(),
+            input: InputQueueState::new(),
             open_assets: HashMap::new(),
             next_asset_handle: 1,
         }
@@ -265,6 +272,287 @@ impl HleRegistry {
                 }
                 0
             }
+            "glUniform1i" => {
+                if let Some(a) = angle {
+                    a.gl_uniform_1i(cpu.x[0] as i32, cpu.x[1] as i32);
+                }
+                0
+            }
+            "glUniform2f" => {
+                if let Some(a) = angle {
+                    a.gl_uniform_2f(
+                        cpu.x[0] as i32,
+                        f32::from_bits(cpu.v[0] as u32),
+                        f32::from_bits(cpu.v[1] as u32),
+                    );
+                }
+                0
+            }
+            "glUniform3f" => {
+                if let Some(a) = angle {
+                    a.gl_uniform_3f(
+                        cpu.x[0] as i32,
+                        f32::from_bits(cpu.v[0] as u32),
+                        f32::from_bits(cpu.v[1] as u32),
+                        f32::from_bits(cpu.v[2] as u32),
+                    );
+                }
+                0
+            }
+            "glUniformMatrix4fv" => {
+                if let Some(a) = angle {
+                    let loc = cpu.x[0] as i32;
+                    let count = (cpu.x[1] as usize).min(256);
+                    let transpose = cpu.x[2] != 0;
+                    let ptr = cpu.x[3];
+                    let nf = count * 16;
+                    let mut mats = vec![0f32; nf];
+                    for i in 0..nf {
+                        let bits = mem.read_u32(ptr + (i * 4) as u64).unwrap_or(0);
+                        mats[i] = f32::from_bits(bits);
+                    }
+                    a.gl_uniform_matrix_4fv(loc, count as i32, transpose, &mats);
+                }
+                0
+            }
+            "glDepthFunc" => {
+                if let Some(a) = angle {
+                    a.gl_depth_func(cpu.x[0] as u32);
+                }
+                0
+            }
+            "glDepthMask" => {
+                if let Some(a) = angle {
+                    a.gl_depth_mask(cpu.x[0] != 0);
+                }
+                0
+            }
+            "glClearDepthf" => {
+                if let Some(a) = angle {
+                    a.gl_clear_depthf(f32::from_bits(cpu.v[0] as u32));
+                }
+                0
+            }
+            "glCullFace" => {
+                if let Some(a) = angle {
+                    a.gl_cull_face(cpu.x[0] as u32);
+                }
+                0
+            }
+            "glFrontFace" => {
+                if let Some(a) = angle {
+                    a.gl_front_face(cpu.x[0] as u32);
+                }
+                0
+            }
+            "glScissor" => {
+                if let Some(a) = angle {
+                    a.gl_scissor(cpu.x[0] as i32, cpu.x[1] as i32, cpu.x[2] as i32, cpu.x[3] as i32);
+                }
+                0
+            }
+            "glGenFramebuffers" => {
+                if let Some(a) = angle {
+                    let n = (cpu.x[0] as usize).min(64);
+                    let out_ptr = cpu.x[1];
+                    let ids = a.gl_gen_framebuffers(n);
+                    for (i, id) in ids.iter().enumerate() {
+                        let _ = mem.write_u32(out_ptr + (i * 4) as u64, *id);
+                    }
+                }
+                0
+            }
+            "glBindFramebuffer" => {
+                if let Some(a) = angle {
+                    a.gl_bind_framebuffer(cpu.x[0] as u32, cpu.x[1] as u32);
+                }
+                0
+            }
+            "glFramebufferTexture2D" => {
+                if let Some(a) = angle {
+                    a.gl_framebuffer_texture_2d(
+                        cpu.x[0] as u32,
+                        cpu.x[1] as u32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as u32,
+                        cpu.x[4] as i32,
+                    );
+                }
+                0
+            }
+            "glCheckFramebufferStatus" => angle
+                .map(|a| a.gl_check_framebuffer_status(cpu.x[0] as u32) as u64)
+                .unwrap_or(0),
+            "glDeleteFramebuffers" => {
+                if let Some(a) = angle {
+                    let n = (cpu.x[0] as usize).min(64);
+                    let ptr = cpu.x[1];
+                    let ids: Vec<u32> = (0..n).filter_map(|i| mem.read_u32(ptr + (i * 4) as u64).ok()).collect();
+                    a.gl_delete_framebuffers(&ids);
+                }
+                0
+            }
+            "glGenRenderbuffers" => {
+                if let Some(a) = angle {
+                    let n = (cpu.x[0] as usize).min(64);
+                    let out_ptr = cpu.x[1];
+                    let ids = a.gl_gen_renderbuffers(n);
+                    for (i, id) in ids.iter().enumerate() {
+                        let _ = mem.write_u32(out_ptr + (i * 4) as u64, *id);
+                    }
+                }
+                0
+            }
+            "glBindRenderbuffer" => {
+                if let Some(a) = angle {
+                    a.gl_bind_renderbuffer(cpu.x[0] as u32, cpu.x[1] as u32);
+                }
+                0
+            }
+            "glRenderbufferStorage" => {
+                if let Some(a) = angle {
+                    a.gl_renderbuffer_storage(cpu.x[0] as u32, cpu.x[1] as u32, cpu.x[2] as i32, cpu.x[3] as i32);
+                }
+                0
+            }
+            "glFramebufferRenderbuffer" => {
+                if let Some(a) = angle {
+                    a.gl_framebuffer_renderbuffer(cpu.x[0] as u32, cpu.x[1] as u32, cpu.x[2] as u32, cpu.x[3] as u32);
+                }
+                0
+            }
+            "glActiveTexture" => {
+                if let Some(a) = angle {
+                    a.gl_active_texture(cpu.x[0] as u32);
+                }
+                0
+            }
+            "glGenerateMipmap" => {
+                if let Some(a) = angle {
+                    a.gl_generate_mipmap(cpu.x[0] as u32);
+                }
+                0
+            }
+            "glDeleteBuffers" => {
+                if let Some(a) = angle {
+                    let n = (cpu.x[0] as usize).min(64);
+                    let ptr = cpu.x[1];
+                    let ids: Vec<u32> = (0..n).filter_map(|i| mem.read_u32(ptr + (i * 4) as u64).ok()).collect();
+                    a.gl_delete_buffers(&ids);
+                }
+                0
+            }
+            "glDeleteTextures" => {
+                if let Some(a) = angle {
+                    let n = (cpu.x[0] as usize).min(64);
+                    let ptr = cpu.x[1];
+                    let ids: Vec<u32> = (0..n).filter_map(|i| mem.read_u32(ptr + (i * 4) as u64).ok()).collect();
+                    a.gl_delete_textures(&ids);
+                }
+                0
+            }
+            "glDeleteShader" => {
+                if let Some(a) = angle {
+                    a.gl_delete_shader(cpu.x[0] as u32);
+                }
+                0
+            }
+            "glDeleteProgram" => {
+                if let Some(a) = angle {
+                    a.gl_delete_program(cpu.x[0] as u32);
+                }
+                0
+            }
+
+            // pthread TLS & mutex HLE
+            "pthread_key_create" => {
+                let key = self.pthread.key_create();
+                if cpu.x[0] != 0 {
+                    let _ = mem.write_u32(cpu.x[0], key);
+                }
+                0
+            }
+            "pthread_setspecific" => self.pthread.setspecific(cpu.x[0] as u32, cpu.x[1]) as u64,
+            "pthread_getspecific" => self.pthread.getspecific(cpu.x[0] as u32),
+            "pthread_mutex_init" => self.pthread.mutex_init(cpu.x[0]) as u64,
+            "pthread_mutex_lock" => self.pthread.mutex_lock(cpu.x[0]) as u64,
+            "pthread_mutex_unlock" => self.pthread.mutex_unlock(cpu.x[0]) as u64,
+            "pthread_mutex_destroy" => self.pthread.mutex_destroy(cpu.x[0]) as u64,
+            "sched_yield" => 0,
+
+            // AAudio / OpenSL ES HLE
+            "AAudio_createStreamBuilder" => {
+                let out_ptr = cpu.x[0];
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, 0xAA00_0001);
+                }
+                0
+            }
+            "AAudioStreamBuilder_openStream" => {
+                let stream_id = self.audio.create_stream(48_000, 2);
+                let out_ptr = cpu.x[1];
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, stream_id);
+                }
+                0
+            }
+            "AAudioStream_requestStart" => self.audio.start_stream(cpu.x[0]) as i64 as u64,
+            "AAudioStream_write" => self.audio.write_frames(cpu.x[0], cpu.x[2]) as u64,
+            "AAudioStream_close" => self.audio.close_stream(cpu.x[0]) as u64,
+            "slCreateEngine" => {
+                let eng = self.audio.create_sl_engine();
+                if cpu.x[0] != 0 {
+                    let _ = mem.write_u64(cpu.x[0], eng);
+                }
+                0 // SL_RESULT_SUCCESS
+            }
+
+            // AInputQueue / AMotionEvent / AKeyEvent HLE
+            "AInputQueue_getEvent" => {
+                let out_ptr = cpu.x[1];
+                match self.input.poll_event() {
+                    Some(id) => {
+                        if out_ptr != 0 {
+                            let _ = mem.write_u64(out_ptr, id);
+                        }
+                        0
+                    }
+                    None => (-1i64) as u64,
+                }
+            }
+            "AInputQueue_finishEvent" => {
+                self.input.finish_event(cpu.x[1]);
+                0
+            }
+            "AInputEvent_getType" => match self.input.get(cpu.x[0]) {
+                Some(InputEvent::Key { .. }) => AINPUT_EVENT_TYPE_KEY as u64,
+                Some(InputEvent::Motion { .. }) => AINPUT_EVENT_TYPE_MOTION as u64,
+                None => 0,
+            },
+            "AMotionEvent_getAction" => match self.input.get(cpu.x[0]) {
+                Some(InputEvent::Motion { action, .. }) => *action as i64 as u64,
+                _ => 0,
+            },
+            "AMotionEvent_getX" => {
+                let x = match self.input.get(cpu.x[0]) {
+                    Some(InputEvent::Motion { x, .. }) => *x,
+                    _ => 0.0,
+                };
+                cpu.v[0] = x.to_bits() as u128;
+                x.to_bits() as u64
+            }
+            "AMotionEvent_getY" => {
+                let y = match self.input.get(cpu.x[0]) {
+                    Some(InputEvent::Motion { y, .. }) => *y,
+                    _ => 0.0,
+                };
+                cpu.v[0] = y.to_bits() as u128;
+                y.to_bits() as u64
+            }
+            "AKeyEvent_getKeyCode" => match self.input.get(cpu.x[0]) {
+                Some(InputEvent::Key { keycode, .. }) => *keycode as i64 as u64,
+                _ => 0,
+            },
             "glGenBuffers" => {
                 if let Some(a) = angle {
                     let n = (cpu.x[0] as usize).min(64);

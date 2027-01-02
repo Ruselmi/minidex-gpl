@@ -105,7 +105,32 @@ type GlUseProgramFn = unsafe extern "C" fn(c_uint);
 type GlGetAttribLocationFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
 type GlGetUniformLocationFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_int;
 type GlUniform1fFn = unsafe extern "C" fn(c_int, f32);
+type GlUniform1iFn = unsafe extern "C" fn(c_int, c_int);
+type GlUniform2fFn = unsafe extern "C" fn(c_int, f32, f32);
+type GlUniform3fFn = unsafe extern "C" fn(c_int, f32, f32, f32);
 type GlUniform4fFn = unsafe extern "C" fn(c_int, f32, f32, f32, f32);
+type GlUniformMatrix4fvFn = unsafe extern "C" fn(c_int, c_int, u8, *const f32);
+type GlDepthFuncFn = unsafe extern "C" fn(c_uint);
+type GlDepthMaskFn = unsafe extern "C" fn(u8);
+type GlClearDepthfFn = unsafe extern "C" fn(f32);
+type GlCullFaceFn = unsafe extern "C" fn(c_uint);
+type GlFrontFaceFn = unsafe extern "C" fn(c_uint);
+type GlScissorFn = unsafe extern "C" fn(c_int, c_int, c_int, c_int);
+type GlGenFramebuffersFn = unsafe extern "C" fn(c_int, *mut c_uint);
+type GlBindFramebufferFn = unsafe extern "C" fn(c_uint, c_uint);
+type GlFramebufferTexture2DFn = unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint, c_int);
+type GlCheckFramebufferStatusFn = unsafe extern "C" fn(c_uint) -> c_uint;
+type GlDeleteFramebuffersFn = unsafe extern "C" fn(c_int, *const c_uint);
+type GlGenRenderbuffersFn = unsafe extern "C" fn(c_int, *mut c_uint);
+type GlBindRenderbufferFn = unsafe extern "C" fn(c_uint, c_uint);
+type GlRenderbufferStorageFn = unsafe extern "C" fn(c_uint, c_uint, c_int, c_int);
+type GlFramebufferRenderbufferFn = unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint);
+type GlActiveTextureFn = unsafe extern "C" fn(c_uint);
+type GlGenerateMipmapFn = unsafe extern "C" fn(c_uint);
+type GlDeleteBuffersFn = unsafe extern "C" fn(c_int, *const c_uint);
+type GlDeleteTexturesFn = unsafe extern "C" fn(c_int, *const c_uint);
+type GlDeleteShaderFn = unsafe extern "C" fn(c_uint);
+type GlDeleteProgramFn = unsafe extern "C" fn(c_uint);
 type GlGenBuffersFn = unsafe extern "C" fn(c_int, *mut c_uint);
 type GlBindBufferFn = unsafe extern "C" fn(c_uint, c_uint);
 type GlBufferDataFn = unsafe extern "C" fn(c_uint, isize, *const c_void, c_uint);
@@ -183,7 +208,32 @@ pub struct AngleGles {
     gl_get_attrib_location: GlGetAttribLocationFn,
     gl_get_uniform_location: GlGetUniformLocationFn,
     gl_uniform_1f: GlUniform1fFn,
+    gl_uniform_1i: GlUniform1iFn,
+    gl_uniform_2f: GlUniform2fFn,
+    gl_uniform_3f: GlUniform3fFn,
     gl_uniform_4f: GlUniform4fFn,
+    gl_uniform_matrix_4fv: GlUniformMatrix4fvFn,
+    gl_depth_func: GlDepthFuncFn,
+    gl_depth_mask: GlDepthMaskFn,
+    gl_clear_depthf: GlClearDepthfFn,
+    gl_cull_face: GlCullFaceFn,
+    gl_front_face: GlFrontFaceFn,
+    gl_scissor: GlScissorFn,
+    gl_gen_framebuffers: GlGenFramebuffersFn,
+    gl_bind_framebuffer: GlBindFramebufferFn,
+    gl_framebuffer_texture_2d: GlFramebufferTexture2DFn,
+    gl_check_framebuffer_status: GlCheckFramebufferStatusFn,
+    gl_delete_framebuffers: GlDeleteFramebuffersFn,
+    gl_gen_renderbuffers: GlGenRenderbuffersFn,
+    gl_bind_renderbuffer: GlBindRenderbufferFn,
+    gl_renderbuffer_storage: GlRenderbufferStorageFn,
+    gl_framebuffer_renderbuffer: GlFramebufferRenderbufferFn,
+    gl_active_texture: GlActiveTextureFn,
+    gl_generate_mipmap: GlGenerateMipmapFn,
+    gl_delete_buffers: GlDeleteBuffersFn,
+    gl_delete_textures: GlDeleteTexturesFn,
+    gl_delete_shader: GlDeleteShaderFn,
+    gl_delete_program: GlDeleteProgramFn,
     gl_gen_buffers: GlGenBuffersFn,
     gl_bind_buffer: GlBindBufferFn,
     gl_buffer_data: GlBufferDataFn,
@@ -392,7 +442,32 @@ impl AngleGles {
             let gl_get_uniform_location: GlGetUniformLocationFn =
                 load_sym(&gles_lib, b"glGetUniformLocation\0")?;
             let gl_uniform_1f: GlUniform1fFn = load_sym(&gles_lib, b"glUniform1f\0")?;
+            let gl_uniform_1i: GlUniform1iFn = load_sym(&gles_lib, b"glUniform1i\0")?;
+            let gl_uniform_2f: GlUniform2fFn = load_sym(&gles_lib, b"glUniform2f\0")?;
+            let gl_uniform_3f: GlUniform3fFn = load_sym(&gles_lib, b"glUniform3f\0")?;
             let gl_uniform_4f: GlUniform4fFn = load_sym(&gles_lib, b"glUniform4f\0")?;
+            let gl_uniform_matrix_4fv: GlUniformMatrix4fvFn = load_sym(&gles_lib, b"glUniformMatrix4fv\0")?;
+            let gl_depth_func: GlDepthFuncFn = load_sym(&gles_lib, b"glDepthFunc\0")?;
+            let gl_depth_mask: GlDepthMaskFn = load_sym(&gles_lib, b"glDepthMask\0")?;
+            let gl_clear_depthf: GlClearDepthfFn = load_sym(&gles_lib, b"glClearDepthf\0")?;
+            let gl_cull_face: GlCullFaceFn = load_sym(&gles_lib, b"glCullFace\0")?;
+            let gl_front_face: GlFrontFaceFn = load_sym(&gles_lib, b"glFrontFace\0")?;
+            let gl_scissor: GlScissorFn = load_sym(&gles_lib, b"glScissor\0")?;
+            let gl_gen_framebuffers: GlGenFramebuffersFn = load_sym(&gles_lib, b"glGenFramebuffers\0")?;
+            let gl_bind_framebuffer: GlBindFramebufferFn = load_sym(&gles_lib, b"glBindFramebuffer\0")?;
+            let gl_framebuffer_texture_2d: GlFramebufferTexture2DFn = load_sym(&gles_lib, b"glFramebufferTexture2D\0")?;
+            let gl_check_framebuffer_status: GlCheckFramebufferStatusFn = load_sym(&gles_lib, b"glCheckFramebufferStatus\0")?;
+            let gl_delete_framebuffers: GlDeleteFramebuffersFn = load_sym(&gles_lib, b"glDeleteFramebuffers\0")?;
+            let gl_gen_renderbuffers: GlGenRenderbuffersFn = load_sym(&gles_lib, b"glGenRenderbuffers\0")?;
+            let gl_bind_renderbuffer: GlBindRenderbufferFn = load_sym(&gles_lib, b"glBindRenderbuffer\0")?;
+            let gl_renderbuffer_storage: GlRenderbufferStorageFn = load_sym(&gles_lib, b"glRenderbufferStorage\0")?;
+            let gl_framebuffer_renderbuffer: GlFramebufferRenderbufferFn = load_sym(&gles_lib, b"glFramebufferRenderbuffer\0")?;
+            let gl_active_texture: GlActiveTextureFn = load_sym(&gles_lib, b"glActiveTexture\0")?;
+            let gl_generate_mipmap: GlGenerateMipmapFn = load_sym(&gles_lib, b"glGenerateMipmap\0")?;
+            let gl_delete_buffers: GlDeleteBuffersFn = load_sym(&gles_lib, b"glDeleteBuffers\0")?;
+            let gl_delete_textures: GlDeleteTexturesFn = load_sym(&gles_lib, b"glDeleteTextures\0")?;
+            let gl_delete_shader: GlDeleteShaderFn = load_sym(&gles_lib, b"glDeleteShader\0")?;
+            let gl_delete_program: GlDeleteProgramFn = load_sym(&gles_lib, b"glDeleteProgram\0")?;
             let gl_gen_buffers: GlGenBuffersFn = load_sym(&gles_lib, b"glGenBuffers\0")?;
             let gl_bind_buffer: GlBindBufferFn = load_sym(&gles_lib, b"glBindBuffer\0")?;
             let gl_buffer_data: GlBufferDataFn = load_sym(&gles_lib, b"glBufferData\0")?;
@@ -456,7 +531,32 @@ impl AngleGles {
                 gl_get_attrib_location,
                 gl_get_uniform_location,
                 gl_uniform_1f,
+                gl_uniform_1i,
+                gl_uniform_2f,
+                gl_uniform_3f,
                 gl_uniform_4f,
+                gl_uniform_matrix_4fv,
+                gl_depth_func,
+                gl_depth_mask,
+                gl_clear_depthf,
+                gl_cull_face,
+                gl_front_face,
+                gl_scissor,
+                gl_gen_framebuffers,
+                gl_bind_framebuffer,
+                gl_framebuffer_texture_2d,
+                gl_check_framebuffer_status,
+                gl_delete_framebuffers,
+                gl_gen_renderbuffers,
+                gl_bind_renderbuffer,
+                gl_renderbuffer_storage,
+                gl_framebuffer_renderbuffer,
+                gl_active_texture,
+                gl_generate_mipmap,
+                gl_delete_buffers,
+                gl_delete_textures,
+                gl_delete_shader,
+                gl_delete_program,
                 gl_gen_buffers,
                 gl_bind_buffer,
                 gl_buffer_data,
@@ -575,6 +675,98 @@ impl AngleGles {
     }
     pub fn gl_uniform_4f(&mut self, loc: i32, v0: f32, v1: f32, v2: f32, v3: f32) {
         unsafe { (self.gl_uniform_4f)(loc, v0, v1, v2, v3) };
+    }
+    pub fn gl_uniform_1i(&mut self, loc: i32, v0: i32) {
+        unsafe { (self.gl_uniform_1i)(loc, v0) };
+    }
+    pub fn gl_uniform_2f(&mut self, loc: i32, v0: f32, v1: f32) {
+        unsafe { (self.gl_uniform_2f)(loc, v0, v1) };
+    }
+    pub fn gl_uniform_3f(&mut self, loc: i32, v0: f32, v1: f32, v2: f32) {
+        unsafe { (self.gl_uniform_3f)(loc, v0, v1, v2) };
+    }
+    pub fn gl_uniform_matrix_4fv(&mut self, loc: i32, count: i32, transpose: bool, value: &[f32]) {
+        unsafe { (self.gl_uniform_matrix_4fv)(loc, count, transpose as u8, value.as_ptr()) };
+    }
+    pub fn gl_depth_func(&mut self, func: u32) {
+        unsafe { (self.gl_depth_func)(func) };
+    }
+    pub fn gl_depth_mask(&mut self, flag: bool) {
+        unsafe { (self.gl_depth_mask)(flag as u8) };
+    }
+    pub fn gl_clear_depthf(&mut self, depth: f32) {
+        unsafe { (self.gl_clear_depthf)(depth) };
+    }
+    pub fn gl_cull_face(&mut self, mode: u32) {
+        unsafe { (self.gl_cull_face)(mode) };
+    }
+    pub fn gl_front_face(&mut self, mode: u32) {
+        unsafe { (self.gl_front_face)(mode) };
+    }
+    pub fn gl_scissor(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        unsafe { (self.gl_scissor)(x, y, w, h) };
+    }
+    pub fn gl_gen_framebuffers(&mut self, count: usize) -> Vec<u32> {
+        let mut ids = vec![0u32; count];
+        unsafe { (self.gl_gen_framebuffers)(count as c_int, ids.as_mut_ptr()) };
+        ids
+    }
+    pub fn gl_bind_framebuffer(&mut self, target: u32, fbo: u32) {
+        unsafe { (self.gl_bind_framebuffer)(target, fbo) };
+    }
+    pub fn gl_framebuffer_texture_2d(
+        &mut self,
+        target: u32,
+        attachment: u32,
+        textarget: u32,
+        texture: u32,
+        level: i32,
+    ) {
+        unsafe { (self.gl_framebuffer_texture_2d)(target, attachment, textarget, texture, level) };
+    }
+    pub fn gl_check_framebuffer_status(&self, target: u32) -> u32 {
+        unsafe { (self.gl_check_framebuffer_status)(target) }
+    }
+    pub fn gl_delete_framebuffers(&mut self, fbos: &[u32]) {
+        unsafe { (self.gl_delete_framebuffers)(fbos.len() as c_int, fbos.as_ptr()) };
+    }
+    pub fn gl_gen_renderbuffers(&mut self, count: usize) -> Vec<u32> {
+        let mut ids = vec![0u32; count];
+        unsafe { (self.gl_gen_renderbuffers)(count as c_int, ids.as_mut_ptr()) };
+        ids
+    }
+    pub fn gl_bind_renderbuffer(&mut self, target: u32, rbo: u32) {
+        unsafe { (self.gl_bind_renderbuffer)(target, rbo) };
+    }
+    pub fn gl_renderbuffer_storage(&mut self, target: u32, internal_fmt: u32, w: i32, h: i32) {
+        unsafe { (self.gl_renderbuffer_storage)(target, internal_fmt, w, h) };
+    }
+    pub fn gl_framebuffer_renderbuffer(
+        &mut self,
+        target: u32,
+        attachment: u32,
+        rb_target: u32,
+        rbo: u32,
+    ) {
+        unsafe { (self.gl_framebuffer_renderbuffer)(target, attachment, rb_target, rbo) };
+    }
+    pub fn gl_active_texture(&mut self, tex: u32) {
+        unsafe { (self.gl_active_texture)(tex) };
+    }
+    pub fn gl_generate_mipmap(&mut self, target: u32) {
+        unsafe { (self.gl_generate_mipmap)(target) };
+    }
+    pub fn gl_delete_buffers(&mut self, ids: &[u32]) {
+        unsafe { (self.gl_delete_buffers)(ids.len() as c_int, ids.as_ptr()) };
+    }
+    pub fn gl_delete_textures(&mut self, ids: &[u32]) {
+        unsafe { (self.gl_delete_textures)(ids.len() as c_int, ids.as_ptr()) };
+    }
+    pub fn gl_delete_shader(&mut self, shader: u32) {
+        unsafe { (self.gl_delete_shader)(shader) };
+    }
+    pub fn gl_delete_program(&mut self, prog: u32) {
+        unsafe { (self.gl_delete_program)(prog) };
     }
     pub fn gl_gen_buffers(&mut self, count: usize) -> Vec<u32> {
         let mut ids = vec![0u32; count];

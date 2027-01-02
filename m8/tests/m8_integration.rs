@@ -861,3 +861,218 @@ fn cranelift_jit_arm64_fp32_math() {
     let out = f32::from_bits(rt.cpu.x[0] as u32);
     assert!((out - 6.0f32).abs() < 1e-6, "expected 6.0f, got {out}");
 }
+
+#[test]
+fn angle_gles3_fbo_depth_and_uniform_matrix4fv() {
+    let Ok(mut rt) = M8Runtime::new_with_angle(256, 256) else {
+        eprintln!("skipping ANGLE FBO test: libEGL/libGLESv2 unavailable");
+        return;
+    };
+
+    let u_mvp_loc = {
+        let a = rt.angle_gles.as_mut().unwrap();
+        let vs = a.gl_create_shader(0x8B31);
+        a.gl_shader_source(
+            vs,
+            "attribute vec2 p; uniform mat4 uMvp; void main(){ gl_Position = uMvp * vec4(p, 0.0, 1.0); }",
+        );
+        a.gl_compile_shader(vs).unwrap();
+        let fs = a.gl_create_shader(0x8B30);
+        a.gl_shader_source(
+            fs,
+            "precision mediump float; void main(){ gl_FragColor = vec4(0.95, 0.35, 0.15, 1.0); }",
+        );
+        a.gl_compile_shader(fs).unwrap();
+        let prog = a.gl_create_program();
+        a.gl_attach_shader(prog, vs);
+        a.gl_attach_shader(prog, fs);
+        a.gl_link_program(prog).unwrap();
+        a.gl_use_program(prog);
+
+        let verts: [f32; 6] = [0.0, 0.7, -0.7, -0.6, 0.7, -0.6];
+        let vbytes: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let vbo = a.gl_gen_buffers(1)[0];
+        a.gl_bind_buffer(0x8892, vbo);
+        a.gl_buffer_data(0x8892, &vbytes, 0x88E4);
+        let loc = a.gl_get_attrib_location(prog, "p") as u32;
+        a.gl_enable_vertex_attrib_array(loc);
+        a.gl_vertex_attrib_pointer(loc, 2, 0x1406, false, 8, 0);
+        a.gl_get_uniform_location(prog, "uMvp")
+    };
+
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    let tex_id_va = data_va;
+    let fbo_id_va = data_va + 0x10;
+    let mat_va = data_va + 0x40;
+    let ident: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    for (i, f) in ident.iter().enumerate() {
+        rt.mem.write_u32(mat_va + (i * 4) as u64, f.to_bits()).unwrap();
+    }
+
+    let s_gentex = rt.mem.allocate_hle_slot("glGenTextures").unwrap();
+    let s_bindtex = rt.mem.allocate_hle_slot("glBindTexture").unwrap();
+    let s_teximg = rt.mem.allocate_hle_slot("glTexImage2D").unwrap();
+    let s_genfbo = rt.mem.allocate_hle_slot("glGenFramebuffers").unwrap();
+    let s_bindfbo = rt.mem.allocate_hle_slot("glBindFramebuffer").unwrap();
+    let s_fbtex = rt.mem.allocate_hle_slot("glFramebufferTexture2D").unwrap();
+    let s_chk = rt.mem.allocate_hle_slot("glCheckFramebufferStatus").unwrap();
+    let s_en = rt.mem.allocate_hle_slot("glEnable").unwrap();
+    let s_mat = rt.mem.allocate_hle_slot("glUniformMatrix4fv").unwrap();
+    let s_clr = rt.mem.allocate_hle_slot("glClear").unwrap();
+    let s_drw = rt.mem.allocate_hle_slot("glDrawArrays").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // glGenTextures(1, tex_id_va) & glBindTexture(GL_TEXTURE_2D=0x0DE1, tex)
+    c.push(movz64(0, 1, 0)); push_u64_imm(&mut c, 1, tex_id_va); push_u64_imm(&mut c, 9, s_gentex); c.push(blr(9));
+    c.push(movz64(0, 0x0DE1, 0)); push_u64_imm(&mut c, 10, tex_id_va); c.push(0xB940_0141); push_u64_imm(&mut c, 9, s_bindtex); c.push(blr(9));
+    // glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA=0x1908, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE=0x1401, NULL)
+    c.push(0xD100_43FF); // SUB SP, SP, #16 (9th arg = NULL)
+    c.push(0xF900_03FF); // STR XZR, [SP]
+    c.push(movz64(0, 0x0DE1, 0));
+    c.push(movz64(1, 0, 0));
+    c.push(movz64(2, 0x1908, 0));
+    c.push(movz64(3, 256, 0));
+    c.push(movz64(4, 256, 0));
+    c.push(movz64(5, 0, 0));
+    c.push(movz64(6, 0x1908, 0));
+    c.push(movz64(7, 0x1401, 0));
+    push_u64_imm(&mut c, 9, s_teximg); c.push(blr(9));
+    c.push(0x9100_43FF); // ADD SP, SP, #16
+
+    // glGenFramebuffers(1, fbo_id_va) & glBindFramebuffer(GL_FRAMEBUFFER=0x8D40, fbo)
+    c.push(movz64(0, 1, 0)); push_u64_imm(&mut c, 1, fbo_id_va); push_u64_imm(&mut c, 9, s_genfbo); c.push(blr(9));
+    c.push(movz64(0, 0x8D40, 0)); push_u64_imm(&mut c, 10, fbo_id_va); c.push(0xB940_0141); push_u64_imm(&mut c, 9, s_bindfbo); c.push(blr(9));
+    // glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0=0x8CE0, GL_TEXTURE_2D, tex, 0)
+    c.push(movz64(0, 0x8D40, 0));
+    c.push(movz64(1, 0x8CE0, 0));
+    c.push(movz64(2, 0x0DE1, 0));
+    push_u64_imm(&mut c, 10, tex_id_va); c.push(0xB940_0143); // LDR W3, [X10]
+    c.push(movz64(4, 0, 0));
+    push_u64_imm(&mut c, 9, s_fbtex); c.push(blr(9));
+
+    // status = glCheckFramebufferStatus(GL_FRAMEBUFFER) -> save in X19
+    c.push(movz64(0, 0x8D40, 0)); push_u64_imm(&mut c, 9, s_chk); c.push(blr(9));
+    c.push(orr_mov(19, 0));
+
+    // glEnable(GL_DEPTH_TEST=0x0B71)
+    c.push(movz64(0, 0x0B71, 0)); push_u64_imm(&mut c, 9, s_en); c.push(blr(9));
+    // glUniformMatrix4fv(u_mvp_loc, 1, 0, mat_va)
+    c.push(movz64(0, u_mvp_loc as u16, 0));
+    c.push(movz64(1, 1, 0));
+    c.push(movz64(2, 0, 0));
+    push_u64_imm(&mut c, 3, mat_va);
+    push_u64_imm(&mut c, 9, s_mat); c.push(blr(9));
+
+    // glClear(0x4000) & glDrawArrays(4, 0, 3)
+    c.push(movz64(0, 0x4000, 0)); push_u64_imm(&mut c, 9, s_clr); c.push(blr(9));
+    c.push(movz64(0, 4, 0)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 3, 0)); push_u64_imm(&mut c, 9, s_drw); c.push(blr(9));
+
+    c.push(orr_mov(0, 19)); // return FBO completeness status
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_0000, &c);
+    rt.call(0x0040_0000, 10_000).unwrap();
+    assert_eq!(rt.cpu.x[0], 0x8CD5, "expected GL_FRAMEBUFFER_COMPLETE");
+
+    let a = rt.angle_gles.as_ref().unwrap();
+    assert_eq!(a.gl_get_error(), 0);
+    let rgba = a.readback_rgba();
+    let orange = rgba.chunks_exact(4).filter(|p| p[0] > 200 && p[1] > 60 && p[2] < 80).count();
+    assert!(orange > (256 * 256) / 10, "expected orange triangle in FBO, got {orange}");
+}
+
+#[test]
+fn game_runtime_pthread_tls_audio_and_input_queue() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    rt.hle.input.push_motion(0, 320.5, 240.25, 0);
+
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    let key_va = data_va;
+    let mutex_va = data_va + 0x10;
+    let builder_va = data_va + 0x20;
+    let stream_va = data_va + 0x30;
+    let ev_va = data_va + 0x40;
+    let audio_buf_va = data_va + 0x100;
+
+    let s_kc = rt.mem.allocate_hle_slot("pthread_key_create").unwrap();
+    let s_ss = rt.mem.allocate_hle_slot("pthread_setspecific").unwrap();
+    let s_gs = rt.mem.allocate_hle_slot("pthread_getspecific").unwrap();
+    let s_mi = rt.mem.allocate_hle_slot("pthread_mutex_init").unwrap();
+    let s_ml = rt.mem.allocate_hle_slot("pthread_mutex_lock").unwrap();
+    let s_mu = rt.mem.allocate_hle_slot("pthread_mutex_unlock").unwrap();
+    let s_ab = rt.mem.allocate_hle_slot("AAudio_createStreamBuilder").unwrap();
+    let s_ao = rt.mem.allocate_hle_slot("AAudioStreamBuilder_openStream").unwrap();
+    let s_as = rt.mem.allocate_hle_slot("AAudioStream_requestStart").unwrap();
+    let s_aw = rt.mem.allocate_hle_slot("AAudioStream_write").unwrap();
+    let s_iq = rt.mem.allocate_hle_slot("AInputQueue_getEvent").unwrap();
+    let s_gx = rt.mem.allocate_hle_slot("AMotionEvent_getX").unwrap();
+    let s_gy = rt.mem.allocate_hle_slot("AMotionEvent_getY").unwrap();
+    let s_ga = rt.mem.allocate_hle_slot("AMotionEvent_getAction").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // pthread TLS + mutex
+    push_u64_imm(&mut c, 0, key_va); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_kc); c.push(blr(9));
+    push_u64_imm(&mut c, 10, key_va); c.push(0xB940_0140); // LDR W0, [X10]
+    c.push(orr_mov(19, 0)); // X19 = key
+    c.push(movz64(1, 0xCAFE, 0)); push_u64_imm(&mut c, 9, s_ss); c.push(blr(9));
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 9, s_gs); c.push(blr(9));
+    c.push(orr_mov(20, 0)); // X20 = 0xCAFE
+    push_u64_imm(&mut c, 0, mutex_va); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_mi); c.push(blr(9));
+    push_u64_imm(&mut c, 0, mutex_va); push_u64_imm(&mut c, 9, s_ml); c.push(blr(9));
+    push_u64_imm(&mut c, 0, mutex_va); push_u64_imm(&mut c, 9, s_mu); c.push(blr(9));
+
+    // AAudio stream open + start + write 256 frames
+    push_u64_imm(&mut c, 0, builder_va); push_u64_imm(&mut c, 9, s_ab); c.push(blr(9));
+    c.push(movz64(0, 1, 0)); push_u64_imm(&mut c, 1, stream_va); push_u64_imm(&mut c, 9, s_ao); c.push(blr(9));
+    push_u64_imm(&mut c, 10, stream_va); c.push(ldr_u64(0, 10, 0));
+    c.push(orr_mov(21, 0)); // X21 = stream_id
+    push_u64_imm(&mut c, 9, s_as); c.push(blr(9));
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 1, audio_buf_va); c.push(movz64(2, 256, 0)); c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 9, s_aw); c.push(blr(9));
+
+    // AInputQueue pop motion event -> read action, x, y
+    c.push(movz64(0, 0, 0)); push_u64_imm(&mut c, 1, ev_va); push_u64_imm(&mut c, 9, s_iq); c.push(blr(9));
+    push_u64_imm(&mut c, 10, ev_va); c.push(ldr_u64(22, 10, 0)); // X22 = event handle
+    c.push(orr_mov(0, 22)); push_u64_imm(&mut c, 9, s_ga); c.push(blr(9));
+    c.push(orr_mov(23, 0)); // X23 = action
+    c.push(orr_mov(0, 22)); push_u64_imm(&mut c, 9, s_gx); c.push(blr(9));
+    c.push(orr_mov(24, 0)); // X24 = x bits
+    c.push(orr_mov(0, 22)); push_u64_imm(&mut c, 9, s_gy); c.push(blr(9));
+    c.push(orr_mov(25, 0)); // X25 = y bits
+
+    c.push(orr_mov(0, 20)); // return TLS value
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_3000, &c);
+    rt.call(0x0040_3000, 10_000).unwrap();
+    assert_eq!(rt.cpu.x[0], 0xCAFE);
+    assert_eq!(rt.cpu.x[23], 0);
+    assert_eq!(f32::from_bits(rt.cpu.x[24] as u32), 320.5);
+    assert_eq!(f32::from_bits(rt.cpu.x[25] as u32), 240.25);
+    let stream = rt.hle.audio.streams.get(&rt.cpu.x[21]).unwrap();
+    assert!(stream.started);
+    assert_eq!(stream.frames_written, 256);
+}

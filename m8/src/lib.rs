@@ -6,6 +6,7 @@ pub mod apk_native;
 pub mod arm64_jit;
 pub mod elf64;
 pub mod frame_pacer;
+pub mod game_runtime;
 pub mod gpu_hw;
 pub mod hle_thunks;
 pub mod jni_bridge;
