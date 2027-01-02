@@ -2732,3 +2732,192 @@ fn app_store_fdroid_aurora_and_microg_default() {
     assert_eq!(plan.source, AppSource::FDroid);
     assert!(plan.url.contains("org.example.tool"));
 }
+
+#[test]
+fn ui_canvas_view_tree_render_png_decode_and_click_dispatch() {
+    use minidex_m8::ui_canvas::{Bitmap, Rect, ViewKind, ViewNode, ViewTree};
+
+    let mut tree = ViewTree::new();
+    tree.add_view(ViewNode {
+        id: "bg".to_string(),
+        kind: ViewKind::Container,
+        rect: Rect { x: 0, y: 0, w: 200, h: 120 },
+        text: String::new(),
+        bg_rgba: [20, 24, 32, 255],
+        fg_rgba: [255, 255, 255, 255],
+        clicks: 0,
+    });
+    tree.add_view(ViewNode {
+        id: "title".to_string(),
+        kind: ViewKind::TextView,
+        rect: Rect { x: 10, y: 10, w: 180, h: 24 },
+        text: "MINIDEX M8".to_string(),
+        bg_rgba: [30, 40, 56, 255],
+        fg_rgba: [240, 248, 255, 255],
+        clicks: 0,
+    });
+    tree.add_view(ViewNode {
+        id: "ok_btn".to_string(),
+        kind: ViewKind::Button,
+        rect: Rect { x: 40, y: 60, w: 120, h: 36 },
+        text: "OK".to_string(),
+        bg_rgba: [46, 134, 222, 255],
+        fg_rgba: [255, 255, 255, 255],
+        clicks: 0,
+    });
+
+    let bmp = tree.render(200, 120);
+    assert_eq!(bmp.width, 200);
+    assert_eq!(bmp.height, 120);
+    assert_eq!(bmp.rgba.len(), 200 * 120 * 4);
+
+    let png_path = std::env::temp_dir().join(format!("minidex_m8_s12_ui_{}.png", std::process::id()));
+    bmp.save_png(&png_path).unwrap();
+    let png_bytes = std::fs::read(&png_path).unwrap();
+    let decoded = Bitmap::decode_png(&png_bytes).unwrap();
+    assert_eq!(decoded.width, 200);
+    assert_eq!(decoded.height, 120);
+    assert_eq!(decoded.rgba, bmp.rgba);
+    let _ = std::fs::remove_file(&png_path);
+
+    // Hit-test topmost button
+    let hit = tree.dispatch_click(100, 75);
+    assert_eq!(hit.as_deref(), Some("ok_btn"));
+    assert_eq!(tree.get_view("ok_btn").unwrap().clicks, 1);
+    assert_eq!(tree.get_view("bg").unwrap().clicks, 0);
+}
+
+#[test]
+fn sqlite_store_guest_hle_create_insert_select_and_persist() {
+    use minidex_m8::sqlite_store::SqliteEngine;
+
+    let db_path = std::env::temp_dir().join(format!("minidex_m8_s12_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db_path);
+    let db_path_str = db_path.to_string_lossy().to_string();
+
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let path_va = data_va;
+    let ppdb_va = data_va + 0x100;
+    let sql1_va = data_va + 0x200;
+    let sql2_va = data_va + 0x300;
+    let err_va = data_va + 0x400;
+
+    rt.mem.write_cstr(path_va, &db_path_str).unwrap();
+    rt.mem
+        .write_cstr(sql1_va, "CREATE TABLE scores (name, pts)")
+        .unwrap();
+    rt.mem
+        .write_cstr(sql2_va, "INSERT INTO scores VALUES ('alice', '100')")
+        .unwrap();
+
+    let s_open = rt.mem.allocate_hle_slot("sqlite3_open").unwrap();
+    let s_exec = rt.mem.allocate_hle_slot("sqlite3_exec").unwrap();
+    let s_close = rt.mem.allocate_hle_slot("sqlite3_close").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // sqlite3_open(path, &db)
+    push_u64_imm(&mut c, 0, path_va);
+    push_u64_imm(&mut c, 1, ppdb_va);
+    push_u64_imm(&mut c, 9, s_open);
+    c.push(blr(9));
+    c.push(orr_mov(20, 0)); // open rc
+    push_u64_imm(&mut c, 10, ppdb_va);
+    c.push(ldr_u64(19, 10, 0)); // db handle
+
+    // sqlite3_exec(db, CREATE TABLE, NULL, NULL, &err)
+    c.push(orr_mov(0, 19));
+    push_u64_imm(&mut c, 1, sql1_va);
+    c.push(movz64(2, 0, 0));
+    c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 4, err_va);
+    push_u64_imm(&mut c, 9, s_exec);
+    c.push(blr(9));
+    c.push(orr_mov(21, 0));
+
+    // sqlite3_exec(db, INSERT, NULL, NULL, &err)
+    c.push(orr_mov(0, 19));
+    push_u64_imm(&mut c, 1, sql2_va);
+    c.push(movz64(2, 0, 0));
+    c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 4, err_va);
+    push_u64_imm(&mut c, 9, s_exec);
+    c.push(blr(9));
+    c.push(orr_mov(22, 0));
+
+    // sqlite3_close(db)
+    c.push(orr_mov(0, 19));
+    push_u64_imm(&mut c, 9, s_close);
+    c.push(blr(9));
+    c.push(orr_mov(23, 0));
+
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0041_1000, &c);
+    rt.call(0x0041_1000, 10_000).unwrap();
+
+    assert_eq!(rt.cpu.x[20], 0);
+    assert_eq!(rt.cpu.x[21], 0);
+    assert_eq!(rt.cpu.x[22], 0);
+    assert_eq!(rt.cpu.x[23], 0);
+    assert!(db_path.exists(), "sqlite file should be persisted");
+
+    // Reopen persisted file in a fresh SqliteEngine and verify SELECT + DELETE
+    let mut eng = SqliteEngine::new();
+    let db = eng.open(&db_path_str);
+    let rows = eng.exec(db, "SELECT * FROM scores WHERE name='alice'").unwrap();
+    assert_eq!(rows, vec![vec!["alice".to_string(), "100".to_string()]]);
+    eng.exec(db, "DELETE FROM scores WHERE name='alice'").unwrap();
+    let after = eng.exec(db, "SELECT * FROM scores").unwrap();
+    assert!(after.is_empty());
+    assert_eq!(eng.close(db), 0);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn android_shell_package_manager_intent_clipboard_and_webview() {
+    use minidex_m8::android_shell::{
+        ClipboardState, InstalledPackage, Intent, PackageManagerState, WebViewState,
+    };
+
+    let mut pm = PackageManagerState::new();
+    pm.install_package(InstalledPackage {
+        package_id: "org.example.game".to_string(),
+        label: "Example Game".to_string(),
+        version: "2.0.1".to_string(),
+        main_activity: ".MainActivity".to_string(),
+        apk_path: None,
+    });
+    assert!(pm.get_package("org.example.game").is_some());
+    assert_eq!(pm.list_packages().len(), 1);
+    let resolved = pm.resolve_intent(&Intent {
+        action: "android.intent.action.MAIN".to_string(),
+        package: Some("org.example.game".to_string()),
+        data_uri: None,
+    });
+    assert_eq!(resolved.as_deref(), Some("org.example.game/.MainActivity"));
+    assert!(pm.uninstall_package("org.example.game"));
+    assert!(pm.list_packages().is_empty());
+
+    let mut cb = ClipboardState::new();
+    cb.set_text("minidex-stage12");
+    assert_eq!(cb.get_text(), "minidex-stage12");
+
+    let mut wv = WebViewState::new();
+    wv.load_url("https://example.org/home");
+    wv.load_url("https://example.org/docs");
+    assert_eq!(wv.current_url(), Some("https://example.org/docs"));
+    assert_eq!(wv.history().len(), 2);
+    let eval_count = wv.eval_js("console.log('ok')");
+    assert_eq!(eval_count, 1);
+    let _ = wv.webview2_available();
+}

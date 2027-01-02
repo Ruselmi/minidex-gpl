@@ -3,6 +3,7 @@
 //! Routes EGL/GLES3 calls to real ANGLE (`AngleGles`) when active, falling back
 //! to `HardwareGpu` (`wgpu`) for basic clear/draw/swap. Also serves `AAssetManager`.
 
+use crate::android_shell::{ClipboardState, PackageManagerState, WebViewState};
 use crate::angle_gles::AngleGles;
 use crate::app_services::{ContentProviderRegistry, NotificationCenter, WorkManagerState};
 use crate::app_store::AppStoreManager;
@@ -15,6 +16,8 @@ use crate::media_codec::{MediaCodecState, MediaMuxerState, SurfaceTextureState};
 use crate::memory::GuestMemory;
 use crate::native_activity::{ConfigState, LooperState, NativeActivityState};
 use crate::net_http::{HttpClientState, PushMessageQueue};
+use crate::sqlite_store::SqliteEngine;
+use crate::ui_canvas::ViewTree;
 use crate::vulkan_hw::VulkanHostBridge;
 use std::collections::HashMap;
 
@@ -46,6 +49,11 @@ pub struct HleRegistry {
     pub http_client: HttpClientState,
     pub push_queue: PushMessageQueue,
     pub app_store: AppStoreManager,
+    pub sqlite: SqliteEngine,
+    pub packages: PackageManagerState,
+    pub clipboard: ClipboardState,
+    pub webview: WebViewState,
+    pub ui_tree: ViewTree,
     pub pending_join: Option<(u64, u64)>,
     pub global_exports: HashMap<String, u64>,
     dl_handles: HashMap<u64, String>,
@@ -81,6 +89,11 @@ impl HleRegistry {
             http_client: HttpClientState::new(),
             push_queue: PushMessageQueue::new(),
             app_store: AppStoreManager::new(),
+            sqlite: SqliteEngine::new(),
+            packages: PackageManagerState::new(),
+            clipboard: ClipboardState::new(),
+            webview: WebViewState::new(),
+            ui_tree: ViewTree::new(),
             pending_join: None,
             global_exports: HashMap::new(),
             dl_handles: HashMap::new(),
@@ -1600,6 +1613,35 @@ impl HleRegistry {
                 Ok(_) => 0,
                 Err(_) => (-1i64) as u64,
             },
+
+            // libsqlite.so (clean-room pure-Rust SQLite-compatible table engine)
+            "sqlite3_open" => {
+                let path = mem.read_cstr(cpu.x[0], 512).unwrap_or_else(|_| ":memory:".to_string());
+                let db_id = self.sqlite.open(&path);
+                if cpu.x[1] != 0 {
+                    let _ = mem.write_u64(cpu.x[1], db_id);
+                }
+                0 // SQLITE_OK
+            }
+            "sqlite3_exec" => {
+                let db_id = cpu.x[0];
+                let sql = mem.read_cstr(cpu.x[1], 16384).unwrap_or_default();
+                match self.sqlite.exec(db_id, &sql) {
+                    Ok(_) => 0, // SQLITE_OK
+                    Err(e) => {
+                        if cpu.x[4] != 0 {
+                            let msg = e.to_string();
+                            let va = mem.malloc_simple((msg.len() + 1) as u64);
+                            if va != 0 {
+                                let _ = mem.write_cstr(va, &msg);
+                                let _ = mem.write_u64(cpu.x[4], va);
+                            }
+                        }
+                        1 // SQLITE_ERROR
+                    }
+                }
+            }
+            "sqlite3_close" => self.sqlite.close(cpu.x[0]) as i64 as u64,
 
             // libandroid.so (ANativeWindow + ALooper + AConfiguration + ANativeActivity + AAssetManager)
             "ALooper_prepare" => self.looper.prepare(cpu.x[0] as i32),

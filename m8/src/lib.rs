@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! MiniDeX M8: Rust-dominated C++ hybrid ARM64 JIT + Hardware GPU runtime.
 
+pub mod android_shell;
 pub mod angle_gles;
 pub mod apk_native;
 pub mod app_services;
@@ -18,7 +19,9 @@ pub mod media_codec;
 pub mod memory;
 pub mod native_activity;
 pub mod net_http;
+pub mod sqlite_store;
 pub mod syscall_bionic;
+pub mod ui_canvas;
 pub mod vulkan_hw;
 
 use crate::angle_gles::AngleGles;
