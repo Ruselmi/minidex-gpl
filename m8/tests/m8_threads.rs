@@ -384,6 +384,189 @@ fn futex_guest_hle_wait_and_wake() {
 }
 
 #[test]
+fn futex_timeout_edge_cases_and_error_cleanup() {
+    let rt = ThreadRuntime::new();
+    let mem = rt.memory().clone();
+    let addr = 0x0063_2000u64;
+    mem.alloc_at(addr, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    mem.write_u32(addr, 7).unwrap();
+
+    // A mismatch is reported before a zero timeout is considered.
+    assert_eq!(
+        rt.futex()
+            .wait_timeout(&mem, addr, 0, Duration::ZERO)
+            .unwrap(),
+        FutexWaitResult::Mismatch(7)
+    );
+    assert_eq!(rt.futex().queue_count(), 0);
+
+    // Zero timeout on a matching word does not block and leaves no queue.
+    mem.write_u32(addr, 0).unwrap();
+    let start = Instant::now();
+    assert_eq!(
+        rt.futex()
+            .wait_timeout(&mem, addr, 0, Duration::ZERO)
+            .unwrap(),
+        FutexWaitResult::TimedOut
+    );
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert_eq!(rt.futex().waiter_count(addr), 0);
+    assert_eq!(rt.futex().queue_count(), 0);
+
+    // An invalid guest address must not leak a waiter slot or queue.
+    assert!(rt.futex().wait(&mem, 0xDEAD_0000, 0).is_err());
+    assert_eq!(rt.futex().waiter_count(0xDEAD_0000), 0);
+    assert_eq!(rt.futex().queue_count(), 0);
+
+    // An effectively infinite timeout must not overflow Instant arithmetic,
+    // and still wakes promptly.
+    let rt2 = rt.clone();
+    let mem2 = mem.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let res = rt2
+            .futex()
+            .wait_timeout(&mem2, addr, 0, Duration::from_millis(u64::MAX))
+            .unwrap();
+        let _ = tx.send(res);
+    });
+    assert!(wait_until(Duration::from_secs(3), || rt
+        .futex()
+        .waiter_count(addr)
+        == 1));
+    assert_eq!(rt.futex().wake(addr, 1), 1);
+    let res = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("infinite-timeout waiter should wake");
+    assert_eq!(res, FutexWaitResult::Woken);
+    waiter.join().unwrap();
+    assert_eq!(rt.futex().queue_count(), 0);
+}
+
+#[test]
+fn futex_owner_cleanup_after_all_waiters_leave() {
+    let rt = ThreadRuntime::new();
+    let mem = rt.memory().clone();
+    let addr = 0x0063_4000u64;
+    mem.alloc_at(addr, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    mem.write_u32(addr, 0).unwrap();
+
+    // Repeated timeouts leave no queue owner behind.
+    for _ in 0..4 {
+        assert_eq!(
+            rt.futex()
+                .wait_timeout(&mem, addr, 0, Duration::from_millis(5))
+                .unwrap(),
+            FutexWaitResult::TimedOut
+        );
+        assert_eq!(rt.futex().waiter_count(addr), 0);
+        assert_eq!(rt.futex().queue_count(), 0);
+    }
+
+    // Multiple waiters are woken by wake_all and the queue is removed after
+    // the final waiter drops its ticket.
+    let woken = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let rt2 = rt.clone();
+        let mem2 = mem.clone();
+        let woken2 = woken.clone();
+        handles.push(std::thread::spawn(move || {
+            let res = rt2
+                .futex()
+                .wait_timeout(&mem2, addr, 0, Duration::from_secs(10))
+                .unwrap();
+            assert_eq!(res, FutexWaitResult::Woken);
+            woken2.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    assert!(wait_until(Duration::from_secs(3), || rt
+        .futex()
+        .waiter_count(addr)
+        == 4));
+    assert_eq!(rt.futex().queue_count(), 1);
+    assert_eq!(rt.futex().wake_all(addr), 4);
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(woken.load(Ordering::SeqCst), 4);
+    assert!(wait_until(Duration::from_secs(3), || rt
+        .futex()
+        .queue_count()
+        == 0));
+}
+
+#[test]
+fn futex_concurrent_write_wake_never_hangs() {
+    let rt = ThreadRuntime::new();
+    let mem = rt.memory().clone();
+    let addr = 0x0063_6000u64;
+    mem.alloc_at(addr, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+
+    for round in 1..=64u32 {
+        mem.write_u32(addr, 0).unwrap();
+        let rt2 = rt.clone();
+        let mem2 = mem.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = rt2
+                .futex()
+                .wait_timeout(&mem2, addr, 0, Duration::from_millis(750))
+                .unwrap();
+            let _ = tx.send(res);
+        });
+        assert!(wait_until(Duration::from_secs(3), || rt
+            .futex()
+            .waiter_count(addr)
+            == 1));
+        std::thread::sleep(Duration::from_millis(1));
+        mem.write_u32(addr, round).unwrap();
+        let _ = rt.futex().wake(addr, 1);
+        let res = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("futex waiter hung");
+        assert!(
+            matches!(
+                res,
+                FutexWaitResult::Woken | FutexWaitResult::Mismatch(_)
+            ),
+            "unexpected futex result: {res:?}"
+        );
+        handle.join().unwrap();
+        assert_eq!(rt.futex().waiter_count(addr), 0);
+    }
+    assert_eq!(rt.futex().queue_count(), 0);
+}
+
+#[test]
+fn futex_guest_hle_timeout_returns_etimedout() {
+    let rt = ThreadRuntime::new();
+    let mem = rt.memory().clone();
+    let word = 0x0064_2000u64;
+    mem.alloc_at(word, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    mem.write_u32(word, 0).unwrap();
+
+    let slot_wait = mem.allocate_hle_slot("futex_wait").unwrap();
+    let entry = 0x0040_0000;
+    // Guest: futex_wait(x0=word, 0, 30ms) -> return status.
+    let mut code = vec![stp_pre(29, 30, -2)];
+    code.push(movz64(1, 0, 0));
+    code.push(movz64(2, 30, 0));
+    code.extend(load_imm64(9, slot_wait));
+    code.push(blr(9));
+    code.push(ldp_post(29, 30, 2));
+    code.push(ret());
+    emit_code(&mem, entry, &code);
+
+    let start = Instant::now();
+    let tid = rt.spawn_guest(entry, word);
+    assert_eq!(rt.join(tid).unwrap(), 110, "ETIMEDOUT");
+    assert!(start.elapsed() >= Duration::from_millis(10));
+    assert_eq!(rt.futex().waiter_count(word), 0);
+    assert_eq!(rt.futex().queue_count(), 0);
+}
+
+#[test]
 fn guest_mutex_serialises_counter() {
     let rt = ThreadRuntime::new();
     let mem = rt.memory().clone();

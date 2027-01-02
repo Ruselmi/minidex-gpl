@@ -33,7 +33,7 @@ use crate::syscall_bionic::BionicSyscalls;
 use anyhow::Result;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -267,6 +267,49 @@ impl SharedGuestMemory {
     }
 }
 
+#[cfg(windows)]
+mod futex_os {
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicU32;
+
+    type Bool = i32;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[link(name = "synchronization")]
+    unsafe extern "system" {
+        #[link_name = "WaitOnAddress"]
+        fn wait_on_address(
+            address: *const c_void,
+            compare_address: *const c_void,
+            address_size: usize,
+            milliseconds: u32,
+        ) -> Bool;
+        #[link_name = "WakeByAddressSingle"]
+        fn wake_by_address_single(address: *const c_void);
+    }
+
+    pub fn wait_on_u32(word: &AtomicU32, expected: u32) {
+        let compare = expected;
+        // SAFETY: `word` is a 4-byte-aligned AtomicU32 kept alive by the
+        // caller's Arc, and `compare` lives for the whole call.
+        unsafe {
+            let _ = wait_on_address(
+                word as *const AtomicU32 as *const c_void,
+                &compare as *const u32 as *const c_void,
+                std::mem::size_of::<u32>(),
+                INFINITE,
+            );
+        }
+    }
+
+    pub fn wake_one_u32(word: &AtomicU32) {
+        // SAFETY: the pointer targets the same live, aligned AtomicU32.
+        unsafe {
+            wake_by_address_single(word as *const AtomicU32 as *const c_void);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Futex
 // ---------------------------------------------------------------------------
@@ -288,8 +331,15 @@ struct FutexQueue {
 
 struct FutexQueueState {
     next_ticket: u64,
-    /// ticket -> released; entries are removed by their waiter.
-    slots: BTreeMap<u64, bool>,
+    /// ticket -> released flag; entries are removed by their waiter.
+    slots: BTreeMap<u64, Arc<AtomicU32>>,
+}
+
+fn futex_slot_released(st: &FutexQueueState, ticket: u64) -> bool {
+    st.slots
+        .get(&ticket)
+        .map(|slot| slot.load(Ordering::Acquire) != 0)
+        .unwrap_or(true)
 }
 
 pub struct FutexTable {
@@ -335,9 +385,10 @@ impl FutexTable {
         }
     }
 
-    fn queue_for(&self, addr: u64) -> Arc<FutexQueue> {
+    fn register_waiter(&self, addr: u64) -> (Arc<FutexQueue>, u64) {
         let mut map = self.queues.lock().unwrap_or_else(|p| p.into_inner());
-        map.entry(addr)
+        let q = map
+            .entry(addr)
             .or_insert_with(|| {
                 Arc::new(FutexQueue {
                     state: Mutex::new(FutexQueueState {
@@ -347,22 +398,42 @@ impl FutexTable {
                     cv: Condvar::new(),
                 })
             })
-            .clone()
+            .clone();
+        // Register while holding the map lock so `maybe_cleanup` cannot remove
+        // the queue between lookup and insertion (which would strand the
+        // waiter on a detached queue and lose every later wake).
+        let mut st = q.state.lock().unwrap_or_else(|p| p.into_inner());
+        let ticket = st.next_ticket;
+        st.next_ticket += 1;
+        st.slots.insert(ticket, Arc::new(AtomicU32::new(0)));
+        drop(st);
+        (q, ticket)
     }
 
     fn maybe_cleanup(&self, addr: u64, queue: &Arc<FutexQueue>) {
+        let mut map = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        let same_queue = map
+            .get(&addr)
+            .map(|existing| Arc::ptr_eq(existing, queue))
+            .unwrap_or(false);
+        if !same_queue {
+            return;
+        }
         let empty = {
             let st = queue.state.lock().unwrap_or_else(|p| p.into_inner());
             st.slots.is_empty()
         };
         if empty {
-            let mut map = self.queues.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = map.get(&addr) {
-                if Arc::ptr_eq(existing, queue) {
-                    map.remove(&addr);
-                }
-            }
+            map.remove(&addr);
         }
+    }
+
+    /// Number of live per-address wait queues currently tracked.
+    pub fn queue_count(&self) -> usize {
+        self.queues
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     /// Block until `mem[addr] != expected` or a wake arrives.
@@ -394,16 +465,18 @@ impl FutexTable {
         timeout: Option<Duration>,
     ) -> Result<FutexWaitResult> {
         self.wait_calls.fetch_add(1, Ordering::Relaxed);
-        let q = self.queue_for(addr);
+        let (q, ticket) = self.register_waiter(addr);
         let mut st = q.state.lock().unwrap_or_else(|p| p.into_inner());
 
-        // Register before checking the word so a concurrent write+wake cannot
-        // be missed (the waker must take `q.state` before signalling).
-        let ticket = st.next_ticket;
-        st.next_ticket += 1;
-        st.slots.insert(ticket, false);
-
-        let cur = mem.read_u32(addr)?;
+        let cur = match mem.read_u32(addr) {
+            Ok(v) => v,
+            Err(err) => {
+                st.slots.remove(&ticket);
+                drop(st);
+                self.maybe_cleanup(addr, &q);
+                return Err(err);
+            }
+        };
         if cur != expected {
             st.slots.remove(&ticket);
             drop(st);
@@ -411,33 +484,45 @@ impl FutexTable {
             return Ok(FutexWaitResult::Mismatch(cur));
         }
 
-        let result = match timeout {
-            None => {
-                while !st.slots.get(&ticket).copied().unwrap_or(true) {
+        let deadline = match timeout {
+            Some(limit) => Instant::now().checked_add(limit),
+            None => None,
+        };
+
+        let result = match deadline {
+            None => loop {
+                if futex_slot_released(&st, ticket) {
+                    break FutexWaitResult::Woken;
+                }
+                #[cfg(windows)]
+                {
+                    let slot = match st.slots.get(&ticket).cloned() {
+                        Some(slot) => slot,
+                        None => break FutexWaitResult::Woken,
+                    };
+                    drop(st);
+                    futex_os::wait_on_u32(&slot, 0);
+                    st = q.state.lock().unwrap_or_else(|p| p.into_inner());
+                }
+                #[cfg(not(windows))]
+                {
                     st = q.cv.wait(st).unwrap_or_else(|p| p.into_inner());
                 }
-                FutexWaitResult::Woken
-            }
-            Some(limit) => {
-                let deadline = Instant::now() + limit;
-                loop {
-                    if st.slots.get(&ticket).copied().unwrap_or(true) {
-                        break FutexWaitResult::Woken;
-                    }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        break FutexWaitResult::TimedOut;
-                    }
-                    let (guard, wait_res) = q
-                        .cv
-                        .wait_timeout(st, deadline - now)
-                        .unwrap_or_else(|p| p.into_inner());
-                    st = guard;
-                    if !wait_res.timed_out() && st.slots.get(&ticket).copied().unwrap_or(true) {
-                        break FutexWaitResult::Woken;
-                    }
+            },
+            Some(deadline) => loop {
+                if futex_slot_released(&st, ticket) {
+                    break FutexWaitResult::Woken;
                 }
-            }
+                let now = Instant::now();
+                if now >= deadline {
+                    break FutexWaitResult::TimedOut;
+                }
+                let (guard, _) = q
+                    .cv
+                    .wait_timeout(st, deadline - now)
+                    .unwrap_or_else(|p| p.into_inner());
+                st = guard;
+            },
         };
 
         st.slots.remove(&ticket);
@@ -456,14 +541,16 @@ impl FutexTable {
                 None => return 0,
             }
         };
-        let mut st = q.state.lock().unwrap_or_else(|p| p.into_inner());
+        let st = q.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut woken = 0usize;
-        for (_ticket, released) in st.slots.iter_mut() {
+        for (_ticket, slot) in st.slots.iter() {
             if woken >= count {
                 break;
             }
-            if !*released {
-                *released = true;
+            if slot.load(Ordering::Acquire) == 0 {
+                slot.store(1, Ordering::Release);
+                #[cfg(windows)]
+                futex_os::wake_one_u32(slot);
                 woken += 1;
             }
         }
@@ -476,12 +563,7 @@ impl FutexTable {
 
     /// Wake every waiter on `addr`.
     pub fn wake_all(&self, addr: u64) -> usize {
-        let count = self.waiter_count(addr);
-        if count == 0 {
-            0
-        } else {
-            self.wake(addr, count)
-        }
+        self.wake(addr, usize::MAX)
     }
 }
 
