@@ -152,6 +152,21 @@ type GlTexImage2DFn =
     unsafe extern "C" fn(c_uint, c_int, c_int, c_int, c_int, c_int, c_uint, c_uint, *const c_void);
 type GlDrawArraysFn = unsafe extern "C" fn(c_uint, c_int, c_int);
 type GlDrawElementsFn = unsafe extern "C" fn(c_uint, c_int, c_uint, *const c_void);
+type GlDrawArraysInstancedFn = unsafe extern "C" fn(c_uint, c_int, c_int, c_int);
+type GlDrawElementsInstancedFn = unsafe extern "C" fn(c_uint, c_int, c_uint, *const c_void, c_int);
+type GlVertexAttribDivisorFn = unsafe extern "C" fn(c_uint, c_uint);
+type GlBindBufferBaseFn = unsafe extern "C" fn(c_uint, c_uint, c_uint);
+type GlGetUniformBlockIndexFn = unsafe extern "C" fn(c_uint, *const c_char) -> c_uint;
+type GlUniformBlockBindingFn = unsafe extern "C" fn(c_uint, c_uint, c_uint);
+type GlDrawBuffersFn = unsafe extern "C" fn(c_int, *const c_uint);
+type GlTexStorage2DFn = unsafe extern "C" fn(c_uint, c_int, c_uint, c_int, c_int);
+type GlCompressedTexImage2DFn =
+    unsafe extern "C" fn(c_uint, c_int, c_uint, c_int, c_int, c_int, c_int, *const c_void);
+type GlDispatchComputeFn = unsafe extern "C" fn(c_uint, c_uint, c_uint);
+type GlMemoryBarrierFn = unsafe extern "C" fn(c_uint);
+type GlBindBufferRangeFn = unsafe extern "C" fn(c_uint, c_uint, c_uint, isize, isize);
+type GlMapBufferRangeFn = unsafe extern "C" fn(c_uint, isize, isize, c_uint) -> *mut c_void;
+type GlUnmapBufferFn = unsafe extern "C" fn(c_uint) -> u8;
 type GlFlushFn = unsafe extern "C" fn();
 type GlFinishFn = unsafe extern "C" fn();
 type GlReadPixelsFn =
@@ -261,6 +276,22 @@ pub struct AngleGles {
     gl_tex_image_2d: GlTexImage2DFn,
     gl_draw_arrays: GlDrawArraysFn,
     gl_draw_elements: GlDrawElementsFn,
+    gl_draw_arrays_instanced: Option<GlDrawArraysInstancedFn>,
+    gl_draw_elements_instanced: Option<GlDrawElementsInstancedFn>,
+    gl_vertex_attrib_divisor: Option<GlVertexAttribDivisorFn>,
+    gl_bind_buffer_base: Option<GlBindBufferBaseFn>,
+    gl_get_uniform_block_index: Option<GlGetUniformBlockIndexFn>,
+    gl_uniform_block_binding: Option<GlUniformBlockBindingFn>,
+    gl_draw_buffers: Option<GlDrawBuffersFn>,
+    gl_tex_storage_2d: Option<GlTexStorage2DFn>,
+    gl_compressed_tex_image_2d: Option<GlCompressedTexImage2DFn>,
+    gl_dispatch_compute: Option<GlDispatchComputeFn>,
+    gl_memory_barrier: Option<GlMemoryBarrierFn>,
+    gl_bind_buffer_range: Option<GlBindBufferRangeFn>,
+    #[allow(dead_code)]
+    gl_map_buffer_range: Option<GlMapBufferRangeFn>,
+    #[allow(dead_code)]
+    gl_unmap_buffer: Option<GlUnmapBufferFn>,
     gl_flush: GlFlushFn,
     gl_finish: GlFinishFn,
     gl_read_pixels: GlReadPixelsFn,
@@ -509,6 +540,34 @@ impl AngleGles {
             let gl_tex_image_2d: GlTexImage2DFn = load_sym(&gles_lib, b"glTexImage2D\0")?;
             let gl_draw_arrays: GlDrawArraysFn = load_sym(&gles_lib, b"glDrawArrays\0")?;
             let gl_draw_elements: GlDrawElementsFn = load_sym(&gles_lib, b"glDrawElements\0")?;
+            let gl_draw_arrays_instanced: Option<GlDrawArraysInstancedFn> =
+                load_sym(&gles_lib, b"glDrawArraysInstanced\0").ok();
+            let gl_draw_elements_instanced: Option<GlDrawElementsInstancedFn> =
+                load_sym(&gles_lib, b"glDrawElementsInstanced\0").ok();
+            let gl_vertex_attrib_divisor: Option<GlVertexAttribDivisorFn> =
+                load_sym(&gles_lib, b"glVertexAttribDivisor\0").ok();
+            let gl_bind_buffer_base: Option<GlBindBufferBaseFn> =
+                load_sym(&gles_lib, b"glBindBufferBase\0").ok();
+            let gl_get_uniform_block_index: Option<GlGetUniformBlockIndexFn> =
+                load_sym(&gles_lib, b"glGetUniformBlockIndex\0").ok();
+            let gl_uniform_block_binding: Option<GlUniformBlockBindingFn> =
+                load_sym(&gles_lib, b"glUniformBlockBinding\0").ok();
+            let gl_draw_buffers: Option<GlDrawBuffersFn> =
+                load_sym(&gles_lib, b"glDrawBuffers\0").ok();
+            let gl_tex_storage_2d: Option<GlTexStorage2DFn> =
+                load_sym(&gles_lib, b"glTexStorage2D\0").ok();
+            let gl_compressed_tex_image_2d: Option<GlCompressedTexImage2DFn> =
+                load_sym(&gles_lib, b"glCompressedTexImage2D\0").ok();
+            let gl_dispatch_compute: Option<GlDispatchComputeFn> =
+                load_sym(&gles_lib, b"glDispatchCompute\0").ok();
+            let gl_memory_barrier: Option<GlMemoryBarrierFn> =
+                load_sym(&gles_lib, b"glMemoryBarrier\0").ok();
+            let gl_bind_buffer_range: Option<GlBindBufferRangeFn> =
+                load_sym(&gles_lib, b"glBindBufferRange\0").ok();
+            let gl_map_buffer_range: Option<GlMapBufferRangeFn> =
+                load_sym(&gles_lib, b"glMapBufferRange\0").ok();
+            let gl_unmap_buffer: Option<GlUnmapBufferFn> =
+                load_sym(&gles_lib, b"glUnmapBuffer\0").ok();
             let gl_flush: GlFlushFn = load_sym(&gles_lib, b"glFlush\0")?;
             let gl_finish: GlFinishFn = load_sym(&gles_lib, b"glFinish\0")?;
             let gl_read_pixels: GlReadPixelsFn = load_sym(&gles_lib, b"glReadPixels\0")?;
@@ -604,6 +663,20 @@ impl AngleGles {
                 gl_tex_image_2d,
                 gl_draw_arrays,
                 gl_draw_elements,
+                gl_draw_arrays_instanced,
+                gl_draw_elements_instanced,
+                gl_vertex_attrib_divisor,
+                gl_bind_buffer_base,
+                gl_get_uniform_block_index,
+                gl_uniform_block_binding,
+                gl_draw_buffers,
+                gl_tex_storage_2d,
+                gl_compressed_tex_image_2d,
+                gl_dispatch_compute,
+                gl_memory_barrier,
+                gl_bind_buffer_range,
+                gl_map_buffer_range,
+                gl_unmap_buffer,
                 gl_flush,
                 gl_finish,
                 gl_read_pixels,
@@ -946,6 +1019,108 @@ impl AngleGles {
     pub fn gl_draw_elements(&mut self, mode: u32, count: i32, ty: u32, offset: usize) {
         unsafe { (self.gl_draw_elements)(mode, count, ty, offset as *const c_void) };
         self.draw_calls += 1;
+    }
+    pub fn gl_draw_arrays_instanced(&mut self, mode: u32, first: i32, count: i32, instances: i32) {
+        if let Some(f) = self.gl_draw_arrays_instanced {
+            unsafe { f(mode, first, count, instances) };
+            self.draw_calls += 1;
+        }
+    }
+    pub fn gl_draw_elements_instanced(
+        &mut self,
+        mode: u32,
+        count: i32,
+        ty: u32,
+        offset: usize,
+        instances: i32,
+    ) {
+        if let Some(f) = self.gl_draw_elements_instanced {
+            unsafe { f(mode, count, ty, offset as *const c_void, instances) };
+            self.draw_calls += 1;
+        }
+    }
+    pub fn gl_vertex_attrib_divisor(&mut self, index: u32, divisor: u32) {
+        if let Some(f) = self.gl_vertex_attrib_divisor {
+            unsafe { f(index, divisor) };
+        }
+    }
+    pub fn gl_bind_buffer_base(&mut self, target: u32, index: u32, buffer: u32) {
+        if let Some(f) = self.gl_bind_buffer_base {
+            unsafe { f(target, index, buffer) };
+        }
+    }
+    pub fn gl_get_uniform_block_index(&self, program: u32, name: &str) -> u32 {
+        let Ok(c) = CString::new(name) else { return u32::MAX };
+        if let Some(f) = self.gl_get_uniform_block_index {
+            unsafe { f(program, c.as_ptr()) }
+        } else {
+            u32::MAX
+        }
+    }
+    pub fn gl_uniform_block_binding(&mut self, program: u32, block_index: u32, binding: u32) {
+        if let Some(f) = self.gl_uniform_block_binding {
+            unsafe { f(program, block_index, binding) };
+        }
+    }
+    pub fn gl_draw_buffers(&mut self, bufs: &[u32]) {
+        if let Some(f) = self.gl_draw_buffers {
+            unsafe { f(bufs.len() as c_int, bufs.as_ptr()) };
+        }
+    }
+    pub fn gl_tex_storage_2d(&mut self, target: u32, levels: i32, internal_fmt: u32, w: i32, h: i32) {
+        if let Some(f) = self.gl_tex_storage_2d {
+            unsafe { f(target, levels, internal_fmt, w, h) };
+        }
+    }
+    pub fn gl_compressed_tex_image_2d(
+        &mut self,
+        target: u32,
+        level: i32,
+        internal_fmt: u32,
+        w: i32,
+        h: i32,
+        border: i32,
+        data: &[u8],
+    ) {
+        if let Some(f) = self.gl_compressed_tex_image_2d {
+            unsafe {
+                f(
+                    target,
+                    level,
+                    internal_fmt,
+                    w,
+                    h,
+                    border,
+                    data.len() as c_int,
+                    data.as_ptr() as *const c_void,
+                )
+            };
+        }
+    }
+    pub fn gl_has_compute(&self) -> bool {
+        self.gl_dispatch_compute.is_some()
+    }
+    pub fn gl_dispatch_compute(&mut self, num_groups_x: u32, num_groups_y: u32, num_groups_z: u32) {
+        if let Some(f) = self.gl_dispatch_compute {
+            unsafe { f(num_groups_x, num_groups_y, num_groups_z) };
+        }
+    }
+    pub fn gl_memory_barrier(&mut self, barriers: u32) {
+        if let Some(f) = self.gl_memory_barrier {
+            unsafe { f(barriers) };
+        }
+    }
+    pub fn gl_bind_buffer_range(
+        &mut self,
+        target: u32,
+        index: u32,
+        buffer: u32,
+        offset: isize,
+        size: isize,
+    ) {
+        if let Some(f) = self.gl_bind_buffer_range {
+            unsafe { f(target, index, buffer, offset, size) };
+        }
     }
     pub fn gl_flush(&mut self) {
         unsafe { (self.gl_flush)() };

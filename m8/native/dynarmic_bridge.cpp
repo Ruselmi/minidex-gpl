@@ -72,6 +72,7 @@ public:
     void ExceptionRaised(Dynarmic::A64::VAddr, Dynarmic::A64::Exception) override {}
     void AddTicks(std::uint64_t ticks) override { ticks_ += ticks; }
     std::uint64_t GetTicksRemaining() override { return 1'000'000; }
+    std::uint64_t GetCNTPCT() override { return ticks_; }
 
 private:
     M8MemoryCallbacks cb_;

@@ -4,6 +4,7 @@
 pub mod angle_gles;
 pub mod apk_native;
 pub mod arm64_jit;
+pub mod audio_host;
 pub mod elf64;
 pub mod frame_pacer;
 pub mod game_runtime;
@@ -12,7 +13,9 @@ pub mod hle_thunks;
 pub mod jni_bridge;
 pub mod live_window;
 pub mod memory;
+pub mod native_activity;
 pub mod syscall_bionic;
+pub mod vulkan_hw;
 
 use crate::angle_gles::AngleGles;
 use crate::apk_native::ApkNativeBundle;

@@ -4,14 +4,14 @@ project(minidex_m8_native LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-option(M8_FETCH_DYNARMIC "Fetch MerryMage/dynarmic (BSD-3-Clause) via FetchContent if not installed" ON)
+option(M8_FETCH_DYNARMIC "Fetch dynarmic (BSD-3-Clause) via FetchContent if not installed" ON)
 
 find_package(dynarmic QUIET)
 if(NOT dynarmic_FOUND AND M8_FETCH_DYNARMIC)
   include(FetchContent)
   FetchContent_Declare(
     dynarmic
-    GIT_REPOSITORY https://github.com/merryhime/dynarmic.git
+    GIT_REPOSITORY https://github.com/yuzu-mirror/dynarmic.git
     GIT_TAG        master
     GIT_SHALLOW    TRUE
   )

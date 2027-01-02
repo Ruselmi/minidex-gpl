@@ -241,6 +241,107 @@ impl CraneliftArm64Jit {
                     continue;
                 }
 
+                // Memory barriers: DMB / DSB / ISB (0xD503_301F | (CRm << 8) | (op2 << 5))
+                if (insn & 0xFFFF_F01F) == 0xD503_301F {
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // Exclusive Load: LDXR / LDAXR (32/64-bit)
+                if (insn & 0xBFDF_7C00) == 0x885F_7C00 {
+                    let is_64 = ((insn >> 30) & 1) != 0;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rt = (insn & 31) as usize;
+                    let base = if rn == 31 {
+                        b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                    } else {
+                        load_reg(&mut b, cpu_ptr, rn, true)
+                    };
+                    let f = if is_64 { r64_ref } else { r32_ref };
+                    let call = b.ins().call(f, &[mem_ptr, base]);
+                    let val = b.inst_results(call)[0];
+                    store_reg(&mut b, cpu_ptr, rt, val, is_64);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // Exclusive Store: STXR / STLXR (32/64-bit) — always succeeds (status=0) in single-core JIT
+                if (insn & 0xBFE0_7C00) == 0x8800_7C00 {
+                    let is_64 = ((insn >> 30) & 1) != 0;
+                    let rs = ((insn >> 16) & 31) as usize;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rt = (insn & 31) as usize;
+                    let base = if rn == 31 {
+                        b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                    } else {
+                        load_reg(&mut b, cpu_ptr, rn, true)
+                    };
+                    let val = load_reg(&mut b, cpu_ptr, rt, is_64);
+                    let f = if is_64 { w64_ref } else { w32_ref };
+                    b.ins().call(f, &[mem_ptr, base, val]);
+                    let ok = b.ins().iconst(types::I64, 0);
+                    store_reg(&mut b, cpu_ptr, rs, ok, false);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // LSE Compare-and-Swap: CAS / CASA / CASL / CASAL (32/64-bit)
+                if (insn & 0xBFA0_7C00) == 0x88A0_7C00 {
+                    let is_64 = ((insn >> 30) & 1) != 0;
+                    let rs = ((insn >> 16) & 31) as usize;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rt = (insn & 31) as usize;
+                    let base = if rn == 31 {
+                        b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                    } else {
+                        load_reg(&mut b, cpu_ptr, rn, true)
+                    };
+                    let rf = if is_64 { r64_ref } else { r32_ref };
+                    let wf = if is_64 { w64_ref } else { w32_ref };
+                    let call = b.ins().call(rf, &[mem_ptr, base]);
+                    let old = b.inst_results(call)[0];
+                    let cmp = load_reg(&mut b, cpu_ptr, rs, is_64);
+                    let new_val = load_reg(&mut b, cpu_ptr, rt, is_64);
+                    let eq = b.ins().icmp(IntCC::Equal, old, cmp);
+                    let to_write = b.ins().select(eq, new_val, old);
+                    b.ins().call(wf, &[mem_ptr, base, to_write]);
+                    store_reg(&mut b, cpu_ptr, rs, old, is_64);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // LSE Atomic LDADD (o3=0, opc=0) & SWP (o3=1, opc=0) (32/64-bit)
+                if (insn & 0xBF20_0C00) == 0xB820_0000 {
+                    let o3 = (insn >> 15) & 1;
+                    let opc = (insn >> 12) & 0x7;
+                    if opc == 0 {
+                        let is_64 = ((insn >> 30) & 1) != 0;
+                        let rs = ((insn >> 16) & 31) as usize;
+                        let rn = ((insn >> 5) & 31) as usize;
+                        let rt = (insn & 31) as usize;
+                        let base = if rn == 31 {
+                            b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                        } else {
+                            load_reg(&mut b, cpu_ptr, rn, true)
+                        };
+                        let rf = if is_64 { r64_ref } else { r32_ref };
+                        let wf = if is_64 { w64_ref } else { w32_ref };
+                        let call = b.ins().call(rf, &[mem_ptr, base]);
+                        let old = b.inst_results(call)[0];
+                        let src = load_reg(&mut b, cpu_ptr, rs, is_64);
+                        let new_val = if o3 == 1 {
+                            src // SWP
+                        } else {
+                            let sum = b.ins().iadd(old, src); // LDADD
+                            if is_64 { sum } else { b.ins().band_imm(sum, 0xFFFF_FFFF) }
+                        };
+                        b.ins().call(wf, &[mem_ptr, base, new_val]);
+                        store_reg(&mut b, cpu_ptr, rt, old, is_64);
+                        cur_pc = next_pc;
+                        continue;
+                    }
+                }
+
                 // SVC #imm16 (0xD4000001 | (imm << 5))
                 if (insn & 0xFFE0_001F) == 0xD400_0001 {
                     let npc = b.ins().iconst(types::I64, next_pc as i64);

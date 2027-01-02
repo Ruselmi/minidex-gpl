@@ -5,10 +5,13 @@
 
 use crate::angle_gles::AngleGles;
 use crate::arm64_jit::Arm64CpuState;
+use crate::audio_host::HostAudioOutput;
 use crate::game_runtime::{AudioState, InputEvent, InputQueueState, PthreadState, AINPUT_EVENT_TYPE_KEY, AINPUT_EVENT_TYPE_MOTION};
 use crate::gpu_hw::HardwareGpu;
 use crate::jni_bridge::JniGuestState;
 use crate::memory::GuestMemory;
+use crate::native_activity::{ConfigState, LooperState, NativeActivityState};
+use crate::vulkan_hw::VulkanHostBridge;
 use std::collections::HashMap;
 
 struct OpenAsset {
@@ -25,11 +28,17 @@ pub struct HleRegistry {
     pub jni: JniGuestState,
     pub pthread: PthreadState,
     pub audio: AudioState,
+    pub host_audio: HostAudioOutput,
     pub input: InputQueueState,
+    pub looper: LooperState,
+    pub config: ConfigState,
+    pub activity: NativeActivityState,
     pub pending_join: Option<(u64, u64)>,
     pub global_exports: HashMap<String, u64>,
     dl_handles: HashMap<u64, String>,
     next_dl_handle: u64,
+    vk: Option<VulkanHostBridge>,
+    vk_probed: bool,
     gl_string_cache: HashMap<u32, u64>,
     open_assets: HashMap<u64, OpenAsset>,
     next_asset_handle: u64,
@@ -45,15 +54,29 @@ impl HleRegistry {
             jni: JniGuestState::new(),
             pthread: PthreadState::new(),
             audio: AudioState::new(),
+            host_audio: HostAudioOutput::new(),
             input: InputQueueState::new(),
+            looper: LooperState::new(),
+            config: ConfigState::new(),
+            activity: NativeActivityState::new(),
             pending_join: None,
             global_exports: HashMap::new(),
             dl_handles: HashMap::new(),
             next_dl_handle: 2,
+            vk: None,
+            vk_probed: false,
             gl_string_cache: HashMap::new(),
             open_assets: HashMap::new(),
             next_asset_handle: 1,
         }
+    }
+
+    fn ensure_vk(&mut self) -> Option<&mut VulkanHostBridge> {
+        if !self.vk_probed {
+            self.vk_probed = true;
+            self.vk = VulkanHostBridge::load().ok();
+        }
+        self.vk.as_mut()
     }
 
     pub fn register_exports(&mut self, exports: &HashMap<String, u64>) {
@@ -785,7 +808,25 @@ impl HleRegistry {
                 0
             }
             "AAudioStream_requestStart" => self.audio.start_stream(cpu.x[0]) as i64 as u64,
-            "AAudioStream_write" => self.audio.write_frames(cpu.x[0], cpu.x[2]) as u64,
+            "AAudioStream_write" => {
+                let stream_id = cpu.x[0];
+                let buf_ptr = cpu.x[1];
+                let frames = cpu.x[2];
+                if buf_ptr != 0 && frames > 0 {
+                    let byte_len = (frames as usize).saturating_mul(2).saturating_mul(2);
+                    if byte_len <= 16 * 1024 * 1024 {
+                        let mut raw = vec![0u8; byte_len];
+                        if mem.read_bytes(buf_ptr, &mut raw).is_ok() {
+                            let samples: Vec<i16> = raw
+                                .chunks_exact(2)
+                                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                .collect();
+                            self.host_audio.write_pcm_i16(&samples, 2);
+                        }
+                    }
+                }
+                self.audio.write_frames(stream_id, frames) as u64
+            }
             "AAudioStream_close" => self.audio.close_stream(cpu.x[0]) as u64,
             "slCreateEngine" => {
                 let eng = self.audio.create_sl_engine();
@@ -986,6 +1027,120 @@ impl HleRegistry {
                 }
                 0
             }
+            "glDrawArraysInstanced" => {
+                if let Some(a) = angle {
+                    a.gl_draw_arrays_instanced(
+                        cpu.x[0] as u32,
+                        cpu.x[1] as i32,
+                        cpu.x[2] as i32,
+                        cpu.x[3] as i32,
+                    );
+                }
+                0
+            }
+            "glDrawElementsInstanced" => {
+                if let Some(a) = angle {
+                    a.gl_draw_elements_instanced(
+                        cpu.x[0] as u32,
+                        cpu.x[1] as i32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as usize,
+                        cpu.x[4] as i32,
+                    );
+                }
+                0
+            }
+            "glVertexAttribDivisor" => {
+                if let Some(a) = angle {
+                    a.gl_vertex_attrib_divisor(cpu.x[0] as u32, cpu.x[1] as u32);
+                }
+                0
+            }
+            "glBindBufferBase" => {
+                if let Some(a) = angle {
+                    a.gl_bind_buffer_base(cpu.x[0] as u32, cpu.x[1] as u32, cpu.x[2] as u32);
+                }
+                0
+            }
+            "glBindBufferRange" => {
+                if let Some(a) = angle {
+                    a.gl_bind_buffer_range(
+                        cpu.x[0] as u32,
+                        cpu.x[1] as u32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as isize,
+                        cpu.x[4] as isize,
+                    );
+                }
+                0
+            }
+            "glDispatchCompute" => {
+                if let Some(a) = angle {
+                    a.gl_dispatch_compute(cpu.x[0] as u32, cpu.x[1] as u32, cpu.x[2] as u32);
+                }
+                0
+            }
+            "glMemoryBarrier" => {
+                if let Some(a) = angle {
+                    a.gl_memory_barrier(cpu.x[0] as u32);
+                }
+                0
+            }
+            "glGetUniformBlockIndex" => {
+                let name = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                angle
+                    .map(|a| a.gl_get_uniform_block_index(cpu.x[0] as u32, &name) as u64)
+                    .unwrap_or(u32::MAX as u64)
+            }
+            "glUniformBlockBinding" => {
+                if let Some(a) = angle {
+                    a.gl_uniform_block_binding(cpu.x[0] as u32, cpu.x[1] as u32, cpu.x[2] as u32);
+                }
+                0
+            }
+            "glDrawBuffers" => {
+                if let Some(a) = angle {
+                    let n = (cpu.x[0] as usize).min(16);
+                    let ptr = cpu.x[1];
+                    let bufs: Vec<u32> = (0..n)
+                        .filter_map(|i| mem.read_u32(ptr + (i * 4) as u64).ok())
+                        .collect();
+                    a.gl_draw_buffers(&bufs);
+                }
+                0
+            }
+            "glTexStorage2D" => {
+                if let Some(a) = angle {
+                    a.gl_tex_storage_2d(
+                        cpu.x[0] as u32,
+                        cpu.x[1] as i32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as i32,
+                        cpu.x[4] as i32,
+                    );
+                }
+                0
+            }
+            "glCompressedTexImage2D" => {
+                if let Some(a) = angle {
+                    let (target, level, internal_fmt, w, h, border, img_sz) = (
+                        cpu.x[0] as u32,
+                        cpu.x[1] as i32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as i32,
+                        cpu.x[4] as i32,
+                        cpu.x[5] as i32,
+                        (cpu.x[6] as usize).min(64 * 1024 * 1024),
+                    );
+                    let data_ptr = cpu.x[7];
+                    let mut buf = vec![0u8; img_sz];
+                    if data_ptr != 0 && img_sz > 0 {
+                        let _ = mem.read_bytes(data_ptr, &mut buf);
+                    }
+                    a.gl_compressed_tex_image_2d(target, level, internal_fmt, w, h, border, &buf);
+                }
+                0
+            }
             "glFlush" => {
                 if let Some(a) = angle {
                     a.gl_flush();
@@ -999,17 +1154,202 @@ impl HleRegistry {
                 0
             }
 
-            // libvulkan.so
+            // libvulkan.so (host ICD bridge with synthetic fallback)
+            "vkEnumerateInstanceVersion" => {
+                let ver = self
+                    .ensure_vk()
+                    .map(|vk| vk.enumerate_instance_version())
+                    .unwrap_or(1 << 22);
+                if cpu.x[0] != 0 {
+                    let _ = mem.write_u32(cpu.x[0], ver);
+                }
+                0
+            }
             "vkCreateInstance" => {
                 self.vk_instances += 1;
                 let out_ptr = cpu.x[2];
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_instance("minidex-m8", 1 << 22)
+                        .unwrap_or(0x1000 + self.vk_instances)
+                } else {
+                    0x1000 + self.vk_instances
+                };
                 if out_ptr != 0 {
-                    let _ = mem.write_u64(out_ptr, 0x1000 + self.vk_instances);
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyInstance" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_instance(cpu.x[0]);
+                }
+                0
+            }
+            "vkEnumeratePhysicalDevices" => {
+                let inst = cpu.x[0];
+                let count_ptr = cpu.x[1];
+                let devs_ptr = cpu.x[2];
+                let devs = self
+                    .ensure_vk()
+                    .and_then(|vk| vk.enumerate_physical_devices(inst).ok())
+                    .unwrap_or_default();
+                if devs_ptr == 0 {
+                    if count_ptr != 0 {
+                        let _ = mem.write_u32(count_ptr, devs.len() as u32);
+                    }
+                } else if count_ptr != 0 {
+                    let cap = mem.read_u32(count_ptr).unwrap_or(0) as usize;
+                    let n = cap.min(devs.len());
+                    for (i, &h) in devs.iter().take(n).enumerate() {
+                        let _ = mem.write_u64(devs_ptr + (i * 8) as u64, h);
+                    }
+                    let _ = mem.write_u32(count_ptr, n as u32);
+                }
+                0
+            }
+            "vkGetPhysicalDeviceProperties" => {
+                let phys = cpu.x[0];
+                let out_ptr = cpu.x[1];
+                if out_ptr != 0 {
+                    if let Some(vk) = self.vk.as_ref() {
+                        if let Ok(bytes) = vk.get_physical_device_properties_bytes(phys) {
+                            let _ = mem.write_bytes(out_ptr, &bytes);
+                        }
+                    }
+                }
+                0
+            }
+            "vkGetPhysicalDeviceQueueFamilyProperties" => {
+                let phys = cpu.x[0];
+                let count_ptr = cpu.x[1];
+                let props_ptr = cpu.x[2];
+                let res = self
+                    .ensure_vk()
+                    .and_then(|vk| vk.get_queue_family_properties_bytes(phys).ok());
+                let (count, bytes) = res.unwrap_or_else(|| {
+                    let mut synth = vec![0u8; 24];
+                    // queueFlags: GRAPHICS | COMPUTE | TRANSFER | SPARSE_BINDING = 0x0F
+                    synth[0..4].copy_from_slice(&0x0Fu32.to_le_bytes());
+                    // queueCount = 1
+                    synth[4..8].copy_from_slice(&1u32.to_le_bytes());
+                    (1, synth)
+                });
+                if props_ptr == 0 {
+                    if count_ptr != 0 {
+                        let _ = mem.write_u32(count_ptr, count);
+                    }
+                } else if count_ptr != 0 {
+                    let cap = mem.read_u32(count_ptr).unwrap_or(0);
+                    let n = cap.min(count);
+                    let byte_n = (n as usize) * 24;
+                    if byte_n > 0 && byte_n <= bytes.len() {
+                        let _ = mem.write_bytes(props_ptr, &bytes[..byte_n]);
+                    }
+                    let _ = mem.write_u32(count_ptr, n);
+                }
+                0
+            }
+            "vkCreateDevice" => {
+                let phys = cpu.x[0];
+                let create_info_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let mut queue_family_index = 0u32;
+                if create_info_ptr != 0 {
+                    if let Ok(qci_ptr) = mem.read_u64(create_info_ptr + 24) {
+                        if qci_ptr != 0 {
+                            queue_family_index = mem.read_u32(qci_ptr + 20).unwrap_or(0);
+                        }
+                    }
+                }
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_device(phys, queue_family_index)
+                        .unwrap_or(0x3000 + self.vk_instances)
+                } else {
+                    0x3000 + self.vk_instances
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyDevice" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_device(cpu.x[0]);
+                }
+                0
+            }
+            "vkGetDeviceQueue" => {
+                let dev = cpu.x[0];
+                let family = cpu.x[1] as u32;
+                let queue_index = cpu.x[2] as u32;
+                let out_ptr = cpu.x[3];
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.get_device_queue(dev, family, queue_index)
+                        .unwrap_or(0x4000 + ((family as u64) << 8) + queue_index as u64)
+                } else {
+                    0x4000 + ((family as u64) << 8) + queue_index as u64
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkCreateShaderModule" => {
+                let dev = cpu.x[0];
+                let create_info_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let mut spirv = Vec::new();
+                if create_info_ptr != 0 {
+                    let code_size = mem.read_u64(create_info_ptr + 24).unwrap_or(0) as usize;
+                    let code_ptr = mem.read_u64(create_info_ptr + 32).unwrap_or(0);
+                    if code_ptr != 0 && code_size >= 4 && code_size <= 16 * 1024 * 1024 {
+                        let mut raw = vec![0u8; code_size & !3];
+                        if mem.read_bytes(code_ptr, &mut raw).is_ok() {
+                            spirv = raw
+                                .chunks_exact(4)
+                                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                                .collect();
+                        }
+                    }
+                }
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_shader_module(dev, &spirv)
+                        .unwrap_or(0x5000 + self.call_count)
+                } else {
+                    0x5000 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyShaderModule" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_shader_module(cpu.x[0], cpu.x[1]);
                 }
                 0
             }
 
-            // libandroid.so (ANativeWindow + AAssetManager)
+            // libandroid.so (ANativeWindow + ALooper + AConfiguration + ANativeActivity + AAssetManager)
+            "ALooper_prepare" => self.looper.prepare(cpu.x[0] as i32),
+            "ALooper_pollOnce" | "ALooper_pollAll" => {
+                self.looper.poll_once(cpu.x[0] as i32) as i64 as u64
+            }
+            "ALooper_wake" => {
+                self.looper.wake();
+                0
+            }
+            "AConfiguration_new" => self.config.create_config(),
+            "AConfiguration_getDensity" => self.config.get_density(cpu.x[0]) as i64 as u64,
+            "AConfiguration_getSdkVersion" => self.config.get_sdk_version(cpu.x[0]) as i64 as u64,
+            "AConfiguration_delete" => {
+                self.config.delete_config(cpu.x[0]);
+                0
+            }
+            "ANativeActivity_finish" => {
+                self.activity.finish();
+                0
+            }
             "ANativeWindow_getWidth" => angle
                 .map(|a| a.width as u64)
                 .or_else(|| gpu.map(|g| g.width as u64))
