@@ -18,13 +18,13 @@ Runtime kompatibilitas Android 17 ala TinyDroid (clean-room). Status per 2 Janua
 
 Tujuan: aplikasi Android sungguhan (APK dengan `res/` lengkap) bisa di-install/load dan menampilkan UI yang benar-benar dirender.
 
-| # | Item | Isi | Estimasi |
-|---|------|-----|----------|
-| 6.1 | JNI bridge di VM | native method DEX memanggil `Java_*`/`RegisterNatives` via JNIEnv, marshaling tipe dasar, string, array; test APK `native int add(int,int)` lewat `apkrun` | 2–4 hari |
-| 6.2 | Binder/AIDL client asli | ServiceManager + transaksi Binder ke `system_server` (PackageManager, ActivityManager, WindowManager); `getPackageInfo`, `startActivity`, `getRunningAppProcesses` membaca data nyata | 2–4 hari |
-| 6.3 | Window + GPU surface asli | EGL/OpenGL ES (atau Surface + SurfaceFlinger), render view tree ke window Android, touch/input event; verifikasi `screencap` | 1–2 minggu |
-| 6.4 | Resource + tema/style lengkap | style/theme/attr, drawable, config qualifier, `resources.arsc` bag lengkap, layout multi-config | 3–5 hari |
-| 6.5 | Install + signing | signing APK (debug/apkanalyzer), alur install paket, launch dari package manager; validasi `adb install` di emulator CI | 1–3 hari |
+| # | Item | Isi | Estimasi | Status |
+|---|------|-----|----------|--------|
+| 6.1 | JNI bridge di VM | native method DEX memanggil `Java_*`/`RegisterNatives` via JNIEnv, marshaling tipe dasar, string, array; test APK `native int add(int,int)` lewat `apkrun` | 2–4 hari | ✅ selesai (`m6_jni`, `notes/m6-jni.md`) |
+| 6.2 | Binder/AIDL client asli | ServiceManager + transaksi Binder ke `system_server` (PackageManager, ActivityManager, WindowManager); `getPackageInfo`, `startActivity`, `getRunningAppProcesses` membaca data nyata | 2–4 hari | 🟡 modul `binder_client` + parser + test selesai, wiring ke `try_services_native` belum |
+| 6.3 | Window + GPU surface asli | EGL/OpenGL ES (atau Surface + SurfaceFlinger), render view tree ke window Android, touch/input event; verifikasi `screencap` | 1–2 minggu | ✅ presentasi window Android + GLES probe terverifikasi `screencap` emulator (`notes/m6-window-gpu.md`) |
+| 6.4 | Resource + tema/style lengkap | style/theme/attr, drawable, config qualifier, `resources.arsc` bag lengkap, layout multi-config | 3–5 hari | ✅ style/theme/attr chain + `TypedArray` selesai (`notes/m6-theme.md`); config qualifier parsial |
+| 6.5 | Install + signing | signing APK (debug/apkanalyzer), alur install paket, launch dari package manager; validasi `adb install` di emulator CI | 1–3 hari | ✅ sign/verify + `adb install` + launch di CI emulator |
 
 **Exit M6:** APK open-source kecil dengan `res/` lengkap berhasil di-install/load dan Activity-nya tampil di emulator.
 **Total estimasi M6:** ~3–5 minggu kalau dikerjakan bergelombang dengan agen paralel (1–2 minggu kalau penuh waktu).
