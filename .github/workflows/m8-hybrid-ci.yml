@@ -79,12 +79,14 @@ jobs:
         shell: pwsh
         run: |
           cmake -S m8/native -B m8/native/build -G Ninja `
-            -DM8_FETCH_DYNARMIC=ON `
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 `
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows-static `
-            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+            "-DM8_FETCH_DYNARMIC=ON" `
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            "-DVCPKG_TARGET_TRIPLET=x64-windows-static" `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build m8/native/build -j
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and check minidex-m8 with dynarmic-ffi (Windows)
         shell: pwsh
         env:
