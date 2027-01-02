@@ -3015,3 +3015,111 @@ fn https_download_and_hardware_video_backend_probe() {
             | HardwareVideoBackend::SoftwareAnnexB
     ));
 }
+
+fn build_stage14_test_apk() -> Vec<u8> {
+    use std::io::Write;
+    let mut apk_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut apk_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("lib/arm64-v8a/libtest.so", opts).unwrap();
+        zw.write_all(b"\x7fELFtest-arm64").unwrap();
+        zw.start_file("assets/cfg.txt", opts).unwrap();
+        zw.write_all(b"stage14-cfg=ok").unwrap();
+        zw.finish().unwrap();
+    }
+    apk_buf.into_inner()
+}
+
+#[test]
+fn sha256_verify_and_apk_installer_extracts_libs_and_assets() {
+    use minidex_m8::app_install::{install_apk_file, sha256_hex, verify_sha256};
+
+    assert_eq!(
+        sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert!(verify_sha256(
+        b"abc",
+        "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
+    ));
+
+    let apk_bytes = build_stage14_test_apk();
+    let expected_sha = sha256_hex(&apk_bytes);
+
+    let root = std::env::temp_dir().join(format!("minidex_m8_s14_inst_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let src_apk = root.join("src.apk");
+    std::fs::write(&src_apk, &apk_bytes).unwrap();
+
+    let rec = install_apk_file(&src_apk, &root, "org.example.s14", Some(&expected_sha)).unwrap();
+    assert_eq!(rec.package_id, "org.example.s14");
+    assert_eq!(rec.sha256, expected_sha);
+    assert_eq!(rec.asset_count, 1);
+    assert!(rec.arm64_libs.iter().any(|l| l.ends_with("libtest.so")));
+    assert!(rec.apk_path.exists());
+    assert!(rec.install_dir.join("lib/arm64-v8a/libtest.so").exists());
+    assert_eq!(
+        std::fs::read(rec.install_dir.join("assets/cfg.txt")).unwrap(),
+        b"stage14-cfg=ok"
+    );
+
+    // Mismatched SHA-256 rejected
+    assert!(install_apk_file(&src_apk, &root, "org.example.badsha", Some("0000")).is_err());
+    // Unsafe package_id rejected
+    assert!(install_apk_file(&src_apk, &root, "../bad", None).is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn app_store_download_and_install_end_to_end_over_http() {
+    use minidex_m8::app_install::sha256_hex;
+    use minidex_m8::app_store::AppStoreManager;
+    use minidex_m8::net_http::HttpClientState;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let apk_bytes = build_stage14_test_apk();
+    let expected_sha = sha256_hex(&apk_bytes);
+    let body_clone = apk_bytes.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_clone.len()
+            );
+            let _ = sock.write_all(hdr.as_bytes());
+            let _ = sock.write_all(&body_clone);
+        }
+    });
+
+    let mut store = AppStoreManager::new();
+    let pkg = "org.example.e2e";
+    let line = format!("{pkg}|E2E App|1.0.0|http://127.0.0.1:{port}/{pkg}.apk\n");
+    assert_eq!(store.parse_fdroid_repo_lines(&line), 1);
+
+    let root = std::env::temp_dir().join(format!("minidex_m8_s14_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+
+    let mut http = HttpClientState::new();
+    let rec = store
+        .download_and_install(&mut http, pkg, &root, Some(&expected_sha))
+        .unwrap();
+    srv.join().unwrap();
+
+    assert_eq!(rec.package_id, pkg);
+    assert_eq!(rec.sha256, expected_sha);
+    assert!(rec.apk_path.exists());
+    assert_eq!(
+        std::fs::read(rec.install_dir.join("assets/cfg.txt")).unwrap(),
+        b"stage14-cfg=ok"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

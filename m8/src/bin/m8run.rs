@@ -6,7 +6,7 @@
 use anyhow::Result;
 use minidex_m8::apk_native::ApkNativeBundle;
 use minidex_m8::launcher::MiniDexLauncher;
-use minidex_m8::live_window::{run_live_window, LiveWindowConfig};
+use minidex_m8::live_window::{run_launcher_window, run_live_window, LiveWindowConfig};
 use minidex_m8::memory::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use minidex_m8::M8Runtime;
 use std::path::PathBuf;
@@ -388,6 +388,21 @@ fn main() -> Result<()> {
     }
 
     if launcher_mode {
+        if window_mode {
+            let stats = run_launcher_window(LiveWindowConfig {
+                width: win_w,
+                height: win_h,
+                target_fps,
+                vsync,
+                duration_secs,
+                snapshot_out: snap_out,
+            })?;
+            println!(
+                "[LAUNCHER-WIN] frames={} elapsed={:.2}s avg_fps={:.1} renderer={} gl={}",
+                stats.frames, stats.elapsed_secs, stats.avg_fps, stats.renderer, stats.gl_version
+            );
+            return Ok(());
+        }
         let launcher = MiniDexLauncher::new(win_w, win_h);
         if let Some(ref png) = snap_out {
             launcher.save_preview_png(png)?;

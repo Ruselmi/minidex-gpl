@@ -150,6 +150,26 @@ impl AppStoreManager {
         Ok(plan.dest_path)
     }
 
+    pub fn download_and_install(
+        &self,
+        client: &mut crate::net_http::HttpClientState,
+        pkg: &str,
+        packages_root: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<crate::app_install::InstalledApkRecord> {
+        let staging_dir = packages_root.join(".staging");
+        let staged_apk = self.download_package(client, pkg, &staging_dir)?;
+        let res = crate::app_install::install_apk_file(
+            &staged_apk,
+            packages_root,
+            pkg,
+            expected_sha256,
+        );
+        let _ = std::fs::remove_file(&staged_apk);
+        let _ = std::fs::remove_dir(&staging_dir);
+        res
+    }
+
     /// Parses `pkg|name|version|url` lines into `AppSource::FDroid` catalog entries.
     /// Returns the number of entries added or updated.
     pub fn parse_fdroid_repo_lines(&mut self, lines: &str) -> usize {

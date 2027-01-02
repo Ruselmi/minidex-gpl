@@ -4,6 +4,7 @@
 pub mod android_shell;
 pub mod angle_gles;
 pub mod apk_native;
+pub mod app_install;
 pub mod app_services;
 pub mod app_store;
 pub mod arm64_jit;

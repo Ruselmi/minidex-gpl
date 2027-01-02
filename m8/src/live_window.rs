@@ -4,6 +4,7 @@
 
 use crate::angle_gles::AngleGles;
 use crate::frame_pacer::FramePacer;
+use crate::launcher::{LauncherAction, MiniDexLauncher};
 use crate::memory::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::M8Runtime;
 use anyhow::{bail, Result};
@@ -435,6 +436,275 @@ pub fn run_live_window(cfg: LiveWindowConfig) -> Result<LiveWindowStats> {
             .rt
             .as_ref()
             .and_then(|r| r.angle_gles.as_ref())
+            .map(|a| (a.renderer.clone(), a.version.clone()))
+            .unwrap_or_default();
+        LiveWindowStats {
+            frames: 0,
+            elapsed_secs: elapsed,
+            avg_fps: 0.0,
+            renderer,
+            gl_version,
+        }
+    }))
+}
+
+const LAUNCHER_VS_SRC: &str = r#"
+precision mediump float;
+attribute vec2 aPos;
+varying vec2 vUv;
+void main() {
+    vUv = vec2((aPos.x + 1.0) * 0.5, 1.0 - (aPos.y + 1.0) * 0.5);
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}
+"#;
+
+const LAUNCHER_FS_SRC: &str = r#"
+precision mediump float;
+uniform sampler2D uTex;
+varying vec2 vUv;
+void main() {
+    gl_FragColor = texture2D(uTex, vUv);
+}
+"#;
+
+struct LauncherApp {
+    cfg: LiveWindowConfig,
+    window: Option<Arc<Window>>,
+    angle: Option<AngleGles>,
+    tex_id: u32,
+    launcher: MiniDexLauncher,
+    pacer: FramePacer,
+    start_time: Instant,
+    cursor_px: (i32, i32),
+    stats: Option<LiveWindowStats>,
+    init_err: Option<anyhow::Error>,
+}
+
+impl LauncherApp {
+    fn new(cfg: LiveWindowConfig) -> Self {
+        let pacer = FramePacer::new(cfg.target_fps);
+        let launcher = MiniDexLauncher::new(cfg.width.max(1), cfg.height.max(1));
+        Self {
+            cfg,
+            window: None,
+            angle: None,
+            tex_id: 0,
+            launcher,
+            pacer,
+            start_time: Instant::now(),
+            cursor_px: (0, 0),
+            stats: None,
+            init_err: None,
+        }
+    }
+
+    fn upload_launcher_texture(&mut self) {
+        let Some(angle) = self.angle.as_mut() else {
+            return;
+        };
+        let bmp = self.launcher.render();
+        angle.gl_bind_texture(0x0DE1, self.tex_id);
+        angle.gl_tex_image_2d(
+            0x0DE1,
+            0,
+            0x1908,
+            bmp.width as i32,
+            bmp.height as i32,
+            0,
+            0x1908,
+            0x1401,
+            Some(&bmp.rgba),
+        );
+    }
+
+    fn init_graphics(&mut self, window: Arc<Window>) -> Result<()> {
+        let size = window.inner_size();
+        let w = size.width.max(1);
+        let h = size.height.max(1);
+
+        let raw = window.window_handle()?.as_raw();
+        let hwnd: *mut c_void = match raw {
+            RawWindowHandle::Win32(h) => h.hwnd.get() as *mut c_void,
+            _ => bail!("unsupported native window handle for ANGLE window surface"),
+        };
+
+        let mut angle = AngleGles::new_window(hwnd, w, h, self.cfg.vsync)?;
+        angle.gl_clear_color(0.08, 0.09, 0.11, 1.0);
+
+        let vs = angle.gl_create_shader(0x8B31);
+        angle.gl_shader_source(vs, LAUNCHER_VS_SRC);
+        angle.gl_compile_shader(vs)?;
+        let fs = angle.gl_create_shader(0x8B30);
+        angle.gl_shader_source(fs, LAUNCHER_FS_SRC);
+        angle.gl_compile_shader(fs)?;
+        let prog = angle.gl_create_program();
+        angle.gl_attach_shader(prog, vs);
+        angle.gl_attach_shader(prog, fs);
+        angle.gl_link_program(prog)?;
+        angle.gl_use_program(prog);
+
+        // Fullscreen quad (two triangles)
+        let quad: [f32; 12] = [
+            -1.0, -1.0,
+             1.0, -1.0,
+             1.0,  1.0,
+            -1.0, -1.0,
+             1.0,  1.0,
+            -1.0,  1.0,
+        ];
+        let qbytes: Vec<u8> = quad.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let vbo = angle.gl_gen_buffers(1)[0];
+        angle.gl_bind_buffer(0x8892, vbo);
+        angle.gl_buffer_data(0x8892, &qbytes, 0x88E4);
+
+        let pos_loc = angle.gl_get_attrib_location(prog, "aPos") as u32;
+        angle.gl_enable_vertex_attrib_array(pos_loc);
+        angle.gl_vertex_attrib_pointer(pos_loc, 2, 0x1406, false, 8, 0);
+
+        let tex_id = angle.gl_gen_textures(1)[0];
+        angle.gl_active_texture(0x84C0);
+        angle.gl_bind_texture(0x0DE1, tex_id);
+        angle.gl_tex_parameteri(0x0DE1, 0x2801, 0x2601); // GL_LINEAR
+        angle.gl_tex_parameteri(0x0DE1, 0x2800, 0x2601); // GL_LINEAR
+        angle.gl_tex_parameteri(0x0DE1, 0x2802, 0x812F); // GL_CLAMP_TO_EDGE
+        angle.gl_tex_parameteri(0x0DE1, 0x2803, 0x812F); // GL_CLAMP_TO_EDGE
+
+        let tex_loc = angle.gl_get_uniform_location(prog, "uTex");
+        if tex_loc >= 0 {
+            angle.gl_uniform_1i(tex_loc, 0);
+        }
+
+        self.cfg.width = w;
+        self.cfg.height = h;
+        self.launcher.width = w;
+        self.launcher.height = h;
+        self.launcher.rebuild_ui();
+        self.tex_id = tex_id;
+        self.angle = Some(angle);
+        self.upload_launcher_texture();
+        self.window = Some(window);
+        self.start_time = Instant::now();
+        Ok(())
+    }
+
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(angle) = self.angle.as_mut() {
+            angle.gl_clear(0x4000);
+            angle.gl_bind_texture(0x0DE1, self.tex_id);
+            angle.gl_draw_arrays(0x0004, 0, 6);
+            angle.egl_swap_buffers();
+        }
+
+        let m = self.pacer.wait_next_frame();
+        if let Some(limit) = self.cfg.duration_secs {
+            if m.elapsed_secs >= limit {
+                if let Some(angle) = self.angle.as_ref() {
+                    if let Some(ref snap) = self.cfg.snapshot_out {
+                        let _ = self.launcher.save_preview_png(snap);
+                    }
+                    self.stats = Some(LiveWindowStats {
+                        frames: m.frame_count,
+                        elapsed_secs: m.elapsed_secs,
+                        avg_fps: m.frame_count as f64 / m.elapsed_secs.max(1e-6),
+                        renderer: angle.renderer.clone(),
+                        gl_version: angle.version.clone(),
+                    });
+                }
+                event_loop.exit();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler for LauncherApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let attrs = WindowAttributes::default()
+            .with_title("MiniDeX M8 Launcher — F-Droid / Aurora / microG")
+            .with_inner_size(LogicalSize::new(self.cfg.width, self.cfg.height));
+        match event_loop.create_window(attrs) {
+            Ok(win) => {
+                if let Err(e) = self.init_graphics(Arc::new(win)) {
+                    self.init_err = Some(e);
+                    event_loop.exit();
+                }
+            }
+            Err(e) => {
+                self.init_err = Some(e.into());
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(new_size) => {
+                let w = new_size.width.max(1);
+                let h = new_size.height.max(1);
+                self.cfg.width = w;
+                self.cfg.height = h;
+                if let Some(angle) = self.angle.as_mut() {
+                    angle.resize(w, h);
+                }
+                self.launcher.width = w;
+                self.launcher.height = h;
+                self.launcher.rebuild_ui();
+                self.upload_launcher_texture();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_px = (position.x as i32, position.y as i32);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if button == MouseButton::Left && state == ElementState::Pressed {
+                    let action = self.launcher.handle_click(self.cursor_px.0, self.cursor_px.1);
+                    if action != LauncherAction::None {
+                        println!("[LAUNCHER] {action:?}");
+                        self.upload_launcher_texture();
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state == ElementState::Pressed
+                    && matches!(event.logical_key, Key::Named(NamedKey::Escape))
+                {
+                    event_loop.exit();
+                }
+            }
+            WindowEvent::RedrawRequested => self.render_frame(event_loop),
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() && !event_loop.exiting() {
+            if let Some(ref win) = self.window {
+                win.request_redraw();
+            }
+        }
+    }
+}
+
+pub fn run_launcher_window(cfg: LiveWindowConfig) -> Result<LiveWindowStats> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = LauncherApp::new(cfg);
+    event_loop.run_app(&mut app)?;
+    if let Some(err) = app.init_err {
+        return Err(err);
+    }
+    Ok(app.stats.unwrap_or_else(|| {
+        let elapsed = app.start_time.elapsed().as_secs_f64();
+        let (renderer, gl_version) = app
+            .angle
+            .as_ref()
             .map(|a| (a.renderer.clone(), a.version.clone()))
             .unwrap_or_default();
         LiveWindowStats {
