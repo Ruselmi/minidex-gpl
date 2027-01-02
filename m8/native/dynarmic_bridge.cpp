@@ -32,7 +32,7 @@ public:
             vaddr == EXIT_SENTINEL_VA) {
             halt_pc_ = vaddr;
             if (jit_) jit_->HaltExecution();
-            return 0xD503201Fu; // NOP while halting back to Rust
+            return std::nullopt; // stop translation immediately at sentinel/trampoline
         }
         return MemoryRead32(vaddr);
     }
