@@ -29,9 +29,29 @@ fn main() {
             }
         }
 
-        let lib_dir = std::env::var("M8_NATIVE_LIB_DIR")
-            .or_else(|_| std::env::var("OUT_DIR"))
-            .expect("M8_NATIVE_LIB_DIR or OUT_DIR must be set for dynarmic-ffi");
+        fn has_native_bridge(dir: &Path) -> bool {
+            dir.join("libminidex_m8_native.a").is_file()
+                || dir.join("minidex_m8_native.lib").is_file()
+        }
+
+        let lib_dir = match std::env::var("M8_NATIVE_LIB_DIR") {
+            Ok(value) if !value.trim().is_empty() => value,
+            _ => {
+                let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("native")
+                    .join("build")
+                    .join("lib");
+                if has_native_bridge(&bundled) {
+                    bundled.to_string_lossy().into_owned()
+                } else {
+                    std::env::var("OUT_DIR").expect(
+                        "M8_NATIVE_LIB_DIR must point at the flat lib directory produced by \
+                         m8/native/CMakeLists.txt (or the extracted minidex-m8-native release \
+                         archive); alternatively build m8/native so native/build/lib exists",
+                    )
+                }
+            }
+        };
         let root = PathBuf::from(&lib_dir);
         let mut search_dirs = BTreeSet::new();
         let mut found_libs = BTreeSet::new();

@@ -19,8 +19,15 @@ Linux (GCC, system Boost/fmt) and Windows (MSVC, `windows-latest` CI job
      -DCMAKE_TOOLCHAIN_FILE=%VCPKG_INSTALLATION_ROOT%/scripts/buildsystems/vcpkg.cmake
    cmake --build m8/native/build --parallel
    ```
-3. `cargo check --features dynarmic-ffi` and the six pure-CPU AArch64
+3. `cargo build --release --features dynarmic-ffi --bin m8run` and the six pure-CPU AArch64
    integration tests run with `M8_NATIVE_LIB_DIR=%GITHUB_WORKSPACE%/m8/native/build/lib`.
+4. `m8/native/package_libs.py` validates the flat library directory (including
+   the Windows `.lib` files and `lib<name>.a` aliases) and packages it as
+   `minidex-m8-native-windows-x64.zip` with `lib/` at the archive root. Both
+   workflows pass `-DDYNARMIC_USE_BUNDLED_EXTERNALS=ON` so `fmt`, `mcl`,
+   `Zydis`, and `Zycore` are always built as static archives instead of
+   picking up system shared libraries; Boost still comes from the
+   `boost-variant` vcpkg install above.
 
 Local equivalent (Developer PowerShell for VS 2022, Ninja on PATH, vcpkg):
 

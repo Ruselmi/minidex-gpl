@@ -43,8 +43,12 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux-gcc
+            platform: linux-x64
+            python: python3
           - os: windows-latest
             name: windows-msvc
+            platform: windows-x64
+            python: python
     name: C++ Dynarmic A64 bridge (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     steps:
@@ -52,7 +56,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install CMake, Ninja, g++, and Vulkan deps
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ libboost-dev libfmt-dev libvulkan1 mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ libboost-dev libvulkan1 mesa-vulkan-drivers
       - name: Install Boost headers (vcpkg) for dynarmic
         if: runner.os == 'Windows'
         shell: pwsh
@@ -60,7 +64,7 @@ jobs:
       - name: Build C++ Dynarmic A64 bridge (Linux)
         if: runner.os == 'Linux'
         run: |
-          cmake -S m8/native -B m8/native/build -G Ninja -DM8_FETCH_DYNARMIC=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake -S m8/native -B m8/native/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DM8_FETCH_DYNARMIC=ON -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build m8/native/build -j
       - name: Build C++ Dynarmic A64 bridge (Windows MSVC)
         if: runner.os == 'Windows'
@@ -71,16 +75,34 @@ jobs:
           if not defined VS_PATH exit /b 1
           call "%VS_PATH%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
           if errorlevel 1 exit /b 1
-          cmake -S m8/native -B m8/native/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DM8_FETCH_DYNARMIC=ON -DCMAKE_TOOLCHAIN_FILE="%VCPKG_INSTALLATION_ROOT%/scripts/buildsystems/vcpkg.cmake"
+          cmake -S m8/native -B m8/native/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DM8_FETCH_DYNARMIC=ON -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON -DCMAKE_TOOLCHAIN_FILE="%VCPKG_INSTALLATION_ROOT%/scripts/buildsystems/vcpkg.cmake"
           if errorlevel 1 exit /b 1
           cmake --build m8/native/build --parallel
-      - name: Build and check minidex-m8 with dynarmic-ffi
+      - name: Build release m8run with dynarmic-ffi
         env:
           M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build/lib
         working-directory: m8
-        run: cargo check --features dynarmic-ffi
+        run: cargo build --release --features dynarmic-ffi --bin m8run
       - name: Run pure-CPU AArch64 tests on Dynarmic FFI
         env:
           M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build/lib
         working-directory: m8
         run: cargo test --features dynarmic-ffi --test m8_integration -- --test-threads=1 cranelift_jit_arm64_fibonacci_and_stack cranelift_jit_arm64_ndk_isa_bytes_div_csel_ubfm cranelift_jit_arm64_fp32_math cranelift_jit_stage5_ldur_signed_loads_tbz_and_tpidr arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers pthread_create_and_join_executes_arm64_worker
+      - name: Test release library packager
+        run: ${{ matrix.python }} m8/native/test_package_libs.py -v
+      - name: Package flat native library directory (Release)
+        run: ${{ matrix.python }} m8/native/package_libs.py package --lib-dir m8/native/build/lib --platform ${{ matrix.platform }} --out-dir dist/native-libs
+      - name: Verify packaged archive extracts to the expected flat lib dir
+        run: ${{ matrix.python }} m8/native/package_libs.py extract --archive dist/native-libs/minidex-m8-native-${{ matrix.platform }}.zip --dest dist/verify-libs --platform ${{ matrix.platform }}
+      - name: Upload release m8run binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: m8run-${{ matrix.platform }}
+          path: m8/target/release/m8run*
+          if-no-files-found: error
+      - name: Upload native static library bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: m8-native-libs-${{ matrix.platform }}
+          path: dist/native-libs/minidex-m8-native-${{ matrix.platform }}.zip
+          if-no-files-found: error
