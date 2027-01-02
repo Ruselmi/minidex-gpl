@@ -18,6 +18,7 @@ pub const SYS_WRITE: u64 = 64;
 pub const SYS_FSTAT: u64 = 80;
 pub const SYS_EXIT: u64 = 93;
 pub const SYS_EXIT_GROUP: u64 = 94;
+pub const SYS_SET_TID_ADDRESS: u64 = 96;
 pub const SYS_FUTEX: u64 = 98;
 pub const SYS_CLOCK_GETTIME: u64 = 113;
 pub const SYS_UNAME: u64 = 160;
@@ -51,6 +52,9 @@ pub struct BionicSyscalls {
     pub tpidr_el0: u64,
     pub pid: u64,
     pub tid: u64,
+    pub tid_address: u64,
+    pub futex_wakes: u64,
+    pub futex_waits: u64,
     pub syscall_count: u64,
     pub vfs_files: HashMap<String, Vec<u8>>,
     host_mounts: Vec<(String, PathBuf)>,
@@ -67,6 +71,9 @@ impl BionicSyscalls {
             tpidr_el0: 0,
             pid: 1700,
             tid: 1701,
+            tid_address: 0,
+            futex_wakes: 0,
+            futex_waits: 0,
             syscall_count: 0,
             vfs_files: HashMap::new(),
             host_mounts: Vec::new(),
@@ -495,7 +502,32 @@ impl BionicSyscalls {
             }
             SYS_GETPID => self.pid as i64,
             SYS_GETTID => self.tid as i64,
-            SYS_FUTEX => 0,
+            SYS_SET_TID_ADDRESS => {
+                self.tid_address = a0;
+                self.tid as i64
+            }
+            SYS_FUTEX => {
+                let uaddr = a0;
+                let op = a1 & 0x7F;
+                match op {
+                    0 => {
+                        // FUTEX_WAIT
+                        self.futex_waits = self.futex_waits.saturating_add(1);
+                        let expected = a2 as u32;
+                        match mem.read_u32(uaddr) {
+                            Ok(cur) if cur != expected => -11, // EAGAIN
+                            Ok(_) => 0,
+                            Err(_) => -14, // EFAULT
+                        }
+                    }
+                    1 => {
+                        // FUTEX_WAKE
+                        self.futex_wakes = self.futex_wakes.saturating_add(1);
+                        a2 as i64
+                    }
+                    _ => 0,
+                }
+            }
             SYS_EXIT | SYS_EXIT_GROUP => {
                 cpu.halted = 1;
                 cpu.exit_code = a0 as i32;

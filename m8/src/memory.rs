@@ -3,6 +3,7 @@
 
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
 pub const PAGE_SIZE: u64 = 0x1000;
 pub const HLE_TRAMPOLINE_BASE: u64 = 0x7FFF_0000_0000;
@@ -283,5 +284,39 @@ impl GuestMemory {
 
     pub fn mapped_region_count(&self) -> usize {
         self.regions.len()
+    }
+}
+
+/// Thread-safe shared handle to a [`GuestMemory`] instance.
+#[derive(Clone)]
+pub struct SharedGuestMemory(Arc<RwLock<GuestMemory>>);
+
+impl SharedGuestMemory {
+    pub fn new(mem: GuestMemory) -> Self {
+        Self(Arc::new(RwLock::new(mem)))
+    }
+
+    pub fn clone_handle(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
+    pub fn read_u64(&self, va: u64) -> Result<u64> {
+        let guard = self
+            .0
+            .read()
+            .map_err(|_| anyhow::anyhow!("shared guest memory read lock poisoned"))?;
+        guard.read_u64(va)
+    }
+
+    pub fn write_u64(&self, va: u64, val: u64) -> Result<()> {
+        let mut guard = self
+            .0
+            .write()
+            .map_err(|_| anyhow::anyhow!("shared guest memory write lock poisoned"))?;
+        guard.write_u64(va, val)
+    }
+
+    pub fn inner(&self) -> &Arc<RwLock<GuestMemory>> {
+        &self.0
     }
 }

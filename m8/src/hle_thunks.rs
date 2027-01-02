@@ -1329,6 +1329,228 @@ impl HleRegistry {
                 }
                 0
             }
+            "vkCreateCommandPool" => {
+                let dev = cpu.x[0];
+                let ci_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let qfam = if ci_ptr != 0 {
+                    mem.read_u32(ci_ptr + 20).unwrap_or(0)
+                } else {
+                    0
+                };
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_command_pool(dev, qfam)
+                        .unwrap_or(0x6000 + self.call_count)
+                } else {
+                    0x6000 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyCommandPool" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_command_pool(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkAllocateCommandBuffers" => {
+                let dev = cpu.x[0];
+                let ai_ptr = cpu.x[1];
+                let out_ptr = cpu.x[2];
+                let pool = if ai_ptr != 0 {
+                    mem.read_u64(ai_ptr + 16).unwrap_or(0)
+                } else {
+                    0
+                };
+                let count = if ai_ptr != 0 {
+                    mem.read_u32(ai_ptr + 28).unwrap_or(1).min(64)
+                } else {
+                    1
+                };
+                for i in 0..count {
+                    let handle = if let Some(vk) = self.ensure_vk() {
+                        vk.allocate_command_buffer(dev, pool)
+                            .unwrap_or(0x7000 + self.call_count + i as u64)
+                    } else {
+                        0x7000 + self.call_count + i as u64
+                    };
+                    if out_ptr != 0 {
+                        let _ = mem.write_u64(out_ptr + (i * 8) as u64, handle);
+                    }
+                }
+                0
+            }
+            "vkBeginCommandBuffer" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    let _ = vk.begin_command_buffer(cpu.x[0]);
+                }
+                0
+            }
+            "vkEndCommandBuffer" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    let _ = vk.end_command_buffer(cpu.x[0]);
+                }
+                0
+            }
+            "vkQueueSubmit" => {
+                let queue = cpu.x[0];
+                let submit_count = cpu.x[1] as usize;
+                let submits_ptr = cpu.x[2];
+                let fence = if cpu.x[3] != 0 { Some(cpu.x[3]) } else { None };
+                let cb = if submit_count > 0 && submits_ptr != 0 {
+                    let cb_count = mem.read_u32(submits_ptr + 40).unwrap_or(0);
+                    let cbs_ptr = mem.read_u64(submits_ptr + 48).unwrap_or(0);
+                    if cb_count > 0 && cbs_ptr != 0 {
+                        mem.read_u64(cbs_ptr).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(vk) = self.vk.as_mut() {
+                    let _ = vk.queue_submit_empty(queue, cb, fence);
+                }
+                0
+            }
+            "vkQueueWaitIdle" => {
+                if let Some(vk) = self.vk.as_ref() {
+                    let _ = vk.queue_wait_idle(cpu.x[0]);
+                }
+                0
+            }
+            "vkCreateFence" => {
+                let dev = cpu.x[0];
+                let ci_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let signaled = if ci_ptr != 0 {
+                    (mem.read_u32(ci_ptr + 16).unwrap_or(0) & 0x1) != 0
+                } else {
+                    false
+                };
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_fence(dev, signaled)
+                        .unwrap_or(0x8000 + self.call_count)
+                } else {
+                    0x8000 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyFence" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_fence(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkWaitForFences" => {
+                let dev = cpu.x[0];
+                let count = cpu.x[1] as usize;
+                let fences_ptr = cpu.x[2];
+                let timeout = cpu.x[4];
+                if let Some(vk) = self.vk.as_ref() {
+                    for i in 0..count.min(64) {
+                        if let Ok(fh) = mem.read_u64(fences_ptr + (i * 8) as u64) {
+                            let _ = vk.wait_for_fence(dev, fh, timeout);
+                        }
+                    }
+                }
+                0
+            }
+            "vkCreateBuffer" => {
+                let dev = cpu.x[0];
+                let ci_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let (size, usage) = if ci_ptr != 0 {
+                    (
+                        mem.read_u64(ci_ptr + 24).unwrap_or(256),
+                        mem.read_u32(ci_ptr + 32).unwrap_or(0x80),
+                    )
+                } else {
+                    (256, 0x80)
+                };
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_buffer(dev, size, usage)
+                        .unwrap_or(0x9000 + self.call_count)
+                } else {
+                    0x9000 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyBuffer" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_buffer(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkGetBufferMemoryRequirements" => {
+                let dev = cpu.x[0];
+                let buf = cpu.x[1];
+                let out_ptr = cpu.x[2];
+                let (size, align, type_bits) = self
+                    .vk
+                    .as_ref()
+                    .and_then(|vk| vk.get_buffer_memory_requirements(dev, buf).ok())
+                    .unwrap_or((256, 256, 0xFFFF));
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, size);
+                    let _ = mem.write_u64(out_ptr + 8, align);
+                    let _ = mem.write_u32(out_ptr + 16, type_bits);
+                }
+                0
+            }
+            "vkAllocateMemory" => {
+                let dev = cpu.x[0];
+                let ai_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let (size, mem_type) = if ai_ptr != 0 {
+                    (
+                        mem.read_u64(ai_ptr + 16).unwrap_or(256),
+                        mem.read_u32(ai_ptr + 24).unwrap_or(0),
+                    )
+                } else {
+                    (256, 0)
+                };
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.allocate_memory(dev, size, mem_type)
+                        .unwrap_or(0xA000 + self.call_count)
+                } else {
+                    0xA000 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkFreeMemory" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.free_memory(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkBindBufferMemory" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    let _ = vk.bind_buffer_memory(cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3]);
+                }
+                0
+            }
+
+            // AHardwareBuffer synthetic HLE stubs
+            "AHardwareBuffer_allocate" => {
+                let out_ptr = cpu.x[1];
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, 0xB000_0000 + self.call_count);
+                }
+                0
+            }
+            "AHardwareBuffer_release" => 0,
 
             // libandroid.so (ANativeWindow + ALooper + AConfiguration + ANativeActivity + AAssetManager)
             "ALooper_prepare" => self.looper.prepare(cpu.x[0] as i32),

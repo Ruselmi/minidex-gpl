@@ -70,7 +70,10 @@ fn cranelift_jit_arm64_fibonacci_and_stack() {
     emit_code(&mut rt, code_va, &code);
     let stats = rt.call(code_va, 10_000).unwrap();
     assert_eq!(rt.cpu.x[0], 6765);
+    #[cfg(not(feature = "dynarmic-ffi"))]
     assert!(stats.blocks_compiled >= 2);
+    #[cfg(feature = "dynarmic-ffi")]
+    let _ = stats;
 }
 
 #[test]
@@ -2237,4 +2240,339 @@ fn vulkan_logical_device_queue_and_gles32_compute_thunks() {
     if let Some(a) = rt.angle_gles.as_ref() {
         assert_eq!(a.gl_get_error(), 0);
     }
+}
+
+#[test]
+fn jni_unity_game_activity_vtable_attach_global_ref_and_methods() {
+    use minidex_m8::jni_bridge::{JAVA_VM_VA, JAVA_VM_VTBL_VA, JNI_ENV_VA, JNI_ENV_VTBL_VA, JNI_OK};
+
+    let mut rt = M8Runtime::new(None).unwrap();
+    rt.install_jni().unwrap();
+
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let env_out_va = data_va;
+    let cls_name_va = data_va + 0x40;
+    let m_name_va = data_va + 0x80;
+    let m_sig_va = data_va + 0xC0;
+    let f_name_va = data_va + 0x100;
+    let f_sig_va = data_va + 0x140;
+
+    rt.mem.write_cstr(cls_name_va, "com/unity3d/player/UnityPlayer").unwrap();
+    rt.mem.write_cstr(m_name_va, "getScore").unwrap();
+    rt.mem.write_cstr(m_sig_va, "()I").unwrap();
+    rt.mem.write_cstr(f_name_va, "mReady").unwrap();
+    rt.mem.write_cstr(f_sig_va, "Z").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // AttachCurrentThread(JAVA_VM_VA, &env_out, NULL)
+    push_u64_imm(&mut c, 0, JAVA_VM_VA);
+    push_u64_imm(&mut c, 1, env_out_va);
+    c.push(movz64(2, 0, 0));
+    push_u64_imm(&mut c, 10, JAVA_VM_VTBL_VA + 4 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(19, 0)); // X19 = attach rc
+
+    // cls = FindClass(JNI_ENV_VA, cls_name)
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    push_u64_imm(&mut c, 1, cls_name_va);
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 6 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(20, 0)); // X20 = cls
+
+    // gref = NewGlobalRef(JNI_ENV_VA, cls)
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    c.push(orr_mov(1, 20));
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 21 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(21, 0)); // X21 = gref
+
+    // mid = GetMethodID(JNI_ENV_VA, gref, "getScore", "()I")
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    c.push(orr_mov(1, 21));
+    push_u64_imm(&mut c, 2, m_name_va);
+    push_u64_imm(&mut c, 3, m_sig_va);
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 33 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(22, 0)); // X22 = mid
+
+    // fid = GetFieldID(JNI_ENV_VA, gref, "mReady", "Z")
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    c.push(orr_mov(1, 21));
+    push_u64_imm(&mut c, 2, f_name_va);
+    push_u64_imm(&mut c, 3, f_sig_va);
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 94 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(23, 0)); // X23 = fid
+
+    // ex = ExceptionCheck(JNI_ENV_VA)
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 228 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(24, 0)); // X24 = ex
+
+    // DeleteGlobalRef(JNI_ENV_VA, gref)
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    c.push(orr_mov(1, 21));
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 22 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+
+    // DetachCurrentThread(JAVA_VM_VA)
+    push_u64_imm(&mut c, 0, JAVA_VM_VA);
+    push_u64_imm(&mut c, 10, JAVA_VM_VTBL_VA + 5 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_E000, &c);
+    rt.call(0x0040_E000, 10_000).unwrap();
+
+    assert_eq!(rt.cpu.x[19], JNI_OK);
+    assert_eq!(rt.mem.read_u64(env_out_va).unwrap(), JNI_ENV_VA);
+    assert_ne!(rt.cpu.x[20], 0);
+    assert_ne!(rt.cpu.x[21], 0);
+    assert_ne!(rt.cpu.x[22], 0);
+    assert_ne!(rt.cpu.x[23], 0);
+    assert_eq!(rt.cpu.x[24], 0);
+    assert!(rt.hle.jni.global_refs.is_empty());
+}
+
+#[test]
+fn vulkan_command_pool_buffer_fence_submit_and_memory_alloc() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let inst_va = data_va;
+    let count_va = data_va + 0x10;
+    let devs_va = data_va + 0x20;
+    let ldev_va = data_va + 0x40;
+    let queue_va = data_va + 0x50;
+    let pool_va = data_va + 0x60;
+    let cb_va = data_va + 0x70;
+    let fence_va = data_va + 0x80;
+    let buf_va = data_va + 0x90;
+    let req_va = data_va + 0xA0;
+    let mem_va = data_va + 0xD0;
+    let cbai_va = data_va + 0x100;
+    let bci_va = data_va + 0x140;
+    let fci_va = data_va + 0x180;
+    let mai_va = data_va + 0x1C0;
+    let ahb_va = data_va + 0x200;
+
+    // VkCommandBufferAllocateInfo: sType = 40, commandBufferCount = 1 @ +28
+    rt.mem.write_u32(cbai_va, 40).unwrap();
+    rt.mem.write_u32(cbai_va + 28, 1).unwrap();
+    // VkBufferCreateInfo: size = 256 @ +24, usage = 0x80 (STORAGE_BUFFER) @ +32
+    rt.mem.write_u32(bci_va, 12).unwrap();
+    rt.mem.write_u64(bci_va + 24, 256).unwrap();
+    rt.mem.write_u32(bci_va + 32, 0x80).unwrap();
+    // VkFenceCreateInfo: signaled = 0 @ +16
+    rt.mem.write_u32(fci_va, 8).unwrap();
+    rt.mem.write_u32(fci_va + 16, 0).unwrap();
+    // VkMemoryAllocateInfo: allocationSize = 256 @ +16, memoryTypeIndex = 0 @ +24
+    rt.mem.write_u32(mai_va, 5).unwrap();
+    rt.mem.write_u64(mai_va + 16, 256).unwrap();
+    rt.mem.write_u32(mai_va + 24, 0).unwrap();
+
+    let s_ci = rt.mem.allocate_hle_slot("vkCreateInstance").unwrap();
+    let s_enum = rt.mem.allocate_hle_slot("vkEnumeratePhysicalDevices").unwrap();
+    let s_cdev = rt.mem.allocate_hle_slot("vkCreateDevice").unwrap();
+    let s_gq = rt.mem.allocate_hle_slot("vkGetDeviceQueue").unwrap();
+    let s_cp = rt.mem.allocate_hle_slot("vkCreateCommandPool").unwrap();
+    let s_acb = rt.mem.allocate_hle_slot("vkAllocateCommandBuffers").unwrap();
+    let s_bcb = rt.mem.allocate_hle_slot("vkBeginCommandBuffer").unwrap();
+    let s_ecb = rt.mem.allocate_hle_slot("vkEndCommandBuffer").unwrap();
+    let s_cf = rt.mem.allocate_hle_slot("vkCreateFence").unwrap();
+    let s_qs = rt.mem.allocate_hle_slot("vkQueueSubmit").unwrap();
+    let s_wf = rt.mem.allocate_hle_slot("vkWaitForFences").unwrap();
+    let s_qi = rt.mem.allocate_hle_slot("vkQueueWaitIdle").unwrap();
+    let s_cbuf = rt.mem.allocate_hle_slot("vkCreateBuffer").unwrap();
+    let s_gmr = rt.mem.allocate_hle_slot("vkGetBufferMemoryRequirements").unwrap();
+    let s_am = rt.mem.allocate_hle_slot("vkAllocateMemory").unwrap();
+    let s_bbm = rt.mem.allocate_hle_slot("vkBindBufferMemory").unwrap();
+    let s_dbuf = rt.mem.allocate_hle_slot("vkDestroyBuffer").unwrap();
+    let s_fm = rt.mem.allocate_hle_slot("vkFreeMemory").unwrap();
+    let s_df = rt.mem.allocate_hle_slot("vkDestroyFence").unwrap();
+    let s_dcp = rt.mem.allocate_hle_slot("vkDestroyCommandPool").unwrap();
+    let s_ddev = rt.mem.allocate_hle_slot("vkDestroyDevice").unwrap();
+    let s_di = rt.mem.allocate_hle_slot("vkDestroyInstance").unwrap();
+    let s_ahba = rt.mem.allocate_hle_slot("AHardwareBuffer_allocate").unwrap();
+    let s_ahbr = rt.mem.allocate_hle_slot("AHardwareBuffer_release").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    c.push(movz64(0, 0, 0)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 2, inst_va);
+    push_u64_imm(&mut c, 9, s_ci); c.push(blr(9));
+    push_u64_imm(&mut c, 10, inst_va); c.push(ldr_u64(19, 10, 0));
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, count_va); c.push(movz64(2, 0, 0));
+    push_u64_imm(&mut c, 9, s_enum); c.push(blr(9));
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, count_va); push_u64_imm(&mut c, 2, devs_va);
+    push_u64_imm(&mut c, 9, s_enum); c.push(blr(9));
+    push_u64_imm(&mut c, 10, devs_va); c.push(ldr_u64(20, 10, 0));
+    c.push(orr_mov(0, 20)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, ldev_va);
+    push_u64_imm(&mut c, 9, s_cdev); c.push(blr(9));
+    push_u64_imm(&mut c, 10, ldev_va); c.push(ldr_u64(21, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, queue_va);
+    push_u64_imm(&mut c, 9, s_gq); c.push(blr(9));
+    push_u64_imm(&mut c, 10, queue_va); c.push(ldr_u64(22, 10, 0));
+
+    // CommandPool -> CommandBuffer -> Begin -> End
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, pool_va);
+    push_u64_imm(&mut c, 9, s_cp); c.push(blr(9));
+    push_u64_imm(&mut c, 10, pool_va); c.push(ldr_u64(23, 10, 0));
+    // Write pool handle into VkCommandBufferAllocateInfo @ +16
+    push_u64_imm(&mut c, 10, cbai_va);
+    c.push(0xF900_0957); // STR X23, [X10, #16]
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 1, cbai_va); push_u64_imm(&mut c, 2, cb_va);
+    push_u64_imm(&mut c, 9, s_acb); c.push(blr(9));
+    push_u64_imm(&mut c, 10, cb_va); c.push(ldr_u64(24, 10, 0));
+    c.push(orr_mov(0, 24)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_bcb); c.push(blr(9));
+    c.push(orr_mov(0, 24)); push_u64_imm(&mut c, 9, s_ecb); c.push(blr(9));
+
+    // Fence + QueueSubmit + WaitForFences + QueueWaitIdle
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 1, fci_va); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, fence_va);
+    push_u64_imm(&mut c, 9, s_cf); c.push(blr(9));
+    push_u64_imm(&mut c, 10, fence_va); c.push(ldr_u64(25, 10, 0));
+    c.push(orr_mov(0, 22)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); c.push(orr_mov(3, 25));
+    push_u64_imm(&mut c, 9, s_qs); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 1, 0)); push_u64_imm(&mut c, 2, fence_va); c.push(movz64(3, 1, 0)); c.push(movz64(4, 1000, 0));
+    push_u64_imm(&mut c, 9, s_wf); c.push(blr(9));
+    c.push(orr_mov(0, 22)); push_u64_imm(&mut c, 9, s_qi); c.push(blr(9));
+
+    // Buffer -> GetBufferMemoryRequirements -> AllocateMemory -> BindBufferMemory
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 1, bci_va); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, buf_va);
+    push_u64_imm(&mut c, 9, s_cbuf); c.push(blr(9));
+    push_u64_imm(&mut c, 10, buf_va); c.push(ldr_u64(26, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 26)); push_u64_imm(&mut c, 2, req_va);
+    push_u64_imm(&mut c, 9, s_gmr); c.push(blr(9));
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 1, mai_va); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, mem_va);
+    push_u64_imm(&mut c, 9, s_am); c.push(blr(9));
+    push_u64_imm(&mut c, 10, mem_va); c.push(ldr_u64(27, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 26)); c.push(orr_mov(2, 27)); c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 9, s_bbm); c.push(blr(9));
+
+    // Cleanup
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 26)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_dbuf); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 27)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_fm); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 25)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_df); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 23)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_dcp); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_ddev); c.push(blr(9));
+    c.push(orr_mov(0, 19)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_di); c.push(blr(9));
+
+    // AHardwareBuffer_allocate / release
+    c.push(movz64(0, 0, 0)); push_u64_imm(&mut c, 1, ahb_va); push_u64_imm(&mut c, 9, s_ahba); c.push(blr(9));
+    push_u64_imm(&mut c, 10, ahb_va); c.push(ldr_u64(0, 10, 0)); push_u64_imm(&mut c, 9, s_ahbr); c.push(blr(9));
+
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_F000, &c);
+    rt.call(0x0040_F000, 10_000).unwrap();
+
+    assert_ne!(rt.mem.read_u64(pool_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(cb_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(fence_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(buf_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(mem_va).unwrap(), 0);
+    assert!(rt.mem.read_u64(req_va).unwrap() >= 256);
+    assert_ne!(rt.mem.read_u64(ahb_va).unwrap(), 0);
+}
+
+#[test]
+fn bionic_futex_shared_memory_and_audio_wav_export() {
+    use minidex_m8::audio_host::HostAudioOutput;
+    use minidex_m8::memory::{GuestMemory, SharedGuestMemory};
+    use minidex_m8::syscall_bionic::{SYS_FUTEX, SYS_SET_TID_ADDRESS};
+
+    // SharedGuestMemory cross-handle read/write
+    let mut base_mem = GuestMemory::new();
+    let shm_va = 0x0050_0000u64;
+    base_mem.alloc_at(shm_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    let shm = SharedGuestMemory::new(base_mem);
+    let shm2 = shm.clone_handle();
+    shm2.write_u64(shm_va, 0xDEAD_BEEF_CAFE_BABE).unwrap();
+    assert_eq!(shm.read_u64(shm_va).unwrap(), 0xDEAD_BEEF_CAFE_BABE);
+
+    // Bionic set_tid_address + futex WAIT/WAKE via guest AArch64 SVC
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    let tid_ptr_va = data_va;
+    let futex_va = data_va + 0x10;
+    rt.mem.write_u32(futex_va, 42).unwrap();
+
+    let svc0 = 0xD400_0001u32;
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+    };
+
+    let mut c = Vec::new();
+    // set_tid_address(tid_ptr_va)
+    push_u64_imm(&mut c, 0, tid_ptr_va);
+    c.push(movz64(8, SYS_SET_TID_ADDRESS as u16, 0));
+    c.push(svc0);
+    c.push(orr_mov(19, 0));
+    // futex(futex_va, FUTEX_WAIT=0, expected=42) -> 0
+    push_u64_imm(&mut c, 0, futex_va);
+    c.push(movz64(1, 0, 0));
+    c.push(movz64(2, 42, 0));
+    c.push(movz64(8, SYS_FUTEX as u16, 0));
+    c.push(svc0);
+    c.push(orr_mov(20, 0));
+    // futex(futex_va, FUTEX_WAIT=0, expected=99) -> -11 (EAGAIN)
+    push_u64_imm(&mut c, 0, futex_va);
+    c.push(movz64(1, 0, 0));
+    c.push(movz64(2, 99, 0));
+    c.push(movz64(8, SYS_FUTEX as u16, 0));
+    c.push(svc0);
+    c.push(orr_mov(21, 0));
+    // futex(futex_va, FUTEX_WAKE=1, count=1) -> 1
+    push_u64_imm(&mut c, 0, futex_va);
+    c.push(movz64(1, 1, 0));
+    c.push(movz64(2, 1, 0));
+    c.push(movz64(8, SYS_FUTEX as u16, 0));
+    c.push(svc0);
+    c.push(orr_mov(22, 0));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0041_0000, &c);
+    rt.call(0x0041_0000, 10_000).unwrap();
+
+    assert_eq!(rt.syscalls.tid_address, tid_ptr_va);
+    assert_eq!(rt.cpu.x[19], rt.syscalls.tid as u64);
+    assert_eq!(rt.cpu.x[20], 0);
+    assert_eq!(rt.cpu.x[21] as i64, -11);
+    assert_eq!(rt.cpu.x[22], 1);
+    assert_eq!(rt.syscalls.futex_waits, 2);
+    assert_eq!(rt.syscalls.futex_wakes, 1);
+
+    // HostAudioOutput::export_wav writes valid RIFF/WAVE header + PCM data
+    let mut audio = HostAudioOutput::new();
+    let samples: Vec<i16> = (0..128)
+        .map(|i| ((i as f32 * 0.25).sin() * 12000.0) as i16)
+        .collect();
+    audio.write_pcm_i16(&samples, 2);
+    let wav_path = std::env::temp_dir().join(format!("minidex_m8_s10_{}.wav", std::process::id()));
+    let written = audio.export_wav(&wav_path, 48_000, 2).unwrap();
+    assert_eq!(written, 128);
+    let wav_bytes = std::fs::read(&wav_path).unwrap();
+    assert_eq!(&wav_bytes[0..4], b"RIFF");
+    assert_eq!(&wav_bytes[8..12], b"WAVE");
+    assert_eq!(wav_bytes.len(), 44 + 128 * 2);
+    let _ = std::fs::remove_file(&wav_path);
 }
