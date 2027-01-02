@@ -122,6 +122,8 @@ jobs:
             adb shell "cd /data/local/tmp/minidex && ./apkrun m5.apk --tree --snapshot m5.png --width 240 --height 160"
             adb pull /data/local/tmp/minidex/m5.png runtime/m5-snapshot.png
             echo "M6 PRESENTER + GLES:"
+            adb shell settings put global hide_error_dialogs 1
+            adb shell input keyevent 4 || true
             adb install -r runtime/presenter-signed.apk
             adb install -r runtime/glprobe-signed.apk
             adb logcat -c
