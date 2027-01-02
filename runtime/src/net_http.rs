@@ -539,8 +539,8 @@ pub fn basic_auth_value(username: &str, password: &str) -> String {
 /// A single HTTP/1.1 request, built with chained setters.
 ///
 /// ```
-/// # use crate::net_http::HttpRequest;
-/// # fn demo() -> crate::net_http::HttpResult<()> {
+/// # use minidex_runtime::net_http::HttpRequest;
+/// # fn demo() -> minidex_runtime::net_http::HttpResult<()> {
 /// let request = HttpRequest::get("http://127.0.0.1:8080/hello")?
 ///     .header("Accept", "text/plain")
 ///     .basic_auth("user", "pass");
