@@ -2,7 +2,7 @@
 //! Host PCM audio output ring-buffer mixer with optional Windows `winmm.dll` probing.
 
 use anyhow::{bail, Result};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -141,4 +141,90 @@ fn probe_winmm() -> bool {
 #[cfg(not(windows))]
 fn probe_winmm() -> bool {
     false
+}
+
+/// Software microphone PCM capture buffer (`AudioRecord` compatibility state).
+#[derive(Debug, Default)]
+pub struct AudioRecordState {
+    recording: bool,
+    buffer: VecDeque<i16>,
+}
+
+impl AudioRecordState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn start(&mut self) {
+        self.recording = true;
+    }
+
+    pub fn stop(&mut self) {
+        self.recording = false;
+    }
+
+    pub fn push_mic_pcm_i16(&mut self, samples: &[i16]) {
+        for &s in samples {
+            if self.buffer.len() >= MAX_RING_SAMPLES {
+                self.buffer.pop_front();
+            }
+            self.buffer.push_back(s);
+        }
+    }
+
+    pub fn read_mic_pcm_i16(&mut self, max: usize) -> Vec<i16> {
+        let count = max.min(self.buffer.len());
+        self.buffer.drain(..count).collect()
+    }
+
+    pub fn is_recording(&self) -> bool {
+        self.recording
+    }
+}
+
+/// Minimal synthetic Camera HAL state for headless camera capture testing.
+#[derive(Debug, Default)]
+pub struct CameraHalState {
+    open_cameras: HashSet<u32>,
+    frame_counter: u64,
+}
+
+impl CameraHalState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn open_camera(&mut self, id: u32) -> bool {
+        self.open_cameras.insert(id);
+        true
+    }
+
+    pub fn capture_frame_rgba(&mut self, id: u32, w: u32, h: u32) -> Result<Vec<u8>> {
+        if !self.open_cameras.contains(&id) {
+            bail!("camera {id} is not open");
+        }
+        if w == 0 || h == 0 {
+            bail!("invalid camera frame dimensions: {w}x{h}");
+        }
+        let seed = (self.frame_counter as u8).wrapping_add((id as u8).wrapping_mul(37));
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("camera frame buffer overflow"))?;
+        let mut rgba = Vec::with_capacity(len);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 255) / w.max(1)) as u8 ^ seed;
+                let g = ((y * 255) / h.max(1)) as u8;
+                let b = seed.wrapping_add(((x + y) & 0xFF) as u8);
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        Ok(rgba)
+    }
+
+    pub fn close_camera(&mut self, id: u32) {
+        self.open_cameras.remove(&id);
+    }
 }

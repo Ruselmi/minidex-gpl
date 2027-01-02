@@ -3,6 +3,7 @@
 
 pub mod android_shell;
 pub mod angle_gles;
+pub mod apk_corpus;
 pub mod apk_native;
 pub mod app_install;
 pub mod app_services;
@@ -11,6 +12,7 @@ pub mod arm64_jit;
 pub mod audio_host;
 pub mod elf64;
 pub mod frame_pacer;
+pub mod framework_dex;
 pub mod game_demo_3d;
 pub mod game_runtime;
 pub mod gpu_hw;
@@ -20,6 +22,7 @@ pub mod launcher;
 pub mod live_window;
 pub mod media_codec;
 pub mod memory;
+pub mod microg_shim;
 pub mod mt_exec;
 pub mod native_activity;
 pub mod net_http;

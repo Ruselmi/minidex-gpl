@@ -3302,3 +3302,196 @@ fn game_3d_arm64_etc2_audio_input_benchmark_60fps_plus() {
         }
     }
 }
+
+#[test]
+fn ui_canvas_alpha_blend_shapes_webview_oauth_and_encoder_nal() {
+    use minidex_m8::android_shell::WebViewState;
+    use minidex_m8::media_codec::MediaCodecState;
+    use minidex_m8::ui_canvas::Bitmap;
+
+    let mut bmp = Bitmap::new(64, 64, [0, 0, 0, 255]);
+    bmp.blend_pixel(10, 10, [255, 0, 0, 128]);
+    let idx = (10 * 64 + 10) * 4;
+    assert!(bmp.rgba[idx] > 100 && bmp.rgba[idx] < 160);
+    bmp.draw_line(0, 0, 63, 63, [0, 255, 0, 255]);
+    bmp.fill_circle(32, 32, 10, [0, 0, 255, 255]);
+    bmp.draw_rounded_rect(4, 4, 20, 12, 3, [255, 255, 0, 255]);
+
+    let mut wv = WebViewState::new();
+    wv.add_javascript_interface("AndroidBridge", 42);
+    assert!(wv.has_javascript_interface("AndroidBridge"));
+    wv.set_cookie("example.org", "session=abc");
+    assert_eq!(wv.get_cookie("example.org"), Some("session=abc"));
+    wv.register_oauth_scheme("myapp://");
+    assert_eq!(
+        wv.intercept_url("myapp://oauth/callback?code=123").as_deref(),
+        Some("myapp://oauth/callback?code=123")
+    );
+    assert!(wv.intercept_url("https://example.org").is_none());
+
+    let mut codec = MediaCodecState::new();
+    let enc = codec.create_encoder("video/avc");
+    assert_eq!(codec.configure(enc, 16, 16), 0);
+    assert_eq!(codec.start(enc), 0);
+    let nal = codec
+        .encode_rgba_frame(enc, 16, 16, &vec![128u8; 16 * 16 * 4], 1000)
+        .unwrap();
+    assert!(nal.starts_with(&[0, 0, 0, 1]));
+}
+
+#[test]
+fn elf64_tls_relocations_fini_array_cxa_unwind_and_mic_camera_hal() {
+    use minidex_m8::audio_host::{AudioRecordState, CameraHalState};
+    use minidex_m8::elf64::{
+        DT_FINI_ARRAY, DT_FINI_ARRAYSZ, R_AARCH64_TLS_DTPMOD64, R_AARCH64_TLS_TPREL64,
+    };
+
+    // Build minimal ELF64 with DT_FINI_ARRAY + TLS relocations
+    let mut buf = vec![0u8; 0x1000];
+    buf[0..4].copy_from_slice(&ELF_MAGIC);
+    buf[4] = ELFCLASS64;
+    buf[5] = ELFDATA2LSB;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    let write_ph = |b: &mut [u8], off: usize, p_type: u32, p_flags: u32, p_off: u64, p_va: u64, p_sz: u64| {
+        b[off..off + 4].copy_from_slice(&p_type.to_le_bytes());
+        b[off + 4..off + 8].copy_from_slice(&p_flags.to_le_bytes());
+        b[off + 8..off + 16].copy_from_slice(&p_off.to_le_bytes());
+        b[off + 16..off + 24].copy_from_slice(&p_va.to_le_bytes());
+        b[off + 24..off + 32].copy_from_slice(&p_va.to_le_bytes());
+        b[off + 32..off + 40].copy_from_slice(&p_sz.to_le_bytes());
+        b[off + 40..off + 48].copy_from_slice(&p_sz.to_le_bytes());
+        b[off + 48..off + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    };
+    write_ph(&mut buf, 0x40, PT_LOAD, PF_R | PF_W | PF_X, 0, 0, 0x1000);
+    write_ph(&mut buf, 0x78, PT_DYNAMIC, PF_R | PF_W, 0x0700, 0x0700, 0x0100);
+
+    // .fini_array @ 0x0600 with entry 0x0240
+    buf[0x0600..0x0608].copy_from_slice(&0x0240u64.to_le_bytes());
+    // .rela.dyn @ 0x0500: DTPMOD64 @ 0x0800, TPREL64 @ 0x0808 with addend 0x38
+    let mut rela = Vec::new();
+    push_u64(&mut rela, 0x0800); push_u64(&mut rela, R_AARCH64_TLS_DTPMOD64 as u64); push_u64(&mut rela, 0);
+    push_u64(&mut rela, 0x0808); push_u64(&mut rela, R_AARCH64_TLS_TPREL64 as u64); push_u64(&mut rela, 0x38);
+    buf[0x0500..0x0500 + rela.len()].copy_from_slice(&rela);
+
+    let mut dyn_tbl = Vec::new();
+    for (tag, val) in [
+        (DT_STRTAB, 0x0400u64),
+        (DT_STRSZ, 1u64),
+        (DT_SYMTAB, 0x0380u64),
+        (DT_SYMENT, 24u64),
+        (DT_RELA, 0x0500u64),
+        (DT_RELASZ, rela.len() as u64),
+        (DT_RELAENT, 24u64),
+        (DT_FINI_ARRAY, 0x0600u64),
+        (DT_FINI_ARRAYSZ, 8u64),
+        (DT_NULL, 0u64),
+    ] {
+        push_u64(&mut dyn_tbl, tag as u64);
+        push_u64(&mut dyn_tbl, val);
+    }
+    buf[0x0700..0x0700 + dyn_tbl.len()].copy_from_slice(&dyn_tbl);
+
+    let mut rt = M8Runtime::new(None).unwrap();
+    let img = Elf64Image::load(&buf, &mut rt.mem, 0x1000_0000).unwrap();
+    assert_eq!(img.tls_reloc_count, 2);
+    assert_eq!(rt.mem.read_u64(0x1000_0800).unwrap(), 1);
+    assert_eq!(rt.mem.read_u64(0x1000_0808).unwrap(), 0x38);
+    assert_eq!(img.fini_fns.len(), 1);
+
+    // HLE unwind / cxa / dl_iterate_phdr stubs
+    let mut cpu = minidex_m8::arm64_jit::Arm64CpuState::default();
+    for sym in [
+        "dl_iterate_phdr",
+        "_Unwind_RaiseException",
+        "_Unwind_Resume",
+        "__cxa_atexit",
+        "__cxa_finalize",
+    ] {
+        rt.hle.dispatch(sym, &mut cpu, &mut rt.mem, None, None);
+        assert_eq!(cpu.x[0], 0);
+    }
+
+    // Mic AudioRecordState & CameraHalState
+    let mut mic = AudioRecordState::new();
+    mic.start();
+    assert!(mic.is_recording());
+    mic.push_mic_pcm_i16(&[100, -200, 300, -400]);
+    assert_eq!(mic.read_mic_pcm_i16(2), vec![100, -200]);
+    mic.stop();
+    assert!(!mic.is_recording());
+
+    let mut cam = CameraHalState::new();
+    assert!(cam.open_camera(0));
+    let frame = cam.capture_frame_rgba(0, 16, 12).unwrap();
+    assert_eq!(frame.len(), 16 * 12 * 4);
+    cam.close_camera(0);
+}
+
+#[test]
+fn microg_shim_maps_location_fcm_oauth_cleanroom() {
+    use minidex_m8::microg_shim::MicroGShimState;
+
+    let mut mg = MicroGShimState::new();
+    assert!(MicroGShimState::maps_tile_url(5, 10, 12).contains("/5/10/12"));
+    assert!(mg.get_last_location().is_none());
+    mg.set_last_location(-6.2088, 106.8456, 5.0);
+    let (lat, lon, acc) = mg.get_last_location().unwrap();
+    assert!((lat - (-6.2088)).abs() < 1e-4);
+    assert!((lon - 106.8456).abs() < 1e-4);
+    assert!((acc - 5.0).abs() < 1e-4);
+
+    let tok = mg.fcm_register("123456");
+    assert!(!tok.is_empty());
+    mg.fcm_deliver("Hello", "World");
+    assert_eq!(
+        mg.fcm_poll(),
+        Some(("Hello".to_string(), "World".to_string()))
+    );
+
+    mg.oauth_store_token("user@example.org", "profile", "tok-xyz");
+    assert_eq!(
+        mg.oauth_get_token("user@example.org", "profile"),
+        Some("tok-xyz")
+    );
+}
+
+#[test]
+fn framework_dex_loader_and_apk_corpus_triage_runner() {
+    use minidex_m8::apk_corpus::{format_corpus_markdown, triage_apk_bytes};
+    use minidex_m8::framework_dex::FrameworkDexArchive;
+
+    let mut dex = vec![0u8; 112];
+    dex[0..8].copy_from_slice(b"dex\n035\0");
+    dex[32..36].copy_from_slice(&112u32.to_le_bytes()); // file_size
+    dex[56..60].copy_from_slice(&7u32.to_le_bytes()); // string_ids_size
+    dex[64..68].copy_from_slice(&3u32.to_le_bytes()); // type_ids_size
+    dex[88..92].copy_from_slice(&5u32.to_le_bytes()); // method_ids_size
+    dex[96..100].copy_from_slice(&2u32.to_le_bytes()); // class_defs_size
+
+    let mut fw = FrameworkDexArchive::new();
+    let hdr = fw.load_dex_bytes("classes.dex", &dex).unwrap();
+    assert_eq!(hdr.version, "035");
+    assert_eq!(hdr.file_size, 112);
+    assert_eq!(hdr.string_ids_size, 7);
+    assert_eq!(hdr.method_ids_size, 5);
+    assert_eq!(fw.loaded_dex_count(), 1);
+    assert!(fw
+        .lookup_native_binding("Landroid/os/SystemClock;", "uptimeMillis")
+        .is_some());
+
+    let apk = build_stage14_test_apk();
+    let report = triage_apk_bytes("demo.apk", &apk);
+    assert_eq!(report.name, "demo.apk");
+    assert_eq!(report.arm64_libs, 1);
+    assert_eq!(report.assets, 1);
+    let md = format_corpus_markdown(&[report]);
+    assert!(md.contains("demo.apk"));
+}

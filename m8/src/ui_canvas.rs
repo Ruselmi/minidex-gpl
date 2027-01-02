@@ -70,6 +70,122 @@ impl Bitmap {
         }
     }
 
+    /// Porter-Duff SrcOver alpha blend of `color` onto pixel `(x, y)`.
+    pub fn blend_pixel(&mut self, x: i32, y: i32, color: [u8; 4]) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        if idx + 4 > self.rgba.len() {
+            return;
+        }
+        let sa = color[3] as f32 / 255.0;
+        let da = self.rgba[idx + 3] as f32 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a <= 0.0 {
+            self.rgba[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+            return;
+        }
+        for c in 0..3 {
+            let sc = color[c] as f32 / 255.0;
+            let dc = self.rgba[idx + c] as f32 / 255.0;
+            let out_c = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+            self.rgba[idx + c] = (out_c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        self.rgba[idx + 3] = (out_a.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+
+    /// Bresenham integer line drawing from `(x0, y0)` to `(x1, y1)`.
+    pub fn draw_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+        let mut x = x0;
+        let mut y = y0;
+        let dx = (x1 - x0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let dy = -(y1 - y0).abs();
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+
+        loop {
+            self.blend_pixel(x, y, color);
+            if x == x1 && y == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                x += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                y += sy;
+            }
+        }
+    }
+
+    /// Filled circle centered at `(cx, cy)` with radius `r`.
+    pub fn fill_circle(&mut self, cx: i32, cy: i32, r: i32, color: [u8; 4]) {
+        if r <= 0 {
+            return;
+        }
+        let r2 = (r as i64) * (r as i64);
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if (dx as i64) * (dx as i64) + (dy as i64) * (dy as i64) <= r2 {
+                    self.blend_pixel(cx + dx, cy + dy, color);
+                }
+            }
+        }
+    }
+
+    /// Filled rounded rectangle with corner radius clamped to `min(w, h) / 2`.
+    pub fn draw_rounded_rect(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        radius: i32,
+        color: [u8; 4],
+    ) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let r = radius.clamp(0, w.min(h) / 2);
+        if r == 0 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        let r2 = (r as i64) * (r as i64);
+        for py in y..y.saturating_add(h) {
+            for px in x..x.saturating_add(w) {
+                let lx = px - x;
+                let ly = py - y;
+                let inside = if lx < r && ly < r {
+                    let dx = (r - 1 - lx) as i64;
+                    let dy = (r - 1 - ly) as i64;
+                    dx * dx + dy * dy <= r2
+                } else if lx >= w - r && ly < r {
+                    let dx = (lx - (w - r)) as i64;
+                    let dy = (r - 1 - ly) as i64;
+                    dx * dx + dy * dy <= r2
+                } else if lx < r && ly >= h - r {
+                    let dx = (r - 1 - lx) as i64;
+                    let dy = (ly - (h - r)) as i64;
+                    dx * dx + dy * dy <= r2
+                } else if lx >= w - r && ly >= h - r {
+                    let dx = (lx - (w - r)) as i64;
+                    let dy = (ly - (h - r)) as i64;
+                    dx * dx + dy * dy <= r2
+                } else {
+                    true
+                };
+                if inside {
+                    self.blend_pixel(px, py, color);
+                }
+            }
+        }
+    }
+
     pub fn draw_text_5x7(
         &mut self,
         x: i32,

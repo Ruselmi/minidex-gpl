@@ -331,6 +331,7 @@ fn main() -> Result<()> {
     let mut out_path = PathBuf::from("m8_probe.png");
     let mut apk_path: Option<PathBuf> = None;
     let mut lib_name: Option<String> = None;
+    let mut corpus_dir: Option<PathBuf> = None;
     let mut window_mode = false;
     let mut launcher_mode = false;
     let mut demo3d_mode = false;
@@ -354,6 +355,10 @@ fn main() -> Result<()> {
             }
             "--lib" if i + 1 < args.len() => {
                 lib_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--corpus" if i + 1 < args.len() => {
+                corpus_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--window" => {
@@ -390,6 +395,12 @@ fn main() -> Result<()> {
             }
             _ => i += 1,
         }
+    }
+
+    if let Some(dir) = corpus_dir {
+        let reports = minidex_m8::apk_corpus::triage_apk_directory(&dir);
+        print!("{}", minidex_m8::apk_corpus::format_corpus_markdown(&reports));
+        return Ok(());
     }
 
     if demo3d_mode {

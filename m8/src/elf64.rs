@@ -29,12 +29,18 @@ pub const DT_SYMENT: i64 = 11;
 pub const DT_INIT: i64 = 12;
 pub const DT_JMPREL: i64 = 23;
 pub const DT_INIT_ARRAY: i64 = 25;
+pub const DT_FINI_ARRAY: i64 = 26;
 pub const DT_INIT_ARRAYSZ: i64 = 27;
+pub const DT_FINI_ARRAYSZ: i64 = 28;
 
 pub const R_AARCH64_ABS64: u32 = 257;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
 pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
 pub const R_AARCH64_RELATIVE: u32 = 1027;
+pub const R_AARCH64_TLS_DTPMOD64: u32 = 1028;
+pub const R_AARCH64_TLS_DTPREL64: u32 = 1029;
+pub const R_AARCH64_TLS_TPREL64: u32 = 1030;
+pub const R_AARCH64_TLSDESC: u32 = 1031;
 
 pub const SHN_UNDEF: u16 = 0;
 
@@ -46,7 +52,9 @@ pub struct Elf64Image {
     pub exports: HashMap<String, u64>,
     pub imports: HashMap<u64, String>,
     pub reloc_count: usize,
+    pub tls_reloc_count: usize,
     pub init_fns: Vec<u64>,
+    pub fini_fns: Vec<u64>,
 }
 
 fn read_u16(b: &[u8], off: usize) -> Result<u16> {
@@ -163,6 +171,8 @@ impl Elf64Image {
         let mut init_va: Option<u64> = None;
         let mut init_array_va: Option<u64> = None;
         let mut init_arraysz: usize = 0;
+        let mut fini_array_va: Option<u64> = None;
+        let mut fini_arraysz: usize = 0;
 
         // 2. Parse PT_DYNAMIC table from mapped guest memory.
         if let Some(dva) = dyn_va {
@@ -194,6 +204,12 @@ impl Elf64Image {
                         }
                     }
                     DT_INIT_ARRAYSZ => init_arraysz = val as usize,
+                    DT_FINI_ARRAY => {
+                        if val != 0 {
+                            fini_array_va = Some(base_va.wrapping_add(val));
+                        }
+                    }
+                    DT_FINI_ARRAYSZ => fini_arraysz = val as usize,
                     _ => {}
                 }
             }
@@ -213,6 +229,7 @@ impl Elf64Image {
         let mut exports = HashMap::new();
         let mut imports = HashMap::new();
         let mut reloc_count = 0usize;
+        let mut tls_reloc_count = 0usize;
 
         // Helper to read symbol name and address from .dynsym.
         let resolve_sym = |sym_idx: usize,
@@ -281,6 +298,21 @@ impl Elf64Image {
                         mem.write_u64(target_va, val)?;
                         reloc_count += 1;
                     }
+                    R_AARCH64_TLS_DTPMOD64 => {
+                        mem.write_u64(target_va, 1)?;
+                        reloc_count += 1;
+                        tls_reloc_count += 1;
+                    }
+                    R_AARCH64_TLS_DTPREL64 | R_AARCH64_TLS_TPREL64 => {
+                        mem.write_u64(target_va, r_addend as u64)?;
+                        reloc_count += 1;
+                        tls_reloc_count += 1;
+                    }
+                    R_AARCH64_TLSDESC => {
+                        mem.write_u64(target_va, 0)?;
+                        reloc_count += 1;
+                        tls_reloc_count += 1;
+                    }
                     _ => {}
                 }
             }
@@ -328,6 +360,18 @@ impl Elf64Image {
             }
         }
 
+        let mut fini_fns = Vec::new();
+        if let Some(arr_va) = fini_array_va {
+            let count = (fini_arraysz / 8).min(512);
+            for i in 0..count {
+                if let Ok(fn_va) = mem.read_u64(arr_va + (i * 8) as u64) {
+                    if fn_va != 0 && fn_va != u64::MAX {
+                        fini_fns.push(fn_va);
+                    }
+                }
+            }
+        }
+
         let _ = read_i64;
         Ok(Self {
             base_va,
@@ -336,7 +380,9 @@ impl Elf64Image {
             exports,
             imports,
             reloc_count,
+            tls_reloc_count,
             init_fns,
+            fini_fns,
         })
     }
 }

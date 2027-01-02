@@ -88,6 +88,9 @@ pub struct WebViewState {
     history: Vec<String>,
     eval_count: u64,
     webview2_available: bool,
+    js_interfaces: HashMap<String, u64>,
+    cookies: HashMap<String, String>,
+    oauth_schemes: Vec<String>,
 }
 
 impl Default for WebViewState {
@@ -107,6 +110,9 @@ impl WebViewState {
             history: Vec::new(),
             eval_count: 0,
             webview2_available,
+            js_interfaces: HashMap::new(),
+            cookies: HashMap::new(),
+            oauth_schemes: Vec::new(),
         }
     }
 
@@ -129,5 +135,41 @@ impl WebViewState {
 
     pub fn webview2_available(&self) -> bool {
         self.webview2_available
+    }
+
+    pub fn add_javascript_interface(&mut self, name: &str, obj_id: u64) {
+        self.js_interfaces.insert(name.to_string(), obj_id);
+    }
+
+    pub fn has_javascript_interface(&self, name: &str) -> bool {
+        self.js_interfaces.contains_key(name)
+    }
+
+    pub fn set_cookie(&mut self, domain: &str, cookie: &str) {
+        self.cookies.insert(domain.to_string(), cookie.to_string());
+    }
+
+    pub fn get_cookie(&self, domain: &str) -> Option<&str> {
+        self.cookies.get(domain).map(String::as_str)
+    }
+
+    pub fn register_oauth_scheme(&mut self, scheme: &str) {
+        let normalized = scheme.trim_end_matches("://").trim_end_matches(':');
+        if !normalized.is_empty() && !self.oauth_schemes.iter().any(|s| s == normalized) {
+            self.oauth_schemes.push(normalized.to_string());
+        }
+    }
+
+    pub fn intercept_url(&mut self, url: &str) -> Option<String> {
+        let matched = self.oauth_schemes.iter().any(|scheme| {
+            url.strip_prefix(scheme.as_str())
+                .is_some_and(|rest| rest.starts_with("://") || rest.starts_with(':'))
+        });
+        if matched {
+            self.history.push(url.to_string());
+            Some(url.to_string())
+        } else {
+            None
+        }
     }
 }

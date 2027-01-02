@@ -230,6 +230,67 @@ impl MediaCodecState {
     pub fn nal_count(&self, id: u64) -> u64 {
         self.instances.get(&id).map_or(0, |inst| inst.nal_count)
     }
+
+    /// Encodes an RGBA8 frame into a compact Annex-B H.264/HEVC NAL unit packet
+    /// (`00 00 00 01` start code + NAL header + width/height/pts/avg-color metadata).
+    pub fn encode_rgba_frame(
+        &mut self,
+        id: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        pts_us: i64,
+    ) -> Result<Vec<u8>> {
+        let Some(inst) = self.instances.get_mut(&id) else {
+            bail!("unknown MediaCodec id {id}");
+        };
+        let is_key = inst.nal_count == 0;
+        let hevc = is_hevc_mime(&inst.mime);
+        let nal_header = if hevc {
+            // HEVC IDR_W_RADL (19 << 1 = 0x26) or TRAIL_R (1 << 1 = 0x02)
+            if is_key { 0x26u8 } else { 0x02u8 }
+        } else {
+            // H.264 IDR (nal_ref_idc=3, type=5 -> 0x65) or non-IDR slice (0x41)
+            if is_key { 0x65u8 } else { 0x41u8 }
+        };
+
+        let mut sum_r = 0u64;
+        let mut sum_g = 0u64;
+        let mut sum_b = 0u64;
+        let mut px_count = 0u64;
+        for px in rgba.chunks_exact(4) {
+            sum_r += px[0] as u64;
+            sum_g += px[1] as u64;
+            sum_b += px[2] as u64;
+            px_count += 1;
+        }
+        let (avg_r, avg_g, avg_b) = if px_count > 0 {
+            (
+                (sum_r / px_count) as u8,
+                (sum_g / px_count) as u8,
+                (sum_b / px_count) as u8,
+            )
+        } else {
+            (0, 0, 0)
+        };
+
+        let mut out = Vec::with_capacity(24);
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        out.push(nal_header);
+        if hevc {
+            out.push(0x01); // temporal_id_plus1
+        }
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&pts_us.to_be_bytes());
+        out.extend_from_slice(&[avg_r, avg_g, avg_b]);
+
+        inst.nal_count += 1;
+        if is_key {
+            inst.keyframe_count += 1;
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug)]

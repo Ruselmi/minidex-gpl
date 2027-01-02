@@ -8,12 +8,13 @@ use crate::angle_gles::AngleGles;
 use crate::app_services::{ContentProviderRegistry, NotificationCenter, WorkManagerState};
 use crate::app_store::AppStoreManager;
 use crate::arm64_jit::Arm64CpuState;
-use crate::audio_host::HostAudioOutput;
+use crate::audio_host::{AudioRecordState, CameraHalState, HostAudioOutput};
 use crate::game_runtime::{AudioState, InputEvent, InputQueueState, PthreadState, AINPUT_EVENT_TYPE_KEY, AINPUT_EVENT_TYPE_MOTION};
 use crate::gpu_hw::HardwareGpu;
 use crate::jni_bridge::JniGuestState;
 use crate::media_codec::{MediaCodecState, MediaMuxerState, SurfaceTextureState};
 use crate::memory::GuestMemory;
+use crate::microg_shim::MicroGShimState;
 use crate::native_activity::{ConfigState, LooperState, NativeActivityState};
 use crate::net_http::{HttpClientState, PushMessageQueue};
 use crate::sqlite_store::SqliteEngine;
@@ -54,6 +55,9 @@ pub struct HleRegistry {
     pub clipboard: ClipboardState,
     pub webview: WebViewState,
     pub ui_tree: ViewTree,
+    pub microg: MicroGShimState,
+    pub mic: AudioRecordState,
+    pub camera: CameraHalState,
     pub pending_join: Option<(u64, u64)>,
     pub global_exports: HashMap<String, u64>,
     dl_handles: HashMap<u64, String>,
@@ -94,6 +98,9 @@ impl HleRegistry {
             clipboard: ClipboardState::new(),
             webview: WebViewState::new(),
             ui_tree: ViewTree::new(),
+            microg: MicroGShimState::new(),
+            mic: AudioRecordState::new(),
+            camera: CameraHalState::new(),
             pending_join: None,
             global_exports: HashMap::new(),
             dl_handles: HashMap::new(),
@@ -294,6 +301,9 @@ impl HleRegistry {
                 }
             }
             "dlclose" | "dlerror" => 0,
+            "dl_iterate_phdr" => 0,
+            "_Unwind_RaiseException" | "_Unwind_Resume" => 0,
+            "__cxa_atexit" | "__cxa_finalize" => 0,
 
             // libm.so (FP32 AAPCS64)
             "sinf" => {
