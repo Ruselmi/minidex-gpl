@@ -71,10 +71,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: Install fmt and boost-headers via vcpkg
+      - name: Install fmt and boost headers via vcpkg
         shell: pwsh
         run: |
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install fmt boost-headers --triplet x64-windows-static
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install fmt boost-headers boost-variant boost-container boost-algorithm boost-dynamic-bitset boost-icl --triplet x64-windows-static
       - name: Build C++ Dynarmic A64 bridge (Windows MSVC)
         shell: pwsh
         run: |
