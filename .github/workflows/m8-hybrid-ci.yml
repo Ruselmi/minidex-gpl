@@ -2,7 +2,7 @@ name: M8 Hybrid CI
 
 on:
   push:
-    branches: [m8-hw-jit-gpu]
+    branches: [m8-hw-jit-gpu, m4-platform-ci]
     paths: ["m8/**", "runtime/src/m8_bridge.rs", "runtime/tests/m8_vm_bridge.rs", ".github/workflows/m8-hybrid-ci.yml"]
   pull_request:
     paths: ["m8/**", "runtime/src/m8_bridge.rs", "runtime/tests/m8_vm_bridge.rs", ".github/workflows/m8-hybrid-ci.yml"]
