@@ -5,8 +5,10 @@ pub mod angle_gles;
 pub mod apk_native;
 pub mod arm64_jit;
 pub mod elf64;
+pub mod frame_pacer;
 pub mod gpu_hw;
 pub mod hle_thunks;
+pub mod live_window;
 pub mod memory;
 pub mod syscall_bionic;
 

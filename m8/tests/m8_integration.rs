@@ -535,3 +535,70 @@ fn apk_native_bundle_loads_arm64_so_and_assets() {
     rt.mem.read_bytes(out_va, &mut read_back).unwrap();
     assert_eq!(&read_back, b"asset-ok-17");
 }
+
+#[test]
+fn frame_pacer_targets_165_fps() {
+    let mut pacer = minidex_m8::frame_pacer::FramePacer::new(165);
+    let mut last = pacer.wait_next_frame();
+    for _ in 1..20 {
+        last = pacer.wait_next_frame();
+    }
+    assert_eq!(last.frame_count, 20);
+    // 20 frames @ 165 FPS ≈ 121 ms; allow Windows timer scheduling jitter.
+    assert!(
+        last.elapsed_secs >= 0.095 && last.elapsed_secs <= 0.300,
+        "unexpected 20-frame elapsed: {:.4}s",
+        last.elapsed_secs
+    );
+}
+
+#[test]
+fn angle_gles3_165fps_offscreen_benchmark() {
+    let Ok(mut rt) = M8Runtime::new_with_angle(640, 480) else {
+        eprintln!("skipping ANGLE 165fps bench: libEGL/libGLESv2 unavailable");
+        return;
+    };
+    let (u_angle_loc, _) = {
+        let a = rt.angle_gles.as_mut().unwrap();
+        let vs = a.gl_create_shader(0x8B31);
+        a.gl_shader_source(
+            vs,
+            "attribute vec2 p; uniform float uA; void main(){ float c=cos(uA), s=sin(uA); gl_Position=vec4(p.x*c-p.y*s, p.x*s+p.y*c, 0.0, 1.0); }",
+        );
+        a.gl_compile_shader(vs).unwrap();
+        let fs = a.gl_create_shader(0x8B30);
+        a.gl_shader_source(
+            fs,
+            "precision mediump float; void main(){ gl_FragColor=vec4(0.15,0.85,0.55,1.0); }",
+        );
+        a.gl_compile_shader(fs).unwrap();
+        let prog = a.gl_create_program();
+        a.gl_attach_shader(prog, vs);
+        a.gl_attach_shader(prog, fs);
+        a.gl_link_program(prog).unwrap();
+        a.gl_use_program(prog);
+        let verts: [f32; 6] = [0.0, 0.6, -0.6, -0.5, 0.6, -0.5];
+        let vbytes: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let vbo = a.gl_gen_buffers(1)[0];
+        a.gl_bind_buffer(0x8892, vbo);
+        a.gl_buffer_data(0x8892, &vbytes, 0x88E4);
+        let loc = a.gl_get_attrib_location(prog, "p") as u32;
+        a.gl_enable_vertex_attrib_array(loc);
+        a.gl_vertex_attrib_pointer(loc, 2, 0x1406, false, 8, 0);
+        a.gl_clear_color(0.04, 0.07, 0.13, 1.0);
+        (a.gl_get_uniform_location(prog, "uA"), prog)
+    };
+
+    let entry = minidex_m8::live_window::build_frame_entry(&mut rt, u_angle_loc, -1).unwrap();
+    let t0 = std::time::Instant::now();
+    for i in 0..60u32 {
+        rt.cpu.v[0] = (i as f32 * 0.08).to_bits() as u128;
+        rt.call(entry, 256).unwrap();
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    let fps = 60.0 / dt.max(1e-6);
+    let a = rt.angle_gles.as_ref().unwrap();
+    assert_eq!(a.gl_get_error(), 0);
+    assert_eq!(a.draw_calls, 60);
+    eprintln!("[BENCH] 60 frames ANGLE+Cranelift JIT in {:.1}ms ({:.1} FPS)", dt * 1000.0, fps);
+}

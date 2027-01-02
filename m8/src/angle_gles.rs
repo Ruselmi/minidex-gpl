@@ -39,6 +39,7 @@ pub const EGL_NO_CONTEXT: EGLContext = ptr::null_mut();
 pub const EGL_OPENGL_ES_API: EGLenum = 0x30A0;
 pub const EGL_SURFACE_TYPE: EGLint = 0x3033;
 pub const EGL_PBUFFER_BIT: EGLint = 0x0001;
+pub const EGL_WINDOW_BIT: EGLint = 0x0004;
 pub const EGL_RENDERABLE_TYPE: EGLint = 0x3040;
 pub const EGL_OPENGL_ES2_BIT: EGLint = 0x0004;
 pub const EGL_OPENGL_ES3_BIT: EGLint = 0x0040;
@@ -68,6 +69,9 @@ type EglChooseConfigFn =
     unsafe extern "C" fn(EGLDisplay, *const EGLint, *mut EGLConfig, EGLint, *mut EGLint) -> EGLBoolean;
 type EglCreatePbufferSurfaceFn =
     unsafe extern "C" fn(EGLDisplay, EGLConfig, *const EGLint) -> EGLSurface;
+type EglCreateWindowSurfaceFn =
+    unsafe extern "C" fn(EGLDisplay, EGLConfig, *mut c_void, *const EGLint) -> EGLSurface;
+type EglSwapIntervalFn = unsafe extern "C" fn(EGLDisplay, EGLint) -> EGLBoolean;
 type EglCreateContextFn =
     unsafe extern "C" fn(EGLDisplay, EGLConfig, EGLContext, *const EGLint) -> EGLContext;
 type EglMakeCurrentFn =
@@ -202,6 +206,27 @@ pub struct AngleGles {
 
 impl AngleGles {
     pub fn new(width: u32, height: u32) -> Result<Self> {
+        Self::create_internal(None, width, height, false)
+    }
+
+    pub fn new_window(
+        native_window: *mut c_void,
+        width: u32,
+        height: u32,
+        vsync: bool,
+    ) -> Result<Self> {
+        if native_window.is_null() {
+            bail!("native_window handle is null");
+        }
+        Self::create_internal(Some(native_window), width, height, vsync)
+    }
+
+    fn create_internal(
+        native_window: Option<*mut c_void>,
+        width: u32,
+        height: u32,
+        vsync: bool,
+    ) -> Result<Self> {
         #[cfg(windows)]
         let (egl_candidates, gles_candidates) = (
             ["libEGL.dll", "angle_libEGL.dll"],
@@ -232,6 +257,10 @@ impl AngleGles {
             let egl_choose_config: EglChooseConfigFn = load_sym(&egl_lib, b"eglChooseConfig\0")?;
             let egl_create_pbuffer_surface: EglCreatePbufferSurfaceFn =
                 load_sym(&egl_lib, b"eglCreatePbufferSurface\0")?;
+            let egl_create_window_surface: EglCreateWindowSurfaceFn =
+                load_sym(&egl_lib, b"eglCreateWindowSurface\0")?;
+            let egl_swap_interval: EglSwapIntervalFn =
+                load_sym(&egl_lib, b"eglSwapInterval\0")?;
             let egl_create_context: EglCreateContextFn = load_sym(&egl_lib, b"eglCreateContext\0")?;
             let egl_make_current: EglMakeCurrentFn = load_sym(&egl_lib, b"eglMakeCurrent\0")?;
             let egl_swap_buffers: EglSwapBuffersFn = load_sym(&egl_lib, b"eglSwapBuffers\0")?;
@@ -254,11 +283,16 @@ impl AngleGles {
                 bail!("eglBindAPI(EGL_OPENGL_ES_API) failed (err={:#x})", egl_get_error());
             }
 
+            let surface_bit = if native_window.is_some() {
+                EGL_WINDOW_BIT
+            } else {
+                EGL_PBUFFER_BIT
+            };
             let mut config: EGLConfig = ptr::null_mut();
             let mut num_configs: EGLint = 0;
             let mut gles_major = 3;
             let attrs_es3 = [
-                EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+                EGL_SURFACE_TYPE, surface_bit,
                 EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
                 EGL_RED_SIZE, 8,
                 EGL_GREEN_SIZE, 8,
@@ -272,7 +306,7 @@ impl AngleGles {
             {
                 gles_major = 2;
                 let attrs_es2 = [
-                    EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+                    EGL_SURFACE_TYPE, surface_bit,
                     EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
                     EGL_RED_SIZE, 8,
                     EGL_GREEN_SIZE, 8,
@@ -284,19 +318,29 @@ impl AngleGles {
                 if egl_choose_config(display, attrs_es2.as_ptr(), &mut config, 1, &mut num_configs) == 0
                     || num_configs < 1
                 {
-                    bail!("eglChooseConfig found no pbuffer config (err={:#x})", egl_get_error());
+                    bail!("eglChooseConfig found no matching config (err={:#x})", egl_get_error());
                 }
             }
 
-            let pbuffer_attrs = [
-                EGL_WIDTH, width as EGLint,
-                EGL_HEIGHT, height as EGLint,
-                EGL_NONE,
-            ];
-            let surface = egl_create_pbuffer_surface(display, config, pbuffer_attrs.as_ptr());
-            if surface == EGL_NO_SURFACE {
-                bail!("eglCreatePbufferSurface failed (err={:#x})", egl_get_error());
-            }
+            let surface = if let Some(hwnd) = native_window {
+                let win_attrs = [EGL_NONE];
+                let s = egl_create_window_surface(display, config, hwnd, win_attrs.as_ptr());
+                if s == EGL_NO_SURFACE {
+                    bail!("eglCreateWindowSurface failed (err={:#x})", egl_get_error());
+                }
+                s
+            } else {
+                let pbuffer_attrs = [
+                    EGL_WIDTH, width as EGLint,
+                    EGL_HEIGHT, height as EGLint,
+                    EGL_NONE,
+                ];
+                let s = egl_create_pbuffer_surface(display, config, pbuffer_attrs.as_ptr());
+                if s == EGL_NO_SURFACE {
+                    bail!("eglCreatePbufferSurface failed (err={:#x})", egl_get_error());
+                }
+                s
+            };
 
             let mut ctx_attrs = [EGL_CONTEXT_CLIENT_VERSION, gles_major, EGL_NONE];
             let mut context = egl_create_context(display, config, EGL_NO_CONTEXT, ctx_attrs.as_ptr());
@@ -317,6 +361,9 @@ impl AngleGles {
                 egl_destroy_surface(display, surface);
                 egl_terminate(display);
                 bail!("eglMakeCurrent failed (err={err:#x})");
+            }
+            if native_window.is_some() {
+                egl_swap_interval(display, if vsync { 1 } else { 0 });
             }
 
             let gl_get_string: GlGetStringFn = load_sym(&gles_lib, b"glGetString\0")?;
@@ -435,6 +482,11 @@ impl AngleGles {
     }
     pub fn gl_viewport(&mut self, x: i32, y: i32, w: i32, h: i32) {
         unsafe { (self.gl_viewport)(x, y, w, h) };
+    }
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.width = width.max(1);
+        self.height = height.max(1);
+        self.gl_viewport(0, 0, self.width as i32, self.height as i32);
     }
     pub fn gl_clear_color(&mut self, r: f32, g: f32, b: f32, a: f32) {
         unsafe { (self.gl_clear_color)(r, g, b, a) };
@@ -615,7 +667,6 @@ impl AngleGles {
     }
     pub fn egl_swap_buffers(&mut self) {
         unsafe {
-            (self.gl_finish)();
             (self.egl_swap_buffers)(self.display, self.surface);
         }
         self.swaps += 1;

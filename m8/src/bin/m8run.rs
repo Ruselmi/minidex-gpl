@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use minidex_m8::apk_native::ApkNativeBundle;
+use minidex_m8::live_window::{run_live_window, LiveWindowConfig};
 use minidex_m8::memory::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use minidex_m8::M8Runtime;
 use std::path::PathBuf;
@@ -329,11 +330,19 @@ fn main() -> Result<()> {
     let mut out_path = PathBuf::from("m8_probe.png");
     let mut apk_path: Option<PathBuf> = None;
     let mut lib_name: Option<String> = None;
+    let mut window_mode = false;
+    let mut target_fps = 165u32;
+    let mut vsync = false;
+    let mut duration_secs: Option<f64> = None;
+    let mut win_w = 960u32;
+    let mut win_h = 640u32;
+    let mut snap_out: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--out" if i + 1 < args.len() => {
                 out_path = PathBuf::from(&args[i + 1]);
+                snap_out = Some(out_path.clone());
                 i += 2;
             }
             "--apk" if i + 1 < args.len() => {
@@ -344,8 +353,48 @@ fn main() -> Result<()> {
                 lib_name = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--window" => {
+                window_mode = true;
+                i += 1;
+            }
+            "--vsync" => {
+                vsync = true;
+                i += 1;
+            }
+            "--fps" if i + 1 < args.len() => {
+                target_fps = args[i + 1].parse().unwrap_or(165);
+                i += 2;
+            }
+            "--duration" if i + 1 < args.len() => {
+                duration_secs = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--width" if i + 1 < args.len() => {
+                win_w = args[i + 1].parse().unwrap_or(960);
+                i += 2;
+            }
+            "--height" if i + 1 < args.len() => {
+                win_h = args[i + 1].parse().unwrap_or(640);
+                i += 2;
+            }
             _ => i += 1,
         }
+    }
+
+    if window_mode {
+        let stats = run_live_window(LiveWindowConfig {
+            width: win_w,
+            height: win_h,
+            target_fps,
+            vsync,
+            duration_secs,
+            snapshot_out: snap_out,
+        })?;
+        println!(
+            "[LIVE] frames={} elapsed={:.2}s avg_fps={:.1} renderer={} gl={}",
+            stats.frames, stats.elapsed_secs, stats.avg_fps, stats.renderer, stats.gl_version
+        );
+        return Ok(());
     }
 
     if let Some(apk) = apk_path {

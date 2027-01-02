@@ -240,7 +240,7 @@ impl HleRegistry {
             }
             "glUniform1f" => {
                 if let Some(a) = angle {
-                    a.gl_uniform_1f(cpu.x[0] as i32, Self::arg_f32(cpu, 0));
+                    a.gl_uniform_1f(cpu.x[0] as i32, f32::from_bits(cpu.v[0] as u32));
                 }
                 0
             }
@@ -248,10 +248,10 @@ impl HleRegistry {
                 if let Some(a) = angle {
                     a.gl_uniform_4f(
                         cpu.x[0] as i32,
-                        Self::arg_f32(cpu, 0),
-                        Self::arg_f32(cpu, 1),
-                        Self::arg_f32(cpu, 2),
-                        Self::arg_f32(cpu, 3),
+                        f32::from_bits(cpu.v[0] as u32),
+                        f32::from_bits(cpu.v[1] as u32),
+                        f32::from_bits(cpu.v[2] as u32),
+                        f32::from_bits(cpu.v[3] as u32),
                     );
                 }
                 0

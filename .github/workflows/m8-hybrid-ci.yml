@@ -22,7 +22,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
       - name: Test minidex-m8
         working-directory: m8
-        run: cargo test --no-fail-fast
+        run: cargo test --no-fail-fast -- --test-threads=1
       - name: Probe m8run
         working-directory: m8
         run: cargo run --bin m8run -- --probe --out m8_probe.png
