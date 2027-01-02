@@ -20,6 +20,10 @@ public class TextView extends View {
     }
 
     private String text = "";
+    private String hintText = "";
+    private int selectionStart;
+    private int selectionEnd;
+    protected boolean editable;
     private int maxLines = Integer.MAX_VALUE;
     private TextUtils.TruncateAt ellipsize;
     private final TextPaint paint = new TextPaint();
@@ -63,24 +67,96 @@ public class TextView extends View {
         super(context);
     }
 
+    public TextView(Context context, android.util.AttributeSet attrs) {
+        super(context, attrs);
+    }
+
+    public TextView(Context context, android.util.AttributeSet attrs, int defStyleAttr) {
+        super(context, attrs, defStyleAttr);
+    }
+
     public TextView(Context context, int style) {
         super(context);
     }
 
     public void setText(String text) {
-        this.text = text == null ? "" : text;
+        String value = text == null ? "" : text;
+        this.text = value;
+        this.selectionStart = value.length();
+        this.selectionEnd = value.length();
     }
 
     public void setText(CharSequence text) {
-        this.text = text == null ? "" : text.toString();
+        setText(text == null ? "" : text.toString());
+    }
+
+    public void setText(CharSequence text, BufferType type) {
+        setText(text == null ? "" : text.toString());
     }
 
     public void setText(int resid) {
-        this.text = "";
+        setText("");
     }
 
     public String getText() {
         return text;
+    }
+
+    public void setHint(CharSequence hint) {
+        this.hintText = hint == null ? "" : hint.toString();
+    }
+
+    public void setHint(int resid) {
+        this.hintText = "";
+    }
+
+    public CharSequence getHint() {
+        return hintText;
+    }
+
+    public void selectAll() {
+        this.selectionStart = 0;
+        this.selectionEnd = text.length();
+    }
+
+    public void setSelection(int index) {
+        int len = text.length();
+        int pos = index < 0 ? 0 : (index > len ? len : index);
+        this.selectionStart = pos;
+        this.selectionEnd = pos;
+    }
+
+    public void setSelection(int start, int stop) {
+        int len = text.length();
+        int s = start < 0 ? 0 : (start > len ? len : start);
+        int e = stop < 0 ? 0 : (stop > len ? len : stop);
+        if (s > e) {
+            int t = s;
+            s = e;
+            e = t;
+        }
+        this.selectionStart = s;
+        this.selectionEnd = e;
+    }
+
+    public void replaceTextRange(int start, int end, String replacement) {
+        int len = text.length();
+        int s = start < 0 ? 0 : (start > len ? len : start);
+        int e = end < s ? s : (end > len ? len : end);
+        String mid = replacement == null ? "" : replacement;
+        this.text = text.substring(0, s) + mid + text.substring(e);
+        int cursor = s + mid.length();
+        if (cursor > this.text.length()) {
+            cursor = this.text.length();
+        }
+        this.selectionStart = cursor;
+        this.selectionEnd = cursor;
+    }
+
+    public void performEditorAction(int actionId) {
+        if (editorActionListener != null) {
+            editorActionListener.onEditorAction(this, actionId, null);
+        }
     }
 
     public CharSequence getTextSequence() {
@@ -97,13 +173,15 @@ public class TextView extends View {
 
     public void append(CharSequence text) {
         if (text != null) {
-            this.text = this.text + text.toString();
+            append(text, 0, text.length());
         }
     }
 
     public void append(CharSequence text, int start, int end) {
         if (text != null && start >= 0 && end >= start && end <= text.length()) {
             this.text = this.text + text.toString().substring(start, end);
+            this.selectionStart = this.text.length();
+            this.selectionEnd = this.text.length();
         }
     }
 
@@ -533,12 +611,26 @@ public class TextView extends View {
     public void endBatchEdit() {}
 
     public boolean onCheckIsTextEditor() {
-        return false;
+        return editable;
     }
 
     public android.view.inputmethod.InputConnection onCreateInputConnection(
             android.view.inputmethod.EditorInfo outAttrs) {
-        return null;
+        if (!editable) {
+            return null;
+        }
+        if (outAttrs != null) {
+            outAttrs.inputType = inputType;
+            outAttrs.imeOptions = imeOptions;
+            outAttrs.actionId = imeOptions & android.view.inputmethod.EditorInfo.IME_MASK_ACTION;
+            outAttrs.hintText = hintText;
+            outAttrs.initialSelStart = selectionStart;
+            outAttrs.initialSelEnd = selectionEnd;
+            if (getContext() != null) {
+                outAttrs.packageName = getContext().getPackageName();
+            }
+        }
+        return new android.view.inputmethod.BaseInputConnection(this, true);
     }
 
     public android.text.Layout getLayout() {
@@ -564,11 +656,11 @@ public class TextView extends View {
     }
 
     public int getSelectionEnd() {
-        return -1;
+        return selectionEnd;
     }
 
     public int getSelectionStart() {
-        return -1;
+        return selectionStart;
     }
 
     public android.view.ActionMode.Callback getCustomSelectionActionModeCallback() {
@@ -591,13 +683,11 @@ public class TextView extends View {
 
     public void setTextClassifier(android.view.textclassifier.TextClassifier textClassifier) {}
 
-    public java.lang.CharSequence getHint() { return ""; }
     public int getLineBounds(int p0, android.graphics.Rect p1) { return 0; }
     public int getMinHeight() { return 0; }
     public int getMinWidth() { return 0; }
     public void onConfigurationChanged(android.content.res.Configuration p0) {}
     public void onLayout(boolean p0, int p1, int p2, int p3, int p4) {}
-    public void onMeasure(int p0, int p1) {}
     public void onRestoreInstanceState(android.os.Parcelable p0) {}
     public void onTextChanged(java.lang.CharSequence p0, int p1, int p2, int p3) {}
     public void setAllCaps(boolean allCaps) {

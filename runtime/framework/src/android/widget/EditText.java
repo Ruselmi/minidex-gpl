@@ -3,36 +3,53 @@ package android.widget;
 import android.content.Context;
 
 public class EditText extends TextView {
-    private String hint = "";
-    private int inputType;
-
     public EditText(Context context) {
         super(context);
+        this.editable = true;
     }
 
     public EditText(Context context, int style) {
         super(context, style);
+        this.editable = true;
     }
 
-    public void setHint(CharSequence hint) {
-        this.hint = hint == null ? "" : hint.toString();
+    public EditText(Context context, android.util.AttributeSet attrs) {
+        super(context, attrs);
+        this.editable = true;
     }
 
-    public CharSequence getHint() {
-        return hint;
+    public EditText(Context context, android.util.AttributeSet attrs, int defStyleAttr) {
+        super(context, attrs, defStyleAttr);
+        this.editable = true;
     }
 
     public void setInputType(int type) {
-        this.inputType = type;
+        super.setInputType(type);
     }
 
     public int getInputType() {
-        return inputType;
+        return super.getInputType();
     }
 
-    public void setSingleLine() {}
+    public void setRawInputType(int type) {
+        super.setInputType(type);
+    }
 
-    public void setSingleLine(boolean singleLine) {}
+    public void setSingleLine() {
+        super.setSingleLine();
+    }
+
+    public void setSingleLine(boolean singleLine) {
+        super.setSingleLine(singleLine);
+    }
+
+    public void setSelection(int index) {
+        super.setSelection(index);
+    }
+
+    public void setSelection(int start, int stop) {
+        super.setSelection(start, stop);
+    }
 
     public void getFocusedRect(android.graphics.Rect p0) {}
     public android.graphics.drawable.Drawable getTextCursorDrawable() { return null; }
@@ -42,6 +59,4 @@ public class EditText extends TextView {
     public boolean onTextContextMenuItem(int p0) { return false; }
     public boolean requestRectangleOnScreen(android.graphics.Rect p0) { return false; }
     public void setImeHintLocales(android.os.LocaleList p0) {}
-    public void setRawInputType(int p0) {}
-    public void setSelection(int p0) {}
 }

@@ -572,20 +572,65 @@ impl CraneliftArm64Jit {
                     continue;
                 }
 
-                // Logical (shifted register): AND / ORR / EOR / ANDS (covers MOV Xd, Xm)
+                // Logical (immediate): AND/ORR/EOR/ANDS (covers TST)
+                if (insn & 0x1F80_0000) == 0x1200_0000 {
+                    let is_64 = (insn >> 31) != 0;
+                    let opc = (insn >> 29) & 3;
+                    let n = (insn >> 22) & 1;
+                    let immr = (insn >> 16) & 0x3F;
+                    let imms = (insn >> 10) & 0x3F;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rd = (insn & 31) as usize;
+                    match decode_bitmask_imm(n, imms, immr, is_64) {
+                        Some(imm) => {
+                            let lhs = load_reg(&mut b, cpu_ptr, rn, is_64);
+                            let c = b.ins().iconst(types::I64, imm as i64);
+                            let res = match opc {
+                                0 | 3 => b.ins().band(lhs, c),
+                                1 => b.ins().bor(lhs, c),
+                                _ => b.ins().bxor(lhs, c),
+                            };
+                            if opc == 3 {
+                                emit_nz_only_flags(&mut b, cpu_ptr, res, is_64);
+                            }
+                            store_reg(&mut b, cpu_ptr, rd, res, is_64);
+                            cur_pc = next_pc;
+                            continue;
+                        }
+                        None => {
+                            let npc = b.ins().iconst(types::I64, cur_pc as i64);
+                            b.ins().store(MemFlags::trusted(), npc, cpu_ptr, OFF_PC);
+                            let trap =
+                                b.ins().iconst(types::I64, (TRAP_UNIMPL | (insn as u64)) as i64);
+                            b.ins().return_(&[trap]);
+                            terminated = true;
+                            break;
+                        }
+                    }
+                }
+
+                // Logical (shifted register): AND/BIC/ORR/ORN/EOR/EON/ANDS/BICS (covers MOV, MVN)
                 if (insn & 0x1F00_0000) == 0x0A00_0000 {
                     let is_64 = (insn >> 31) != 0;
                     let opc = (insn >> 29) & 3;
+                    let shift_type = (insn >> 22) & 3;
+                    let invert = ((insn >> 21) & 1) != 0;
                     let rm = ((insn >> 16) & 31) as usize;
+                    let imm6 = ((insn >> 10) & 0x3F) as i64;
                     let rn = ((insn >> 5) & 31) as usize;
                     let rd = (insn & 31) as usize;
                     let lhs = load_reg(&mut b, cpu_ptr, rn, is_64);
-                    let rhs = load_reg(&mut b, cpu_ptr, rm, is_64);
+                    let mut rhs = load_reg(&mut b, cpu_ptr, rm, is_64);
+                    rhs = emit_shift_value(&mut b, rhs, shift_type, imm6, is_64);
+                    if invert {
+                        let mask = if is_64 { !0u64 } else { 0xFFFF_FFFFu64 };
+                        let m = b.ins().iconst(types::I64, mask as i64);
+                        rhs = b.ins().bxor(rhs, m);
+                    }
                     let res = match opc {
                         0 | 3 => b.ins().band(lhs, rhs),
                         1 => b.ins().bor(lhs, rhs),
-                        2 => b.ins().bxor(lhs, rhs),
-                        _ => unreachable!(),
+                        _ => b.ins().bxor(lhs, rhs),
                     };
                     if opc == 3 {
                         emit_nz_only_flags(&mut b, cpu_ptr, res, is_64);
@@ -727,15 +772,17 @@ impl CraneliftArm64Jit {
                     continue;
                 }
 
-                // LDR/STR SIMD/FP unsigned offset (S=32-bit size=2, D=64-bit size=3)
+                // LDR/STR SIMD/FP unsigned offset (B/H/S/D/Q)
                 if (insn & 0x3F00_0000) == 0x3D00_0000 {
                     let size = (insn >> 30) & 3;
                     let opc = (insn >> 22) & 3;
-                    if (size == 2 || size == 3) && (opc == 0 || opc == 1) {
+                    let is_q = size == 0 && (opc == 2 || opc == 3);
+                    let is_scalar = (size >= 1) && (opc == 0 || opc == 1);
+                    if is_q || is_scalar {
                         let imm12 = ((insn >> 10) & 0xFFF) as i64;
                         let rn = ((insn >> 5) & 31) as usize;
-                        let rt = (insn & 7) as usize;
-                        let scale = 1i64 << size;
+                        let rt = ((insn & 31) & 7) as usize;
+                        let scale = if is_q { 16 } else { 1i64 << size };
                         let base = if rn == 31 {
                             b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
                         } else {
@@ -743,28 +790,49 @@ impl CraneliftArm64Jit {
                         };
                         let off = b.ins().iconst(types::I64, imm12 * scale);
                         let addr = b.ins().iadd(base, off);
-                        let v_off = OFF_V + (rt as i32) * 16;
-                        if opc == 1 {
-                            if size == 2 {
-                                let call = b.ins().call(r32_ref, &[mem_ptr, addr]);
-                                let v64 = b.inst_results(call)[0];
-                                let v32 = b.ins().ireduce(types::I32, v64);
-                                b.ins().store(MemFlags::trusted(), v32, cpu_ptr, v_off);
-                            } else {
-                                let call = b.ins().call(r64_ref, &[mem_ptr, addr]);
-                                let v64 = b.inst_results(call)[0];
-                                b.ins().store(MemFlags::trusted(), v64, cpu_ptr, v_off);
-                            }
-                        } else if size == 2 {
-                            let v32 = b.ins().load(types::I32, MemFlags::trusted(), cpu_ptr, v_off);
-                            let v64 = b.ins().uextend(types::I64, v32);
-                            b.ins().call(w32_ref, &[mem_ptr, addr, v64]);
-                        } else {
-                            let v64 = b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, v_off);
-                            b.ins().call(w64_ref, &[mem_ptr, addr, v64]);
-                        }
+                        emit_simd_ldr_str(
+                            &mut b, cpu_ptr, mem_ptr, addr, size, opc, rt, r8_ref, r16_ref, r32_ref,
+                            r64_ref, w8_ref, w16_ref, w32_ref, w64_ref,
+                        );
                         cur_pc = next_pc;
                         continue;
+                    }
+                }
+
+                // LDR/STR SIMD/FP unscaled (LDUR/STUR) and pre/post-index
+                if (insn & 0x3F00_0000) == 0x3C00_0000 {
+                    let idx_mode = (insn >> 10) & 3;
+                    if idx_mode == 0 || idx_mode == 1 || idx_mode == 3 {
+                        let size = (insn >> 30) & 3;
+                        let opc = (insn >> 22) & 3;
+                        let is_q = size == 0 && (opc == 2 || opc == 3);
+                        let is_scalar = (size >= 1) && (opc == 0 || opc == 1);
+                        if is_q || is_scalar {
+                            let imm9 = sign_extend(((insn >> 12) & 0x1FF) as i64, 9);
+                            let rn = ((insn >> 5) & 31) as usize;
+                            let rt = ((insn & 31) & 7) as usize;
+                            let base = if rn == 31 {
+                                b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                            } else {
+                                load_reg(&mut b, cpu_ptr, rn, true)
+                            };
+                            let off = b.ins().iconst(types::I64, imm9);
+                            let wb_addr = b.ins().iadd(base, off);
+                            let addr = if idx_mode == 1 { base } else { wb_addr };
+                            emit_simd_ldr_str(
+                                &mut b, cpu_ptr, mem_ptr, addr, size, opc, rt, r8_ref, r16_ref,
+                                r32_ref, r64_ref, w8_ref, w16_ref, w32_ref, w64_ref,
+                            );
+                            if idx_mode == 1 || idx_mode == 3 {
+                                if rn == 31 {
+                                    b.ins().store(MemFlags::trusted(), wb_addr, cpu_ptr, OFF_SP);
+                                } else {
+                                    store_reg(&mut b, cpu_ptr, rn, wb_addr, true);
+                                }
+                            }
+                            cur_pc = next_pc;
+                            continue;
+                        }
                     }
                 }
 
@@ -783,7 +851,111 @@ impl CraneliftArm64Jit {
                     continue;
                 }
 
-                // Data-processing (2 source): UDIV/SDIV/LSLV/LSRV/ASRV
+                // Data-processing (1 source): RBIT/REV16/REV32/REV/CLZ/CLS
+                if (insn & 0x7FFF_0000) == 0x5AC0_0000 {
+                    let is_64 = (insn >> 31) != 0;
+                    let opcode = (insn >> 10) & 0x3F;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rd = (insn & 31) as usize;
+                    let v = load_reg(&mut b, cpu_ptr, rn, is_64);
+                    let res = match opcode {
+                        0x00 => {
+                            // RBIT
+                            if is_64 {
+                                b.ins().bitrev(v)
+                            } else {
+                                let v32 = b.ins().ireduce(types::I32, v);
+                                let r = b.ins().bitrev(v32);
+                                b.ins().uextend(types::I64, r)
+                            }
+                        }
+                        0x01 => {
+                            // REV16: swap bytes within each 16-bit halfword
+                            if is_64 {
+                                let m = b.ins().iconst(
+                                    types::I64,
+                                    0x00FF_00FF_00FF_00FFu64 as i64,
+                                );
+                                let masked = b.ins().band(v, m);
+                                let lo = b.ins().ishl_imm(masked, 8);
+                                let shr = b.ins().ushr_imm(v, 8);
+                                let hi = b.ins().band(shr, m);
+                                b.ins().bor(lo, hi)
+                            } else {
+                                let v32 = b.ins().ireduce(types::I32, v);
+                                let m = b.ins().iconst(types::I32, 0x00FF_00FF);
+                                let masked = b.ins().band(v32, m);
+                                let lo = b.ins().ishl_imm(masked, 8);
+                                let shr = b.ins().ushr_imm(v32, 8);
+                                let hi = b.ins().band(shr, m);
+                                let r = b.ins().bor(lo, hi);
+                                b.ins().uextend(types::I64, r)
+                            }
+                        }
+                        0x02 => {
+                            // REV32: reverse bytes within each 32-bit word
+                            if is_64 {
+                                let lo32 = b.ins().ireduce(types::I32, v);
+                                let lo_sw = b.ins().bswap(lo32);
+                                let v_hi = b.ins().ushr_imm(v, 32);
+                                let hi32 = b.ins().ireduce(types::I32, v_hi);
+                                let hi_sw = b.ins().bswap(hi32);
+                                let lo64 = b.ins().uextend(types::I64, lo_sw);
+                                let hi64 = b.ins().uextend(types::I64, hi_sw);
+                                let hi_sh = b.ins().ishl_imm(hi64, 32);
+                                b.ins().bor(lo64, hi_sh)
+                            } else {
+                                let v32 = b.ins().ireduce(types::I32, v);
+                                let r = b.ins().bswap(v32);
+                                b.ins().uextend(types::I64, r)
+                            }
+                        }
+                        0x03 => {
+                            // REV: reverse all bytes
+                            if is_64 {
+                                b.ins().bswap(v)
+                            } else {
+                                let v32 = b.ins().ireduce(types::I32, v);
+                                let r = b.ins().bswap(v32);
+                                b.ins().uextend(types::I64, r)
+                            }
+                        }
+                        0x04 => {
+                            // CLZ
+                            if is_64 {
+                                b.ins().clz(v)
+                            } else {
+                                let v32 = b.ins().ireduce(types::I32, v);
+                                let r = b.ins().clz(v32);
+                                b.ins().uextend(types::I64, r)
+                            }
+                        }
+                        0x05 => {
+                            // CLS
+                            if is_64 {
+                                b.ins().cls(v)
+                            } else {
+                                let v32 = b.ins().ireduce(types::I32, v);
+                                let r = b.ins().cls(v32);
+                                b.ins().uextend(types::I64, r)
+                            }
+                        }
+                        _ => {
+                            let npc = b.ins().iconst(types::I64, cur_pc as i64);
+                            b.ins().store(MemFlags::trusted(), npc, cpu_ptr, OFF_PC);
+                            let trap =
+                                b.ins().iconst(types::I64, (TRAP_UNIMPL | (insn as u64)) as i64);
+                            b.ins().return_(&[trap]);
+                            terminated = true;
+                            break;
+                        }
+                    };
+                    store_reg(&mut b, cpu_ptr, rd, res, is_64);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // Data-processing (2 source): UDIV/SDIV/LSLV/LSRV/ASRV/RORV
                 if (insn & 0x1FE0_0000) == 0x1AC0_0000 {
                     let is_64 = (insn >> 31) != 0;
                     let rm = ((insn >> 16) & 31) as usize;
@@ -844,6 +1016,19 @@ impl CraneliftArm64Jit {
                             };
                             b.ins().sshr(lhs_s, sh)
                         }
+                        0x0B => {
+                            // RORV (ROR register alias)
+                            let mask = if is_64 { 63 } else { 31 };
+                            let sh = b.ins().band_imm(rhs, mask);
+                            if is_64 {
+                                b.ins().rotr(lhs, sh)
+                            } else {
+                                let l32 = b.ins().ireduce(types::I32, lhs);
+                                let s32 = b.ins().ireduce(types::I32, sh);
+                                let r = b.ins().rotr(l32, s32);
+                                b.ins().uextend(types::I64, r)
+                            }
+                        }
                         _ => {
                             let npc = b.ins().iconst(types::I64, cur_pc as i64);
                             b.ins().store(MemFlags::trusted(), npc, cpu_ptr, OFF_PC);
@@ -858,54 +1043,41 @@ impl CraneliftArm64Jit {
                     continue;
                 }
 
-                // Bitfield: UBFM (0x5300_0000) & SBFM (0x1300_0000)
-                if (insn & 0x3F80_0000) == 0x1300_0000 {
+                // Bitfield: SBFM / BFM / UBFM (covers ASR/LSL/LSR, SXTB/H/W, UXT*, BFI/BFXIL, *BFX/*BFIZ)
+                if (insn & 0x1F80_0000) == 0x1300_0000 {
                     let is_64 = (insn >> 31) != 0;
-                    let is_unsigned = ((insn >> 30) & 1) != 0;
+                    let opc = (insn >> 29) & 3;
                     let immr = (insn >> 16) & 0x3F;
                     let imms = (insn >> 10) & 0x3F;
                     let rn = ((insn >> 5) & 31) as usize;
                     let rd = (insn & 31) as usize;
-                    let width = if is_64 { 64 } else { 32 };
-                    let src = load_reg(&mut b, cpu_ptr, rn, is_64);
-                    let res = if is_unsigned && imms + 1 == immr {
-                        // LSL #(width - immr)
-                        let sh = (width - immr) as i64;
-                        b.ins().ishl_imm(src, sh)
-                    } else if is_unsigned && imms == width - 1 {
-                        // LSR #immr
-                        b.ins().ushr_imm(src, immr as i64)
-                    } else if is_unsigned && immr == 0 && imms == 7 {
-                        // UXTB
-                        b.ins().band_imm(src, 0xFF)
-                    } else if is_unsigned && immr == 0 && imms == 15 {
-                        // UXTH
-                        b.ins().band_imm(src, 0xFFFF)
-                    } else if !is_unsigned && imms == width - 1 {
-                        // ASR #immr
-                        let s = if is_64 {
-                            src
+                    if opc <= 2 {
+                        let src = load_reg(&mut b, cpu_ptr, rn, is_64);
+                        let dst = if opc == 1 {
+                            load_reg(&mut b, cpu_ptr, rd, is_64)
                         } else {
-                            let s32 = b.ins().ireduce(types::I32, src);
-                            b.ins().sextend(types::I64, s32)
+                            src
                         };
-                        b.ins().sshr_imm(s, immr as i64)
-                    } else if !is_unsigned && immr == 0 && imms == 7 {
-                        // SXTB
-                        let s8 = b.ins().ireduce(types::I8, src);
-                        b.ins().sextend(types::I64, s8)
-                    } else if !is_unsigned && immr == 0 && imms == 15 {
-                        // SXTH
-                        let s16 = b.ins().ireduce(types::I16, src);
-                        b.ins().sextend(types::I64, s16)
-                    } else if !is_unsigned && immr == 0 && imms == 31 {
-                        // SXTW
-                        let s32 = b.ins().ireduce(types::I32, src);
-                        b.ins().sextend(types::I64, s32)
-                    } else {
-                        let sh = b.ins().iconst(types::I64, immr as i64);
-                        b.ins().ushr(src, sh)
-                    };
+                        let res = emit_bitfield(&mut b, src, dst, immr, imms, opc, is_64);
+                        store_reg(&mut b, cpu_ptr, rd, res, is_64);
+                        cur_pc = next_pc;
+                        continue;
+                    }
+                }
+
+                // ADC / ADCS / SBC / SBCS (with carry)
+                if (insn & 0x1FE0_FC00) == 0x1A00_0000 {
+                    let is_64 = (insn >> 31) != 0;
+                    let is_sub = ((insn >> 30) & 1) != 0;
+                    let set_flags = ((insn >> 29) & 1) != 0;
+                    let rm = ((insn >> 16) & 31) as usize;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rd = (insn & 31) as usize;
+                    let lhs = load_reg(&mut b, cpu_ptr, rn, is_64);
+                    let rhs = load_reg(&mut b, cpu_ptr, rm, is_64);
+                    let res = emit_add_sub_carry(
+                        &mut b, cpu_ptr, lhs, rhs, is_sub, set_flags, is_64, true,
+                    );
                     store_reg(&mut b, cpu_ptr, rd, res, is_64);
                     cur_pc = next_pc;
                     continue;
@@ -939,146 +1111,142 @@ impl CraneliftArm64Jit {
                     continue;
                 }
 
-                // FP32 FMOV Sd, Wn (0x1E27_0000)
-                if (insn & 0xFFFF_FC00) == 0x1E27_0000 {
+                // FMOV Sd/Dd, Wn/Xn (general -> scalar FP)
+                if (insn & 0x7FBF_FC00) == 0x1E27_0000 {
+                    let sf = ((insn >> 31) & 1) != 0;
+                    let is_double = ((insn >> 22) & 1) != 0;
                     let rn = ((insn >> 5) & 31) as usize;
                     let rd = (insn & 7) as usize;
-                    let val64 = load_reg(&mut b, cpu_ptr, rn, false);
-                    let val32 = b.ins().ireduce(types::I32, val64);
-                    b.ins().store(MemFlags::trusted(), val32, cpu_ptr, OFF_V + (rd as i32) * 16);
+                    let iv = load_reg(&mut b, cpu_ptr, rn, sf);
+                    let zero = b.ins().iconst(types::I64, 0);
+                    if is_double {
+                        store_v64(&mut b, cpu_ptr, rd, false, iv);
+                    } else {
+                        let v32 = b.ins().ireduce(types::I32, iv);
+                        let v64 = b.ins().uextend(types::I64, v32);
+                        store_v64(&mut b, cpu_ptr, rd, false, v64);
+                    }
+                    store_v64(&mut b, cpu_ptr, rd, true, zero);
                     cur_pc = next_pc;
                     continue;
                 }
 
-                // FP32 FMOV Wd, Sn (0x1E26_0000)
-                if (insn & 0xFFFF_FC00) == 0x1E26_0000 {
+                // FMOV Wd/Xd, Sn/Dn (scalar FP -> general)
+                if (insn & 0x7FBF_FC00) == 0x1E26_0000 {
+                    let sf = ((insn >> 31) & 1) != 0;
+                    let is_double = ((insn >> 22) & 1) != 0;
                     let rn = ((insn >> 5) & 7) as usize;
                     let rd = (insn & 31) as usize;
-                    let val32 = b.ins().load(types::I32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
-                    let val64 = b.ins().uextend(types::I64, val32);
-                    store_reg(&mut b, cpu_ptr, rd, val64, false);
+                    let val = if is_double {
+                        load_v64(&mut b, cpu_ptr, rn, false)
+                    } else {
+                        let v32 = b.ins().load(
+                            types::I32,
+                            MemFlags::trusted(),
+                            cpu_ptr,
+                            fp_voff(rn),
+                        );
+                        b.ins().uextend(types::I64, v32)
+                    };
+                    store_reg(&mut b, cpu_ptr, rd, val, sf);
                     cur_pc = next_pc;
                     continue;
                 }
 
-                // FP32 FNEG Sd, Sn (0x1E21_4000)
-                if (insn & 0xFFFF_FC00) == 0x1E21_4000 {
+                // Scalar FP unary: FMOV/FABS/FNEG/FSQRT (S/D)
+                if (insn & 0xFFBE_7C00) == 0x1E20_4000 {
+                    let is_double = ((insn >> 22) & 1) != 0;
+                    let op = (((insn >> 16) & 1) << 1) | ((insn >> 15) & 1);
                     let rn = ((insn >> 5) & 7) as usize;
                     let rd = (insn & 7) as usize;
-                    let a = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
-                    let res = b.ins().fneg(a);
-                    b.ins().store(MemFlags::trusted(), res, cpu_ptr, OFF_V + (rd as i32) * 16);
+                    emit_fp_unary(&mut b, cpu_ptr, op, is_double, rn, rd);
                     cur_pc = next_pc;
                     continue;
                 }
 
-                // FP32 SCVTF Sd, Wn/Xn (0x1E22_0000 / 0x9E22_0000)
-                if (insn & 0x7FFF_FC00) == 0x1E22_0000 {
-                    let is_64 = (insn >> 31) != 0;
+                // FCVT between single and double precision
+                if (insn & 0xFFFF_FC00) == 0x1E22_C000
+                    || (insn & 0xFFFF_FC00) == 0x1E62_4000
+                {
+                    let to_double = (insn & 0xFFFF_FC00) == 0x1E22_C000;
+                    let rn = ((insn >> 5) & 7) as usize;
+                    let rd = (insn & 7) as usize;
+                    emit_fp_conv_precision(&mut b, cpu_ptr, to_double, rn, rd);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // SCVTF/UCVTF (general -> scalar FP, S/D)
+                if (insn & 0x7FBF_FC00) == 0x1E22_0000
+                    || (insn & 0x7FBF_FC00) == 0x1E23_0000
+                {
+                    let is_unsigned = ((insn >> 16) & 1) != 0;
+                    let sf = ((insn >> 31) & 1) != 0;
+                    let is_double = ((insn >> 22) & 1) != 0;
                     let rn = ((insn >> 5) & 31) as usize;
                     let rd = (insn & 7) as usize;
-                    let iv = load_reg(&mut b, cpu_ptr, rn, is_64);
-                    let src_int = if is_64 {
-                        iv
-                    } else {
-                        b.ins().ireduce(types::I32, iv)
-                    };
-                    let res = b.ins().fcvt_from_sint(types::F32, src_int);
-                    b.ins().store(MemFlags::trusted(), res, cpu_ptr, OFF_V + (rd as i32) * 16);
+                    emit_fp_from_int(&mut b, cpu_ptr, is_unsigned, is_double, sf, rn, rd);
                     cur_pc = next_pc;
                     continue;
                 }
 
-                // FP32 FCVTZS Wd/Xd, Sn (0x1E38_0000 / 0x9E38_0000)
-                if (insn & 0x7FFF_FC00) == 0x1E38_0000 {
-                    let is_64 = (insn >> 31) != 0;
+                // FCVTZS/FCVTZU (scalar FP -> general, S/D)
+                if (insn & 0x7FBF_FC00) == 0x1E38_0000
+                    || (insn & 0x7FBF_FC00) == 0x1E39_0000
+                {
+                    let is_unsigned = ((insn >> 16) & 1) != 0;
+                    let sf = ((insn >> 31) & 1) != 0;
+                    let is_double = ((insn >> 22) & 1) != 0;
                     let rn = ((insn >> 5) & 7) as usize;
                     let rd = (insn & 31) as usize;
-                    let fv = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
-                    let iv = if is_64 {
-                        b.ins().fcvt_to_sint_sat(types::I64, fv)
-                    } else {
-                        let i32v = b.ins().fcvt_to_sint_sat(types::I32, fv);
-                        b.ins().uextend(types::I64, i32v)
-                    };
-                    store_reg(&mut b, cpu_ptr, rd, iv, is_64);
+                    emit_fp_to_int(&mut b, cpu_ptr, is_unsigned, is_double, sf, rn, rd);
                     cur_pc = next_pc;
                     continue;
                 }
 
-                // FP32 FCMP Sn, Sm (0x1E20_2000) or FCMP Sn, #0.0 (0x1E20_2008)
-                if (insn & 0xFFE0_FC1F) == 0x1E20_2000 || (insn & 0xFFFF_FC1F) == 0x1E20_2008 {
-                    let is_zero = (insn & 0x0000_0008) != 0;
+                // FCMP Sn/Dn, Sm/Dm or FCMP Sn/Dn, #0.0
+                if (insn & 0xFFA0_FC1F) == 0x1E20_2000
+                    || (insn & 0xFFBF_FC1F) == 0x1E20_2008
+                {
+                    let is_zero = (insn & 0xFFBF_FC1F) == 0x1E20_2008;
+                    let is_double = ((insn >> 22) & 1) != 0;
                     let rn = ((insn >> 5) & 7) as usize;
                     let rm = ((insn >> 16) & 7) as usize;
-                    let a = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
-                    let rhs = if is_zero {
-                        b.ins().f32const(0.0)
-                    } else {
-                        b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rm as i32) * 16)
-                    };
-                    let eq = b.ins().fcmp(FloatCC::Equal, a, rhs);
-                    let lt = b.ins().fcmp(FloatCC::LessThan, a, rhs);
-                    let gt = b.ins().fcmp(FloatCC::GreaterThan, a, rhs);
-                    let un = b.ins().fcmp(FloatCC::Unordered, a, rhs);
-                    // ARM64 FCMP NZCV:
-                    //   LT -> 0x8 (N=1)
-                    //   EQ -> 0x6 (Z=1, C=1)
-                    //   GT -> 0x2 (C=1)
-                    //   UN -> 0x3 (C=1, V=1)
-                    let mut flags = b.ins().iconst(types::I32, 0);
-                    let f_lt = b.ins().iconst(types::I32, 0x8000_0000u32 as i32 as i64);
-                    let f_eq = b.ins().iconst(types::I32, 0x6000_0000i64);
-                    let f_gt = b.ins().iconst(types::I32, 0x2000_0000i64);
-                    let f_un = b.ins().iconst(types::I32, 0x3000_0000i64);
-                    flags = b.ins().select(un, f_un, flags);
-                    flags = b.ins().select(gt, f_gt, flags);
-                    flags = b.ins().select(eq, f_eq, flags);
-                    flags = b.ins().select(lt, f_lt, flags);
-                    b.ins().store(MemFlags::trusted(), flags, cpu_ptr, OFF_NZCV);
+                    emit_fp_cmp(&mut b, cpu_ptr, is_double, rn, rm, is_zero);
                     cur_pc = next_pc;
                     continue;
                 }
 
-                // FP32 FMADD Sd, Sn, Sm, Sa (0x1F00_0000)
-                if (insn & 0xFFE0_8000) == 0x1F00_0000 {
+                // FMADD/FMSUB/FNMADD/FNMSUB (S/D)
+                if (insn & 0xFF80_0000) == 0x1F00_0000 {
+                    let is_double = ((insn >> 22) & 1) != 0;
+                    let o1 = ((insn >> 21) & 1) != 0;
+                    let o0 = ((insn >> 15) & 1) != 0;
                     let rm = ((insn >> 16) & 7) as usize;
                     let ra = ((insn >> 10) & 7) as usize;
                     let rn = ((insn >> 5) & 7) as usize;
                     let rd = (insn & 7) as usize;
-                    let a = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
-                    let m = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rm as i32) * 16);
-                    let addend = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (ra as i32) * 16);
-                    let prod = b.ins().fmul(a, m);
-                    let res = b.ins().fadd(prod, addend);
-                    b.ins().store(MemFlags::trusted(), res, cpu_ptr, OFF_V + (rd as i32) * 16);
+                    emit_fp_fma(&mut b, cpu_ptr, is_double, o1, o0, rm, ra, rn, rd);
                     cur_pc = next_pc;
                     continue;
                 }
 
-                // FP32 scalar FADD/FSUB/FMUL/FDIV (0x1E20_0800)
-                if (insn & 0xFFE0_0C00) == 0x1E20_0800 {
+                // Scalar FP arithmetic: FMUL/FDIV/FADD/FSUB/FMAX/FMIN (S/D)
+                if (insn & 0xFFA0_0C00) == 0x1E20_0800 {
+                    let is_double = ((insn >> 22) & 1) != 0;
                     let rm = ((insn >> 16) & 7) as usize;
                     let opcode = (insn >> 12) & 0xF;
                     let rn = ((insn >> 5) & 7) as usize;
                     let rd = (insn & 7) as usize;
-                    let a = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
-                    let c = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rm as i32) * 16);
-                    let res = match opcode {
-                        0x0 => b.ins().fmul(a, c),
-                        0x1 => b.ins().fdiv(a, c),
-                        0x2 => b.ins().fadd(a, c),
-                        0x3 => b.ins().fsub(a, c),
-                        _ => {
-                            let npc = b.ins().iconst(types::I64, cur_pc as i64);
-                            b.ins().store(MemFlags::trusted(), npc, cpu_ptr, OFF_PC);
-                            let trap = b.ins().iconst(types::I64, (TRAP_UNIMPL | (insn as u64)) as i64);
-                            b.ins().return_(&[trap]);
-                            terminated = true;
-                            break;
-                        }
-                    };
-                    b.ins().store(MemFlags::trusted(), res, cpu_ptr, OFF_V + (rd as i32) * 16);
+                    if !emit_fp_arith(&mut b, cpu_ptr, is_double, opcode, rm, rn, rd) {
+                        let npc = b.ins().iconst(types::I64, cur_pc as i64);
+                        b.ins().store(MemFlags::trusted(), npc, cpu_ptr, OFF_PC);
+                        let trap =
+                            b.ins().iconst(types::I64, (TRAP_UNIMPL | (insn as u64)) as i64);
+                        b.ins().return_(&[trap]);
+                        terminated = true;
+                        break;
+                    }
                     cur_pc = next_pc;
                     continue;
                 }
@@ -1092,8 +1260,9 @@ impl CraneliftArm64Jit {
                     let rt2 = ((insn >> 10) & 31) as usize;
                     let rn = ((insn >> 5) & 31) as usize;
                     let rt1 = (insn & 31) as usize;
-                    if is_64 && (1..=3).contains(&mode) {
-                        let off_bytes = imm7 * 8;
+                    if (1..=3).contains(&mode) {
+                        let elem = if is_64 { 8i64 } else { 4i64 };
+                        let off_bytes = imm7 * elem;
                         let base = if rn == 31 {
                             b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
                         } else {
@@ -1102,21 +1271,23 @@ impl CraneliftArm64Jit {
                         let off_v = b.ins().iconst(types::I64, off_bytes);
                         let wb_addr = b.ins().iadd(base, off_v);
                         let access_addr = if mode == 1 { base } else { wb_addr };
-                        let eight = b.ins().iconst(types::I64, 8);
-                        let addr2 = b.ins().iadd(access_addr, eight);
+                        let elem_v = b.ins().iconst(types::I64, elem);
+                        let addr2 = b.ins().iadd(access_addr, elem_v);
 
+                        let rf = if is_64 { r64_ref } else { r32_ref };
+                        let wf = if is_64 { w64_ref } else { w32_ref };
                         if is_load {
-                            let c1 = b.ins().call(r64_ref, &[mem_ptr, access_addr]);
+                            let c1 = b.ins().call(rf, &[mem_ptr, access_addr]);
                             let v1 = b.inst_results(c1)[0];
-                            let c2 = b.ins().call(r64_ref, &[mem_ptr, addr2]);
+                            let c2 = b.ins().call(rf, &[mem_ptr, addr2]);
                             let v2 = b.inst_results(c2)[0];
-                            store_reg(&mut b, cpu_ptr, rt1, v1, true);
-                            store_reg(&mut b, cpu_ptr, rt2, v2, true);
+                            store_reg(&mut b, cpu_ptr, rt1, v1, is_64);
+                            store_reg(&mut b, cpu_ptr, rt2, v2, is_64);
                         } else {
-                            let v1 = load_reg(&mut b, cpu_ptr, rt1, true);
-                            let v2 = load_reg(&mut b, cpu_ptr, rt2, true);
-                            b.ins().call(w64_ref, &[mem_ptr, access_addr, v1]);
-                            b.ins().call(w64_ref, &[mem_ptr, addr2, v2]);
+                            let v1 = load_reg(&mut b, cpu_ptr, rt1, is_64);
+                            let v2 = load_reg(&mut b, cpu_ptr, rt2, is_64);
+                            b.ins().call(wf, &[mem_ptr, access_addr, v1]);
+                            b.ins().call(wf, &[mem_ptr, addr2, v2]);
                         }
                         if mode == 1 || mode == 3 {
                             if rn == 31 {
@@ -1128,6 +1299,88 @@ impl CraneliftArm64Jit {
                         cur_pc = next_pc;
                         continue;
                     }
+                }
+
+                // Advanced SIMD three same: ADD/SUB/MUL (integer) and AND/BIC/ORR/ORN/EOR
+                if (insn & 0x9F20_0400) == 0x0E20_0400 {
+                    let q = ((insn >> 30) & 1) != 0;
+                    let u = ((insn >> 29) & 1) != 0;
+                    let size = (insn >> 22) & 3;
+                    let rm = (((insn >> 16) & 31) & 7) as usize;
+                    let opcode = (insn >> 11) & 0x1F;
+                    let rn = (((insn >> 5) & 31) & 7) as usize;
+                    let rd = ((insn & 31) & 7) as usize;
+                    let handled = if opcode == 0b00011 {
+                        emit_neon_logical(&mut b, cpu_ptr, u, size, q, rn, rm, rd)
+                    } else {
+                        emit_neon_arith(&mut b, cpu_ptr, u, opcode, size, q, rn, rm, rd)
+                    };
+                    if handled {
+                        cur_pc = next_pc;
+                        continue;
+                    }
+                }
+
+                // Advanced SIMD DUP (general): DUP Vd.<T>, Wn/Xn
+                if (insn & 0xBFE0_FC00) == 0x0E00_0C00 {
+                    let q = ((insn >> 30) & 1) != 0;
+                    let imm5 = (insn >> 16) & 0x1F;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rd = ((insn & 31) & 7) as usize;
+                    if emit_neon_dup(&mut b, cpu_ptr, q, imm5, rn, rd) {
+                        cur_pc = next_pc;
+                        continue;
+                    }
+                }
+
+                // LD1/ST1 (one register, no offset)
+                if (insn & 0xBFBF_F000) == 0x0C00_7000 {
+                    let q = ((insn >> 30) & 1) != 0;
+                    let is_load = ((insn >> 22) & 1) != 0;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rt = ((insn & 31) & 7) as usize;
+                    let base = if rn == 31 {
+                        b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                    } else {
+                        load_reg(&mut b, cpu_ptr, rn, true)
+                    };
+                    emit_ld1_st1(
+                        &mut b, cpu_ptr, mem_ptr, base, is_load, q, rt, r64_ref, w64_ref,
+                    );
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // LD1/ST1 (one register, post-index / pre-index)
+                if (insn & 0xBF80_F000) == 0x0C80_7000 {
+                    let q = ((insn >> 30) & 1) != 0;
+                    let is_load = ((insn >> 22) & 1) != 0;
+                    let pre_index = ((insn >> 21) & 1) != 0;
+                    let rm = ((insn >> 16) & 31) as usize;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rt = ((insn & 31) & 7) as usize;
+                    let base = if rn == 31 {
+                        b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                    } else {
+                        load_reg(&mut b, cpu_ptr, rn, true)
+                    };
+                    let delta = if rm == 31 {
+                        b.ins().iconst(types::I64, if q { 16 } else { 8 })
+                    } else {
+                        load_reg(&mut b, cpu_ptr, rm, true)
+                    };
+                    let wb = b.ins().iadd(base, delta);
+                    let addr = if pre_index { wb } else { base };
+                    emit_ld1_st1(
+                        &mut b, cpu_ptr, mem_ptr, addr, is_load, q, rt, r64_ref, w64_ref,
+                    );
+                    if rn == 31 {
+                        b.ins().store(MemFlags::trusted(), wb, cpu_ptr, OFF_SP);
+                    } else {
+                        store_reg(&mut b, cpu_ptr, rn, wb, true);
+                    }
+                    cur_pc = next_pc;
+                    continue;
                 }
 
                 // Unsupported opcode -> stop block cleanly with trap code.
@@ -1305,18 +1558,71 @@ fn emit_add_sub(
     set_flags: bool,
     is_64: bool,
 ) -> cranelift_codegen::ir::Value {
-    let raw = if is_sub {
-        b.ins().isub(lhs, rhs)
+    emit_add_sub_carry(b, cpu_ptr, lhs, rhs, is_sub, set_flags, is_64, false)
+}
+
+fn emit_add_sub_carry(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    lhs: cranelift_codegen::ir::Value,
+    rhs: cranelift_codegen::ir::Value,
+    is_sub: bool,
+    set_flags: bool,
+    is_64: bool,
+    use_carry: bool,
+) -> cranelift_codegen::ir::Value {
+    let c_in = if use_carry {
+        let nzcv = b
+            .ins()
+            .load(types::I32, MemFlags::trusted(), cpu_ptr, OFF_NZCV);
+        let nzcv_sh = b.ins().ushr_imm(nzcv, 29);
+        let c_in32 = b.ins().band_imm(nzcv_sh, 1);
+        b.ins().uextend(types::I64, c_in32)
     } else {
-        b.ins().iadd(lhs, rhs)
+        b.ins().iconst(types::I64, if is_sub { 1 } else { 0 })
     };
-    let res = if is_64 {
-        raw
+    let zero = b.ins().iconst(types::I64, 0);
+    let sign_mask: i64 = if is_64 {
+        0x8000_0000_0000_0000u64 as i64
     } else {
-        b.ins().band_imm(raw, 0xFFFF_FFFF)
+        0x0000_0000_8000_0000i64
     };
+
+    let (raw, res, c_out): (cranelift_codegen::ir::Value, cranelift_codegen::ir::Value, cranelift_codegen::ir::Value) =
+        if is_sub {
+            let borrow = b.ins().bxor_imm(c_in, 1);
+            let sub1 = b.ins().isub(lhs, rhs);
+            let b1 = b.ins().icmp(IntCC::UnsignedLessThan, lhs, rhs);
+            let raw = b.ins().isub(sub1, borrow);
+            let b2 = b.ins().icmp(IntCC::UnsignedLessThan, sub1, borrow);
+            let res = if is_64 {
+                raw
+            } else {
+                b.ins().band_imm(raw, 0xFFFF_FFFF)
+            };
+            let underflow = b.ins().bor(b1, b2);
+            let c_out = b.ins().icmp_imm(IntCC::Equal, underflow, 0);
+            (raw, res, c_out)
+        } else {
+            let sum = b.ins().iadd(lhs, rhs);
+            let c1 = b.ins().icmp(IntCC::UnsignedLessThan, sum, lhs);
+            let raw = b.ins().iadd(sum, c_in);
+            let c2 = b.ins().icmp(IntCC::UnsignedLessThan, raw, sum);
+            let res = if is_64 {
+                raw
+            } else {
+                b.ins().band_imm(raw, 0xFFFF_FFFF)
+            };
+            let c_out = if is_64 {
+                b.ins().bor(c1, c2)
+            } else {
+                b.ins().icmp_imm(IntCC::UnsignedGreaterThan, raw, 0xFFFF_FFFF)
+            };
+            (raw, res, c_out)
+        };
+    let _ = raw;
+
     if set_flags {
-        let zero = b.ins().iconst(types::I64, 0);
         let z = b.ins().icmp(IntCC::Equal, res, zero);
         let n = if is_64 {
             b.ins().icmp(IntCC::SignedLessThan, res, zero)
@@ -1324,30 +1630,29 @@ fn emit_add_sub(
             let bit31 = b.ins().ushr_imm(res, 31);
             b.ins().icmp_imm(IntCC::NotEqual, bit31, 0)
         };
-        let (c, v) = if is_sub {
-            // For SUB/CMP: C = 1 when unsigned lhs >= rhs
-            let c_b = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, lhs, rhs);
-            let sl = b.ins().icmp(IntCC::SignedLessThan, lhs, rhs);
-            let ne_n = b.ins().bxor(n, sl);
-            (c_b, ne_n)
+        let v_bits = if is_sub {
+            let a = b.ins().bxor(lhs, rhs);
+            let c = b.ins().bxor(lhs, res);
+            b.ins().band(a, c)
         } else {
-            let c_b = b.ins().icmp(IntCC::UnsignedLessThan, res, lhs);
-            let f_b = b.ins().iconst(types::I8, 0);
-            let v_b = b.ins().icmp_imm(IntCC::NotEqual, f_b, 0);
-            (c_b, v_b)
+            let a = b.ins().bxor(lhs, res);
+            let c = b.ins().bxor(rhs, res);
+            b.ins().band(a, c)
         };
+        let v_masked = b.ins().band_imm(v_bits, sign_mask);
+        let v = b.ins().icmp_imm(IntCC::NotEqual, v_masked, 0);
         let n32 = b.ins().uextend(types::I32, n);
         let z32 = b.ins().uextend(types::I32, z);
-        let c32 = b.ins().uextend(types::I32, c);
+        let c32 = b.ins().uextend(types::I32, c_out);
         let v32 = b.ins().uextend(types::I32, v);
-        let mut nzcv = b.ins().ishl_imm(n32, 31);
+        let mut out = b.ins().ishl_imm(n32, 31);
         let zs = b.ins().ishl_imm(z32, 30);
         let cs = b.ins().ishl_imm(c32, 29);
         let vs = b.ins().ishl_imm(v32, 28);
-        nzcv = b.ins().bor(nzcv, zs);
-        nzcv = b.ins().bor(nzcv, cs);
-        nzcv = b.ins().bor(nzcv, vs);
-        b.ins().store(MemFlags::trusted(), nzcv, cpu_ptr, OFF_NZCV);
+        out = b.ins().bor(out, zs);
+        out = b.ins().bor(out, cs);
+        out = b.ins().bor(out, vs);
+        b.ins().store(MemFlags::trusted(), out, cpu_ptr, OFF_NZCV);
     }
     res
 }
@@ -1372,6 +1677,841 @@ fn emit_nz_only_flags(
     let zs = b.ins().ishl_imm(z32, 30);
     let nzcv = b.ins().bor(ns, zs);
     b.ins().store(MemFlags::trusted(), nzcv, cpu_ptr, OFF_NZCV);
+}
+
+fn fp_voff(idx: usize) -> i32 {
+    OFF_V + (idx as i32) * 16
+}
+
+fn load_v64(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    idx: usize,
+    hi: bool,
+) -> cranelift_codegen::ir::Value {
+    let off = fp_voff(idx) + if hi { 8 } else { 0 };
+    b.ins()
+        .load(types::I64, MemFlags::trusted(), cpu_ptr, off)
+}
+
+fn store_v64(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    idx: usize,
+    hi: bool,
+    val: cranelift_codegen::ir::Value,
+) {
+    let off = fp_voff(idx) + if hi { 8 } else { 0 };
+    b.ins().store(MemFlags::trusted(), val, cpu_ptr, off);
+}
+
+fn fp_store_value(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    rd: usize,
+    is_double: bool,
+    val: cranelift_codegen::ir::Value,
+) {
+    let zero = b.ins().iconst(types::I64, 0);
+    if is_double {
+        b.ins()
+            .store(MemFlags::trusted(), val, cpu_ptr, fp_voff(rd));
+        store_v64(b, cpu_ptr, rd, true, zero);
+    } else {
+        store_v64(b, cpu_ptr, rd, false, zero);
+        b.ins()
+            .store(MemFlags::trusted(), val, cpu_ptr, fp_voff(rd));
+        store_v64(b, cpu_ptr, rd, true, zero);
+    }
+}
+
+fn emit_fp_unary(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    op: u32,
+    is_double: bool,
+    rn: usize,
+    rd: usize,
+) {
+    if is_double {
+        let a = b
+            .ins()
+            .load(types::F64, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let r = match op {
+            0 => a,
+            1 => b.ins().fabs(a),
+            2 => b.ins().fneg(a),
+            _ => b.ins().sqrt(a),
+        };
+        fp_store_value(b, cpu_ptr, rd, true, r);
+    } else {
+        let a = b
+            .ins()
+            .load(types::F32, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let r = match op {
+            0 => a,
+            1 => b.ins().fabs(a),
+            2 => b.ins().fneg(a),
+            _ => b.ins().sqrt(a),
+        };
+        fp_store_value(b, cpu_ptr, rd, false, r);
+    }
+}
+
+fn emit_fp_conv_precision(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    to_double: bool,
+    rn: usize,
+    rd: usize,
+) {
+    if to_double {
+        let a = b
+            .ins()
+            .load(types::F32, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let r = b.ins().fpromote(types::F64, a);
+        fp_store_value(b, cpu_ptr, rd, true, r);
+    } else {
+        let a = b
+            .ins()
+            .load(types::F64, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let r = b.ins().fdemote(types::F32, a);
+        fp_store_value(b, cpu_ptr, rd, false, r);
+    }
+}
+
+fn emit_fp_from_int(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    is_unsigned: bool,
+    is_double: bool,
+    is_64: bool,
+    rn: usize,
+    rd: usize,
+) {
+    let iv = load_reg(b, cpu_ptr, rn, is_64);
+    if is_double {
+        let src = if is_64 {
+            iv
+        } else {
+            b.ins().ireduce(types::I32, iv)
+        };
+        let r = if is_unsigned {
+            b.ins().fcvt_from_uint(types::F64, src)
+        } else {
+            b.ins().fcvt_from_sint(types::F64, src)
+        };
+        fp_store_value(b, cpu_ptr, rd, true, r);
+    } else {
+        let src = if is_64 {
+            iv
+        } else {
+            b.ins().ireduce(types::I32, iv)
+        };
+        let r = if is_unsigned {
+            b.ins().fcvt_from_uint(types::F32, src)
+        } else {
+            b.ins().fcvt_from_sint(types::F32, src)
+        };
+        fp_store_value(b, cpu_ptr, rd, false, r);
+    }
+}
+
+fn emit_fp_to_int(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    is_unsigned: bool,
+    is_double: bool,
+    is_64: bool,
+    rn: usize,
+    rd: usize,
+) {
+    if is_double {
+        let fv = b
+            .ins()
+            .load(types::F64, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let iv = if is_64 {
+            if is_unsigned {
+                b.ins().fcvt_to_uint_sat(types::I64, fv)
+            } else {
+                b.ins().fcvt_to_sint_sat(types::I64, fv)
+            }
+        } else {
+            let r = if is_unsigned {
+                b.ins().fcvt_to_uint_sat(types::I32, fv)
+            } else {
+                b.ins().fcvt_to_sint_sat(types::I32, fv)
+            };
+            b.ins().uextend(types::I64, r)
+        };
+        store_reg(b, cpu_ptr, rd, iv, is_64);
+    } else {
+        let fv = b
+            .ins()
+            .load(types::F32, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let iv = if is_64 {
+            if is_unsigned {
+                b.ins().fcvt_to_uint_sat(types::I64, fv)
+            } else {
+                b.ins().fcvt_to_sint_sat(types::I64, fv)
+            }
+        } else {
+            let r = if is_unsigned {
+                b.ins().fcvt_to_uint_sat(types::I32, fv)
+            } else {
+                b.ins().fcvt_to_sint_sat(types::I32, fv)
+            };
+            b.ins().uextend(types::I64, r)
+        };
+        store_reg(b, cpu_ptr, rd, iv, is_64);
+    }
+}
+
+fn emit_fcmp_flags(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    a: cranelift_codegen::ir::Value,
+    rhs: cranelift_codegen::ir::Value,
+) {
+    let eq = b.ins().fcmp(FloatCC::Equal, a, rhs);
+    let lt = b.ins().fcmp(FloatCC::LessThan, a, rhs);
+    let gt = b.ins().fcmp(FloatCC::GreaterThan, a, rhs);
+    let un = b.ins().fcmp(FloatCC::Unordered, a, rhs);
+    let mut flags = b.ins().iconst(types::I32, 0);
+    let f_lt = b.ins().iconst(types::I32, 0x8000_0000u32 as i32 as i64);
+    let f_eq = b.ins().iconst(types::I32, 0x6000_0000i64);
+    let f_gt = b.ins().iconst(types::I32, 0x2000_0000i64);
+    let f_un = b.ins().iconst(types::I32, 0x3000_0000i64);
+    flags = b.ins().select(un, f_un, flags);
+    flags = b.ins().select(gt, f_gt, flags);
+    flags = b.ins().select(eq, f_eq, flags);
+    flags = b.ins().select(lt, f_lt, flags);
+    b.ins().store(MemFlags::trusted(), flags, cpu_ptr, OFF_NZCV);
+}
+
+fn emit_fp_cmp(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    is_double: bool,
+    rn: usize,
+    rm: usize,
+    is_zero: bool,
+) {
+    if is_double {
+        let a = b
+            .ins()
+            .load(types::F64, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let rhs = if is_zero {
+            b.ins().f64const(0.0)
+        } else {
+            b.ins()
+                .load(types::F64, MemFlags::trusted(), cpu_ptr, fp_voff(rm))
+        };
+        emit_fcmp_flags(b, cpu_ptr, a, rhs);
+    } else {
+        let a = b
+            .ins()
+            .load(types::F32, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let rhs = if is_zero {
+            b.ins().f32const(0.0)
+        } else {
+            b.ins()
+                .load(types::F32, MemFlags::trusted(), cpu_ptr, fp_voff(rm))
+        };
+        emit_fcmp_flags(b, cpu_ptr, a, rhs);
+    }
+}
+
+fn emit_fp_fma(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    is_double: bool,
+    o1: bool,
+    o0: bool,
+    rm: usize,
+    ra: usize,
+    rn: usize,
+    rd: usize,
+) {
+    if is_double {
+        let a = b
+            .ins()
+            .load(types::F64, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let m = b
+            .ins()
+            .load(types::F64, MemFlags::trusted(), cpu_ptr, fp_voff(rm));
+        let c = b
+            .ins()
+            .load(types::F64, MemFlags::trusted(), cpu_ptr, fp_voff(ra));
+        let (x, addend) = match (o1, o0) {
+            (false, false) => (a, c),
+            (false, true) => (a, b.ins().fneg(c)),
+            (true, false) => (b.ins().fneg(a), b.ins().fneg(c)),
+            (true, true) => (b.ins().fneg(a), c),
+        };
+        let r = b.ins().fma(x, m, addend);
+        fp_store_value(b, cpu_ptr, rd, true, r);
+    } else {
+        let a = b
+            .ins()
+            .load(types::F32, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let m = b
+            .ins()
+            .load(types::F32, MemFlags::trusted(), cpu_ptr, fp_voff(rm));
+        let c = b
+            .ins()
+            .load(types::F32, MemFlags::trusted(), cpu_ptr, fp_voff(ra));
+        let (x, addend) = match (o1, o0) {
+            (false, false) => (a, c),
+            (false, true) => (a, b.ins().fneg(c)),
+            (true, false) => (b.ins().fneg(a), b.ins().fneg(c)),
+            (true, true) => (b.ins().fneg(a), c),
+        };
+        let r = b.ins().fma(x, m, addend);
+        fp_store_value(b, cpu_ptr, rd, false, r);
+    }
+}
+
+fn fp_binop(
+    b: &mut FunctionBuilder,
+    opcode: u32,
+    a: cranelift_codegen::ir::Value,
+    c: cranelift_codegen::ir::Value,
+) -> Option<cranelift_codegen::ir::Value> {
+    match opcode {
+        0x0 => Some(b.ins().fmul(a, c)),
+        0x1 => Some(b.ins().fdiv(a, c)),
+        0x2 => Some(b.ins().fadd(a, c)),
+        0x3 => Some(b.ins().fsub(a, c)),
+        0x4 => Some(b.ins().fmax(a, c)),
+        0x5 => Some(b.ins().fmin(a, c)),
+        _ => None,
+    }
+}
+
+fn emit_fp_arith(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    is_double: bool,
+    opcode: u32,
+    rm: usize,
+    rn: usize,
+    rd: usize,
+) -> bool {
+    if is_double {
+        let a = b
+            .ins()
+            .load(types::F64, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let c = b
+            .ins()
+            .load(types::F64, MemFlags::trusted(), cpu_ptr, fp_voff(rm));
+        match fp_binop(b, opcode, a, c) {
+            Some(r) => {
+                fp_store_value(b, cpu_ptr, rd, true, r);
+                true
+            }
+            None => false,
+        }
+    } else {
+        let a = b
+            .ins()
+            .load(types::F32, MemFlags::trusted(), cpu_ptr, fp_voff(rn));
+        let c = b
+            .ins()
+            .load(types::F32, MemFlags::trusted(), cpu_ptr, fp_voff(rm));
+        match fp_binop(b, opcode, a, c) {
+            Some(r) => {
+                fp_store_value(b, cpu_ptr, rd, false, r);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn emit_simd_ldr_str(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    mem_ptr: cranelift_codegen::ir::Value,
+    addr: cranelift_codegen::ir::Value,
+    size: u32,
+    opc: u32,
+    rt: usize,
+    r8_ref: cranelift_codegen::ir::FuncRef,
+    r16_ref: cranelift_codegen::ir::FuncRef,
+    r32_ref: cranelift_codegen::ir::FuncRef,
+    r64_ref: cranelift_codegen::ir::FuncRef,
+    w8_ref: cranelift_codegen::ir::FuncRef,
+    w16_ref: cranelift_codegen::ir::FuncRef,
+    w32_ref: cranelift_codegen::ir::FuncRef,
+    w64_ref: cranelift_codegen::ir::FuncRef,
+) {
+    let is_q = size == 0 && (opc == 2 || opc == 3);
+    if is_q {
+        if opc == 3 {
+            let c1 = b.ins().call(r64_ref, &[mem_ptr, addr]);
+            let lo = b.inst_results(c1)[0];
+            let a8 = b.ins().iadd_imm(addr, 8);
+            let c2 = b.ins().call(r64_ref, &[mem_ptr, a8]);
+            let hi = b.inst_results(c2)[0];
+            store_v64(b, cpu_ptr, rt, false, lo);
+            store_v64(b, cpu_ptr, rt, true, hi);
+        } else {
+            let lo = load_v64(b, cpu_ptr, rt, false);
+            let hi = load_v64(b, cpu_ptr, rt, true);
+            b.ins().call(w64_ref, &[mem_ptr, addr, lo]);
+            let a8 = b.ins().iadd_imm(addr, 8);
+            b.ins().call(w64_ref, &[mem_ptr, a8, hi]);
+        }
+        return;
+    }
+    let zero = b.ins().iconst(types::I64, 0);
+    if opc == 1 {
+        let (f, mask): (cranelift_codegen::ir::FuncRef, u64) = match size {
+            0 => (r8_ref, 0xFF),
+            1 => (r16_ref, 0xFFFF),
+            2 => (r32_ref, 0xFFFF_FFFF),
+            _ => (r64_ref, u64::MAX),
+        };
+        let call = b.ins().call(f, &[mem_ptr, addr]);
+        let raw = b.inst_results(call)[0];
+        let val = if mask == u64::MAX {
+            raw
+        } else {
+            b.ins().band_imm(raw, mask as i64)
+        };
+        store_v64(b, cpu_ptr, rt, false, val);
+        store_v64(b, cpu_ptr, rt, true, zero);
+    } else {
+        let lo = load_v64(b, cpu_ptr, rt, false);
+        let f = match size {
+            0 => w8_ref,
+            1 => w16_ref,
+            2 => w32_ref,
+            _ => w64_ref,
+        };
+        b.ins().call(f, &[mem_ptr, addr, lo]);
+    }
+}
+
+fn emit_ld1_st1(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    mem_ptr: cranelift_codegen::ir::Value,
+    addr: cranelift_codegen::ir::Value,
+    is_load: bool,
+    q: bool,
+    rt: usize,
+    r64_ref: cranelift_codegen::ir::FuncRef,
+    w64_ref: cranelift_codegen::ir::FuncRef,
+) {
+    if is_load {
+        let c1 = b.ins().call(r64_ref, &[mem_ptr, addr]);
+        let lo = b.inst_results(c1)[0];
+        let hi = if q {
+            let a8 = b.ins().iadd_imm(addr, 8);
+            let c2 = b.ins().call(r64_ref, &[mem_ptr, a8]);
+            b.inst_results(c2)[0]
+        } else {
+            b.ins().iconst(types::I64, 0)
+        };
+        store_v64(b, cpu_ptr, rt, false, lo);
+        store_v64(b, cpu_ptr, rt, true, hi);
+    } else {
+        let lo = load_v64(b, cpu_ptr, rt, false);
+        b.ins().call(w64_ref, &[mem_ptr, addr, lo]);
+        if q {
+            let hi = load_v64(b, cpu_ptr, rt, true);
+            let a8 = b.ins().iadd_imm(addr, 8);
+            b.ins().call(w64_ref, &[mem_ptr, a8, hi]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_neon_arith(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    u: bool,
+    opcode: u32,
+    size: u32,
+    q: bool,
+    rn: usize,
+    rm: usize,
+    rd: usize,
+) -> bool {
+    let is_add = !u && opcode == 0b10000;
+    let is_sub = u && opcode == 0b10000;
+    let is_mul = !u && opcode == 0b10011;
+    if !(is_add || is_sub || is_mul) {
+        return false;
+    }
+    if size == 3 && (!q || is_mul) {
+        return false;
+    }
+    let eb = 8u32 << size;
+    let lanes = if eb == 64 { 1usize } else { (64 / eb) as usize };
+    let mask = if eb >= 64 { u64::MAX } else { (1u64 << eb) - 1 };
+    for half in 0..2usize {
+        if half == 1 && !q {
+            let z = b.ins().iconst(types::I64, 0);
+            store_v64(b, cpu_ptr, rd, true, z);
+            continue;
+        }
+        let a = load_v64(b, cpu_ptr, rn, half == 1);
+        let c = load_v64(b, cpu_ptr, rm, half == 1);
+        let mut acc: Option<cranelift_codegen::ir::Value> = None;
+        for lane in 0..lanes {
+            let sh = (lane as u32) * eb;
+            let av = if sh == 0 {
+                a
+            } else {
+                b.ins().ushr_imm(a, sh as i64)
+            };
+            let cv = if sh == 0 {
+                c
+            } else {
+                b.ins().ushr_imm(c, sh as i64)
+            };
+            let av = if eb == 64 {
+                av
+            } else {
+                b.ins().band_imm(av, mask as i64)
+            };
+            let cv = if eb == 64 {
+                cv
+            } else {
+                b.ins().band_imm(cv, mask as i64)
+            };
+            let mut rv = if is_add {
+                b.ins().iadd(av, cv)
+            } else if is_sub {
+                b.ins().isub(av, cv)
+            } else {
+                b.ins().imul(av, cv)
+            };
+            if eb != 64 {
+                rv = b.ins().band_imm(rv, mask as i64);
+            }
+            if sh != 0 {
+                rv = b.ins().ishl_imm(rv, sh as i64);
+            }
+            acc = Some(match acc {
+                None => rv,
+                Some(prev) => b.ins().bor(prev, rv),
+            });
+        }
+        store_v64(b, cpu_ptr, rd, half == 1, acc.unwrap());
+    }
+    true
+}
+
+fn emit_neon_logical(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    u: bool,
+    size: u32,
+    q: bool,
+    rn: usize,
+    rm: usize,
+    rd: usize,
+) -> bool {
+    let op: u32 = match (u, size) {
+        (false, 0) => 0, // AND
+        (false, 1) => 1, // BIC
+        (false, 2) => 2, // ORR
+        (false, 3) => 3, // ORN
+        (true, 0) => 4,  // EOR
+        _ => return false,
+    };
+    for half in 0..2usize {
+        if half == 1 && !q {
+            let z = b.ins().iconst(types::I64, 0);
+            store_v64(b, cpu_ptr, rd, true, z);
+            continue;
+        }
+        let a = load_v64(b, cpu_ptr, rn, half == 1);
+        let c = load_v64(b, cpu_ptr, rm, half == 1);
+        let r = match op {
+            0 => b.ins().band(a, c),
+            1 => {
+                let nc = b.ins().bnot(c);
+                b.ins().band(a, nc)
+            }
+            2 => b.ins().bor(a, c),
+            3 => {
+                let nc = b.ins().bnot(c);
+                b.ins().bor(a, nc)
+            }
+            _ => b.ins().bxor(a, c),
+        };
+        store_v64(b, cpu_ptr, rd, half == 1, r);
+    }
+    true
+}
+
+fn emit_neon_dup(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    q: bool,
+    imm5: u32,
+    rn: usize,
+    rd: usize,
+) -> bool {
+    let eb = match imm5 {
+        1 => 8u32,
+        2 => 16,
+        4 => 32,
+        8 => 64,
+        _ => return false,
+    };
+    let src = load_reg(b, cpu_ptr, rn, eb == 64);
+    let elem = if eb == 64 {
+        src
+    } else {
+        b.ins().band_imm(src, ((1u64 << eb) - 1) as i64)
+    };
+    let lo = match eb {
+        8 => {
+            let m = b
+                .ins()
+                .iconst(types::I64, 0x0101_0101_0101_0101i64);
+            b.ins().imul(elem, m)
+        }
+        16 => {
+            let m = b
+                .ins()
+                .iconst(types::I64, 0x0001_0001_0001_0001i64);
+            b.ins().imul(elem, m)
+        }
+        32 => {
+            let s = b.ins().ishl_imm(elem, 32);
+            b.ins().bor(elem, s)
+        }
+        _ => elem,
+    };
+    let zero = b.ins().iconst(types::I64, 0);
+    store_v64(b, cpu_ptr, rd, false, lo);
+    store_v64(b, cpu_ptr, rd, true, if q { lo } else { zero });
+    true
+}
+
+fn decode_bitmask_imm(n: u32, imms: u32, immr: u32, is_64: bool) -> Option<u64> {
+    let combined = (n << 6) | ((!imms) & 0x3F);
+    if combined == 0 {
+        return None;
+    }
+    let len = 31 - combined.leading_zeros();
+    if len < 1 {
+        return None;
+    }
+    let width = if is_64 { 64u32 } else { 32u32 };
+    let esize = 1u32 << len;
+    if esize > width {
+        return None;
+    }
+    let levels = esize - 1;
+    let s = imms & levels;
+    let r = immr & levels;
+    let base = if s + 1 >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << (s + 1)) - 1
+    };
+    let emask = if esize >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << esize) - 1
+    };
+    let welem = base & emask;
+    let rotated = if r == 0 {
+        welem
+    } else {
+        ((welem >> r) | (welem << (esize - r))) & emask
+    };
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while shift < width {
+        val |= rotated << shift;
+        shift += esize;
+    }
+    Some(val)
+}
+
+fn emit_shift_value(
+    b: &mut FunctionBuilder,
+    val: cranelift_codegen::ir::Value,
+    shift_type: u32,
+    amount: i64,
+    is_64: bool,
+) -> cranelift_codegen::ir::Value {
+    if amount == 0 {
+        return val;
+    }
+    match shift_type {
+        0 => {
+            let sh = b.ins().iconst(types::I64, amount);
+            let r = b.ins().ishl(val, sh);
+            if is_64 {
+                r
+            } else {
+                b.ins().band_imm(r, 0xFFFF_FFFF)
+            }
+        }
+        1 => {
+            let sh = b.ins().iconst(types::I64, amount);
+            b.ins().ushr(val, sh)
+        }
+        2 => {
+            let s = if is_64 {
+                val
+            } else {
+                let v32 = b.ins().ireduce(types::I32, val);
+                b.ins().sextend(types::I64, v32)
+            };
+            let sh = b.ins().iconst(types::I64, amount);
+            let r = b.ins().sshr(s, sh);
+            if is_64 {
+                r
+            } else {
+                b.ins().band_imm(r, 0xFFFF_FFFF)
+            }
+        }
+        _ => {
+            if is_64 {
+                let sh = b.ins().iconst(types::I64, amount);
+                b.ins().rotr(val, sh)
+            } else {
+                let v32 = b.ins().ireduce(types::I32, val);
+                let sh = b.ins().iconst(types::I32, amount);
+                let r = b.ins().rotr(v32, sh);
+                b.ins().uextend(types::I64, r)
+            }
+        }
+    }
+}
+
+fn emit_bitfield(
+    b: &mut FunctionBuilder,
+    src: cranelift_codegen::ir::Value,
+    dst: cranelift_codegen::ir::Value,
+    immr: u32,
+    imms: u32,
+    opc: u32,
+    is_64: bool,
+) -> cranelift_codegen::ir::Value {
+    let width = if is_64 { 64u32 } else { 32u32 };
+    let mask_w = |w: u32| -> u64 {
+        if w >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << w) - 1
+        }
+    };
+    match opc {
+        0 => {
+            // SBFM
+            if imms >= immr {
+                let w = imms - immr + 1;
+                let shifted = b.ins().ushr_imm(src, immr as i64);
+                let masked = if w >= 64 {
+                    shifted
+                } else {
+                    b.ins().band_imm(shifted, mask_w(w) as i64)
+                };
+                if w >= 64 {
+                    masked
+                } else {
+                    let sl = b.ins().ishl_imm(masked, (64 - w) as i64);
+                    let sr = b.ins().sshr_imm(sl, (64 - w) as i64);
+                    if is_64 {
+                        sr
+                    } else {
+                        b.ins().band_imm(sr, 0xFFFF_FFFF)
+                    }
+                }
+            } else {
+                let w = imms + 1;
+                let low = b.ins().band_imm(src, mask_w(w) as i64);
+                let sext = if w >= 64 {
+                    low
+                } else {
+                    let sl = b.ins().ishl_imm(low, (64 - w) as i64);
+                    b.ins().sshr_imm(sl, (64 - w) as i64)
+                };
+                let sh = width - immr;
+                let res = b.ins().ishl_imm(sext, sh as i64);
+                if is_64 {
+                    res
+                } else {
+                    b.ins().band_imm(res, 0xFFFF_FFFF)
+                }
+            }
+        }
+        1 => {
+            // BFM
+            let dst = if is_64 {
+                dst
+            } else {
+                b.ins().band_imm(dst, 0xFFFF_FFFF)
+            };
+            let src = if is_64 {
+                src
+            } else {
+                b.ins().band_imm(src, 0xFFFF_FFFF)
+            };
+            if imms < immr {
+                let w = imms + 1;
+                let lsb = width - immr;
+                let field = b.ins().band_imm(src, mask_w(w) as i64);
+                let field_shift = b.ins().ishl_imm(field, lsb as i64);
+                let m = b.ins().iconst(types::I64, (mask_w(w) << lsb) as i64);
+                let inv_m = b.ins().bnot(m);
+                let keep = b.ins().band(inv_m, dst);
+                let res = b.ins().bor(keep, field_shift);
+                if is_64 {
+                    res
+                } else {
+                    b.ins().band_imm(res, 0xFFFF_FFFF)
+                }
+            } else {
+                let w = imms - immr + 1;
+                let shifted = b.ins().ushr_imm(src, immr as i64);
+                let field = b.ins().band_imm(shifted, mask_w(w) as i64);
+                let m = b.ins().iconst(types::I64, mask_w(w) as i64);
+                let inv_m = b.ins().bnot(m);
+                let keep = b.ins().band(inv_m, dst);
+                let res = b.ins().bor(keep, field);
+                if is_64 {
+                    res
+                } else {
+                    b.ins().band_imm(res, 0xFFFF_FFFF)
+                }
+            }
+        }
+        _ => {
+            // UBFM
+            if imms >= immr {
+                let w = imms - immr + 1;
+                let shifted = b.ins().ushr_imm(src, immr as i64);
+                if w >= 64 {
+                    shifted
+                } else {
+                    b.ins().band_imm(shifted, mask_w(w) as i64)
+                }
+            } else {
+                let w = imms + 1;
+                let low = b.ins().band_imm(src, mask_w(w) as i64);
+                let sh = width - immr;
+                let res = b.ins().ishl_imm(low, sh as i64);
+                if is_64 {
+                    res
+                } else {
+                    b.ins().band_imm(res, 0xFFFF_FFFF)
+                }
+            }
+        }
+    }
 }
 
 fn emit_ldr_str_opc(

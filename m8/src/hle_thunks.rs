@@ -13,13 +13,75 @@ use crate::memory::GuestMemory;
 use crate::native_activity::{ConfigState, LooperState, NativeActivityState};
 use crate::vulkan_hw::VulkanHostBridge;
 use std::collections::HashMap;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 struct OpenAsset {
     data: Vec<u8>,
     offset: usize,
+    buf_va: Option<u64>,
+}
+
+struct AssetDir {
+    entries: Vec<String>,
+    cursor: usize,
 }
 
 #[derive(Default)]
+struct WindowState {
+    width: u32,
+    height: u32,
+    format: i32,
+    frames_posted: u64,
+    pixel_va: u64,
+    pixel_size: usize,
+    frame_rate: f32,
+}
+
+#[derive(Clone, Debug)]
+enum FormatValue {
+    Int(i64),
+    Float(f32),
+    Str(String),
+    Buf { bytes: Vec<u8>, va: u64 },
+}
+
+#[derive(Default)]
+struct MediaFormatState {
+    values: Vec<(String, FormatValue)>,
+}
+
+struct MediaCodecState {
+    mime: String,
+    format: Option<u64>,
+    started: bool,
+    input_va: Vec<u64>,
+    output_va: Vec<u64>,
+    eos_pending: bool,
+    eos_delivered: bool,
+    input_dequeued: u64,
+}
+
+impl MediaCodecState {
+    fn new(mime: String) -> Self {
+        Self {
+            mime,
+            format: None,
+            started: false,
+            input_va: Vec::new(),
+            output_va: Vec::new(),
+            eos_pending: false,
+            eos_delivered: false,
+            input_dequeued: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct MediaExtractorState {
+    track: i64,
+    selected: Option<u64>,
+}
+
 pub struct HleRegistry {
     pub android_logs: Vec<(i32, String, String)>,
     pub call_count: u64,
@@ -35,6 +97,8 @@ pub struct HleRegistry {
     pub activity: NativeActivityState,
     pub pending_join: Option<(u64, u64)>,
     pub global_exports: HashMap<String, u64>,
+    pub abort_message: String,
+    pub min_log_priority: i32,
     dl_handles: HashMap<u64, String>,
     next_dl_handle: u64,
     vk: Option<VulkanHostBridge>,
@@ -42,6 +106,31 @@ pub struct HleRegistry {
     gl_string_cache: HashMap<u32, u64>,
     open_assets: HashMap<u64, OpenAsset>,
     next_asset_handle: u64,
+    asset_dirs: HashMap<u64, AssetDir>,
+    next_asset_dir_handle: u64,
+    cached_strings: HashMap<String, u64>,
+    errno: i32,
+    errno_va: u64,
+    clock_origin: Instant,
+    tm_buf_va: u64,
+    locale: String,
+    localeconv_va: u64,
+    window: WindowState,
+    egl_display: u64,
+    egl_context: u64,
+    egl_surface: u64,
+    media_formats: HashMap<u64, MediaFormatState>,
+    next_media_format: u64,
+    media_codecs: HashMap<u64, MediaCodecState>,
+    next_media_codec: u64,
+    media_extractors: HashMap<u64, MediaExtractorState>,
+    next_media_extractor: u64,
+}
+
+impl Default for HleRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HleRegistry {
@@ -61,6 +150,8 @@ impl HleRegistry {
             activity: NativeActivityState::new(),
             pending_join: None,
             global_exports: HashMap::new(),
+            abort_message: String::new(),
+            min_log_priority: 2,
             dl_handles: HashMap::new(),
             next_dl_handle: 2,
             vk: None,
@@ -68,7 +159,145 @@ impl HleRegistry {
             gl_string_cache: HashMap::new(),
             open_assets: HashMap::new(),
             next_asset_handle: 1,
+            asset_dirs: HashMap::new(),
+            next_asset_dir_handle: 1,
+            cached_strings: HashMap::new(),
+            errno: 0,
+            errno_va: 0,
+            clock_origin: Instant::now(),
+            tm_buf_va: 0,
+            locale: "C".to_string(),
+            localeconv_va: 0,
+            window: WindowState::default(),
+            egl_display: 0,
+            egl_context: 0,
+            egl_surface: 0,
+            media_formats: HashMap::new(),
+            next_media_format: 1,
+            media_codecs: HashMap::new(),
+            next_media_codec: 1,
+            media_extractors: HashMap::new(),
+            next_media_extractor: 1,
         }
+    }
+
+    fn set_errno(&mut self, mem: &mut GuestMemory, val: i32) {
+        self.errno = val;
+        if self.errno_va == 0 {
+            self.errno_va = mem.malloc_simple(8);
+        }
+        if self.errno_va != 0 {
+            let _ = mem.write_u32(self.errno_va, val as u32);
+        }
+    }
+
+    fn errno_ptr(&mut self, mem: &mut GuestMemory) -> u64 {
+        if self.errno_va == 0 {
+            self.errno_va = mem.malloc_simple(8);
+        }
+        if self.errno_va != 0 {
+            let _ = mem.write_u32(self.errno_va, self.errno as u32);
+        }
+        self.errno_va
+    }
+
+    pub fn current_errno(&self) -> i32 {
+        self.errno
+    }
+
+    pub fn window_frames_posted(&self) -> u64 {
+        self.window.frames_posted
+    }
+
+    fn guest_string(&mut self, mem: &mut GuestMemory, s: &str) -> u64 {
+        if let Some(&va) = self.cached_strings.get(s) {
+            return va;
+        }
+        let va = mem.malloc_simple((s.len() + 1) as u64);
+        if va != 0 {
+            let _ = mem.write_cstr(va, s);
+            self.cached_strings.insert(s.to_string(), va);
+        }
+        va
+    }
+
+    fn alloc_string(&self, mem: &mut GuestMemory, s: &str) -> u64 {
+        let va = mem.malloc_simple((s.len() + 1) as u64);
+        if va != 0 {
+            let _ = mem.write_cstr(va, s);
+        }
+        va
+    }
+
+    fn unix_now() -> (u64, u32) {
+        let d = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        (d.as_secs(), d.subsec_nanos())
+    }
+
+    fn monotonic_now(&self) -> (u64, u32) {
+        let d = self.clock_origin.elapsed();
+        (d.as_secs() + 60, d.subsec_nanos())
+    }
+
+    fn write_timespec(&self, mem: &mut GuestMemory, va: u64, secs: u64, nsecs: u32) {
+        if va == 0 {
+            return;
+        }
+        let _ = mem.write_u64(va, secs);
+        let _ = mem.write_u64(va + 8, nsecs as u64);
+    }
+
+    fn window_dims(&self, angle: Option<&AngleGles>, gpu: Option<&HardwareGpu>) -> (u32, u32) {
+        if self.window.width > 0 && self.window.height > 0 {
+            (self.window.width, self.window.height)
+        } else if let Some(a) = angle {
+            (a.width, a.height)
+        } else if let Some(g) = gpu {
+            (g.width, g.height)
+        } else {
+            (1280, 720)
+        }
+    }
+
+    fn new_format(&mut self) -> u64 {
+        let h = self.next_media_format;
+        self.next_media_format += 1;
+        self.media_formats.insert(h, MediaFormatState::default());
+        h
+    }
+
+    fn format_set(&mut self, fmt: u64, key: &str, val: FormatValue) {
+        if let Some(f) = self.media_formats.get_mut(&fmt) {
+            if let Some(slot) = f.values.iter_mut().find(|(k, _)| k == key) {
+                slot.1 = val;
+            } else {
+                f.values.push((key.to_string(), val));
+            }
+        }
+    }
+
+    fn format_get(&self, fmt: u64, key: &str) -> Option<FormatValue> {
+        self.media_formats
+            .get(&fmt)
+            .and_then(|f| f.values.iter().find(|(k, _)| k == key))
+            .map(|(_, v)| v.clone())
+    }
+
+    fn codec_output_format(&mut self, codec: u64) -> u64 {
+        let existing = self.media_codecs.get(&codec).and_then(|c| c.format);
+        if let Some(f) = existing {
+            return f;
+        }
+        if self.media_codecs.contains_key(&codec) {
+            let f = self.new_format();
+            if let Some(c) = self.media_codecs.get_mut(&codec) {
+                c.format = Some(f);
+            }
+            return f;
+        }
+        0
     }
 
     fn ensure_vk(&mut self) -> Option<&mut VulkanHostBridge> {
@@ -119,13 +348,87 @@ impl HleRegistry {
         }
         let ret: u64 = match symbol {
             // liblog.so
-            "__android_log_write" | "__android_log_print" => {
+            "__android_log_write" => {
                 let prio = cpu.x[0] as i32;
                 let tag = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
                 let msg = mem.read_cstr(cpu.x[2], 512).unwrap_or_default();
                 self.android_logs.push((prio, tag, msg));
                 0
             }
+            "__android_log_print" => {
+                let prio = cpu.x[0] as i32;
+                let tag = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                let fmt = mem.read_cstr(cpu.x[2], 1024).unwrap_or_default();
+                let mut args = RegArgs::new(cpu, 3);
+                let msg = format_log(&fmt, &mut args, mem);
+                self.android_logs.push((prio, tag, msg));
+                0
+            }
+            "__android_log_vprint" => {
+                let prio = cpu.x[0] as i32;
+                let tag = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                let fmt = mem.read_cstr(cpu.x[2], 1024).unwrap_or_default();
+                let mut args = VaArgs::new(mem, cpu.x[3]);
+                let msg = format_log(&fmt, &mut args, mem);
+                self.android_logs.push((prio, tag, msg));
+                0
+            }
+            "__android_log_buf_write" => {
+                let prio = cpu.x[1] as i32;
+                let tag = mem.read_cstr(cpu.x[2], 128).unwrap_or_default();
+                let msg = mem.read_cstr(cpu.x[3], 512).unwrap_or_default();
+                self.android_logs.push((prio, tag, msg));
+                0
+            }
+            "__android_log_buf_print" => {
+                let prio = cpu.x[1] as i32;
+                let tag = mem.read_cstr(cpu.x[2], 128).unwrap_or_default();
+                let fmt = mem.read_cstr(cpu.x[3], 1024).unwrap_or_default();
+                let mut args = RegArgs::new(cpu, 4);
+                let msg = format_log(&fmt, &mut args, mem);
+                self.android_logs.push((prio, tag, msg));
+                0
+            }
+            "__android_log_assert" => {
+                let tag = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                let fmt = mem.read_cstr(cpu.x[2], 1024).unwrap_or_default();
+                let mut args = RegArgs::new(cpu, 3);
+                let msg = format_log(&fmt, &mut args, mem);
+                self.abort_message = msg.clone();
+                self.android_logs.push((7, tag, msg));
+                0
+            }
+            "android_set_abort_message" => {
+                self.abort_message = mem.read_cstr(cpu.x[0], 512).unwrap_or_default();
+                0
+            }
+            "__android_log_is_loggable" => {
+                let prio = cpu.x[0] as i32;
+                let default_prio = cpu.x[2] as i32;
+                let threshold = if default_prio < 0 {
+                    self.min_log_priority
+                } else {
+                    default_prio
+                };
+                (prio >= threshold) as u64
+            }
+            "__android_log_is_loggable_len" => {
+                let prio = cpu.x[0] as i32;
+                let default_prio = cpu.x[3] as i32;
+                let threshold = if default_prio < 0 {
+                    self.min_log_priority
+                } else {
+                    default_prio
+                };
+                (prio >= threshold) as u64
+            }
+            "__android_log_set_minimum_priority" => {
+                let old = self.min_log_priority;
+                self.min_log_priority = cpu.x[0] as i32;
+                old as i64 as u64
+            }
+            "__android_log_get_minimum_priority" => self.min_log_priority as i64 as u64,
+            "__android_log_close" => 0,
 
             // libc.so
             "malloc" => mem.malloc_simple(cpu.x[0]),
@@ -260,6 +563,141 @@ impl HleRegistry {
             }
             "dlclose" | "dlerror" => 0,
 
+            // bionic errno + networking libc thunks (offline/sane failure mapping)
+            "__errno" | "__errno_location" => self.errno_ptr(mem),
+            "strerror" => {
+                let text = errno_text(cpu.x[0] as i32);
+                self.guest_string(mem, text)
+            }
+            "strerror_r" => {
+                let buf = cpu.x[1];
+                let len = cpu.x[2] as usize;
+                let text = errno_text(cpu.x[0] as i32);
+                if buf != 0 && len > 0 {
+                    let bytes = text.as_bytes();
+                    let n = bytes.len().min(len - 1);
+                    let _ = mem.write_bytes(buf, &bytes[..n]);
+                    let _ = mem.write_u8(buf + n as u64, 0);
+                }
+                0
+            }
+            "htons" | "ntohs" => (cpu.x[0] as u16).swap_bytes() as u64,
+            "htonl" | "ntohl" => (cpu.x[0] as u32).swap_bytes() as u64,
+            "inet_addr" => {
+                let s = mem.read_cstr(cpu.x[0], 64).unwrap_or_default();
+                match parse_ipv4(&s) {
+                    Some(ip) => u32::from_be_bytes(ip) as u64,
+                    None => 0xFFFF_FFFF,
+                }
+            }
+            "inet_pton" => {
+                let af = cpu.x[0] as i32;
+                if af != 2 {
+                    self.set_errno(mem, 97);
+                    (-1i64) as u64
+                } else {
+                    let s = mem.read_cstr(cpu.x[1], 64).unwrap_or_default();
+                    match parse_ipv4(&s) {
+                        Some(ip) => {
+                            if cpu.x[2] != 0 {
+                                let _ = mem.write_bytes(cpu.x[2], &ip);
+                            }
+                            1
+                        }
+                        None => 0,
+                    }
+                }
+            }
+            "inet_ntop" => {
+                let af = cpu.x[0] as i32;
+                let dst = cpu.x[2];
+                let size = cpu.x[3] as usize;
+                if af != 2 {
+                    self.set_errno(mem, 97);
+                    0
+                } else {
+                    let mut ip = [0u8; 4];
+                    if cpu.x[1] == 0 || mem.read_bytes(cpu.x[1], &mut ip).is_err() {
+                        self.set_errno(mem, 14);
+                        0
+                    } else {
+                        let text = format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+                        if text.len() + 1 > size {
+                            self.set_errno(mem, 28);
+                            0
+                        } else {
+                            let _ = mem.write_cstr(dst, &text);
+                            dst
+                        }
+                    }
+                }
+            }
+            "socket" => {
+                let domain = cpu.x[0] as i32;
+                let err = if domain == 2 { 38 } else { 97 };
+                self.set_errno(mem, err);
+                (-1i64) as u64
+            }
+            "connect" | "bind" | "listen" | "accept" | "accept4" | "send" | "recv"
+            | "sendto" | "recvfrom" | "getsockname" | "getpeername" | "setsockopt"
+            | "getsockopt" | "shutdown" => {
+                self.set_errno(mem, 9);
+                (-1i64) as u64
+            }
+            "close" => 0,
+            "poll" | "select" => 0,
+            "getaddrinfo" => {
+                let res = cpu.x[3];
+                if res != 0 {
+                    let _ = mem.write_u64(res, 0);
+                }
+                self.set_errno(mem, 101);
+                (-2i64) as u64
+            }
+            "freeaddrinfo" => 0,
+            "gai_strerror" => {
+                let code = cpu.x[0] as i32;
+                let text = match code {
+                    -2 => "Name or service not known",
+                    -3 => "Temporary failure in name resolution",
+                    -4 => "Non-recoverable failure in name resolution",
+                    -11 => "System error",
+                    _ => "Unknown error",
+                };
+                self.guest_string(mem, text)
+            }
+            "gethostbyname" | "gethostbyname2" => {
+                self.set_errno(mem, 2);
+                0
+            }
+            "gethostbyname_r" | "gethostbyname2_r" => {
+                let result_ptr = cpu.x[4];
+                let herr_ptr = cpu.x[5];
+                if result_ptr != 0 {
+                    let _ = mem.write_u64(result_ptr, 0);
+                }
+                if herr_ptr != 0 {
+                    let _ = mem.write_u32(herr_ptr, 1);
+                }
+                1
+            }
+            "getifaddrs" => {
+                if cpu.x[0] != 0 {
+                    let _ = mem.write_u64(cpu.x[0], 0);
+                }
+                self.set_errno(mem, 38);
+                (-1i64) as u64
+            }
+            "freeifaddrs" => 0,
+            "if_nametoindex" => {
+                self.set_errno(mem, 19);
+                0
+            }
+            "if_indextoname" => {
+                self.set_errno(mem, 6);
+                0
+            }
+
             // libm.so (FP32 AAPCS64)
             "sinf" => {
                 let r = f32::from_bits(cpu.v[0] as u32).sin();
@@ -304,8 +742,291 @@ impl HleRegistry {
 
             "pthread_self" => 1,
 
+            // clock / time / locale (libc)
+            "clock_gettime" => {
+                let clk = cpu.x[0] as i32;
+                if !(0..=11).contains(&clk) {
+                    self.set_errno(mem, 22);
+                    (-1i64) as u64
+                } else {
+                    let (secs, nsecs) = match clk {
+                        0 | 5 | 8 => Self::unix_now(),
+                        6 => {
+                            let (s, n) = Self::unix_now();
+                            (s, n / 1_000_000 * 1_000_000)
+                        }
+                        _ => self.monotonic_now(),
+                    };
+                    self.write_timespec(mem, cpu.x[1], secs, nsecs);
+                    0
+                }
+            }
+            "clock_getres" => {
+                let clk = cpu.x[0] as i32;
+                let res = cpu.x[1];
+                if !(0..=11).contains(&clk) {
+                    self.set_errno(mem, 22);
+                    (-1i64) as u64
+                } else {
+                    self.write_timespec(mem, res, 0, 1);
+                    0
+                }
+            }
+            "clock_nanosleep" | "nanosleep" | "usleep" => 0,
+            "gettimeofday" => {
+                let tv = cpu.x[0];
+                let tz = cpu.x[1];
+                let (secs, nsecs) = Self::unix_now();
+                if tv != 0 {
+                    let _ = mem.write_u64(tv, secs);
+                    let _ = mem.write_u64(tv + 8, (nsecs / 1000) as u64);
+                }
+                if tz != 0 {
+                    let _ = mem.write_bytes(tz, &[0u8; 8]);
+                }
+                0
+            }
+            "time" => {
+                let (secs, _) = Self::unix_now();
+                if cpu.x[0] != 0 {
+                    let _ = mem.write_u64(cpu.x[0], secs);
+                }
+                secs
+            }
+            "clock" => self.clock_origin.elapsed().as_micros() as u64,
+            "difftime" => {
+                let d = (cpu.x[0] as i64 - cpu.x[1] as i64) as f64;
+                cpu.v[0] = d.to_bits() as u128;
+                d.to_bits()
+            }
+            "localtime" | "gmtime" => {
+                let secs = mem.read_u64(cpu.x[0]).unwrap_or(0) as i64;
+                let (f, _) = tm_fields_from_unix(secs);
+                let zone = self.guest_string(mem, "UTC");
+                if self.tm_buf_va == 0 {
+                    self.tm_buf_va = mem.malloc_simple(64);
+                }
+                write_tm(mem, self.tm_buf_va, &f, 0, zone);
+                self.tm_buf_va
+            }
+            "localtime_r" | "gmtime_r" => {
+                let dst = cpu.x[1];
+                if cpu.x[0] == 0 || dst == 0 {
+                    0
+                } else {
+                    let secs = mem.read_u64(cpu.x[0]).unwrap_or(0) as i64;
+                    let (f, _) = tm_fields_from_unix(secs);
+                    let zone = self.guest_string(mem, "UTC");
+                    write_tm(mem, dst, &f, 0, zone);
+                    dst
+                }
+            }
+            "mktime" | "timegm" => {
+                let tm_va = cpu.x[0];
+                match read_tm(mem, tm_va) {
+                    Some((f, _)) => {
+                        let epoch = unix_from_tm(&f);
+                        let (mut nf, _) = tm_fields_from_unix(epoch);
+                        nf[8] = f[8];
+                        let zone = self.guest_string(mem, "UTC");
+                        write_tm(mem, tm_va, &nf, 0, zone);
+                        epoch as u64
+                    }
+                    None => (-1i64) as u64,
+                }
+            }
+            "strftime" => {
+                let dst = cpu.x[0];
+                let max = cpu.x[1] as usize;
+                let fmt = mem.read_cstr(cpu.x[2], 512).unwrap_or_default();
+                let (f, _) = read_tm(mem, cpu.x[3]).unwrap_or(([0i32; 9], 0));
+                let epoch = unix_from_tm(&f);
+                let text = strftime_format(&fmt, &f, epoch);
+                let bytes = text.as_bytes();
+                if max == 0 || bytes.len() + 1 > max {
+                    0
+                } else {
+                    let _ = mem.write_bytes(dst, bytes);
+                    let _ = mem.write_u8(dst + bytes.len() as u64, 0);
+                    bytes.len() as u64
+                }
+            }
+            "setlocale" => {
+                if cpu.x[1] == 0 {
+                    let cur = self.locale.clone();
+                    self.guest_string(mem, &cur)
+                } else {
+                    let name = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                    let chosen = if name.is_empty() {
+                        "C".to_string()
+                    } else {
+                        name
+                    };
+                    self.locale = chosen.clone();
+                    self.guest_string(mem, &chosen)
+                }
+            }
+            "localeconv" => {
+                if self.localeconv_va == 0 {
+                    let va = mem.malloc_simple(128);
+                    let _ = mem.write_bytes(va, &[0u8; 128]);
+                    let dot = self.guest_string(mem, ".");
+                    let empty = self.guest_string(mem, "");
+                    let _ = mem.write_u64(va, dot);
+                    let _ = mem.write_u64(va + 8, empty);
+                    let _ = mem.write_u64(va + 16, empty);
+                    for off in (24..96).step_by(8) {
+                        let _ = mem.write_u64(va + off, empty);
+                    }
+                    let _ = mem.write_bytes(va + 104, &[127u8; 10]);
+                    self.localeconv_va = va;
+                }
+                self.localeconv_va
+            }
+            "nl_langinfo" => {
+                let item = cpu.x[0] as u32;
+                let text = match item {
+                    14 => "UTF-8",
+                    0 => "POSIX",
+                    1 => "ASCII",
+                    _ => "",
+                };
+                self.guest_string(mem, text)
+            }
+            "tzset" => 0,
+
             // libEGL.so
-            "eglInitialize" => 1,
+            "eglGetDisplay" | "eglGetPlatformDisplay" | "eglGetPlatformDisplayEXT" => {
+                if self.egl_display == 0 {
+                    self.egl_display = 0xE6D0;
+                }
+                self.egl_display
+            }
+            "eglInitialize" => {
+                let maj = cpu.x[1];
+                let min = cpu.x[2];
+                if maj != 0 {
+                    let _ = mem.write_u32(maj, 1);
+                }
+                if min != 0 {
+                    let _ = mem.write_u32(min, 5);
+                }
+                if self.egl_display == 0 {
+                    self.egl_display = 0xE6D0;
+                }
+                1
+            }
+            "eglTerminate" | "eglSwapInterval" | "eglWaitClient" | "eglWaitGL"
+            | "eglReleaseThread" | "eglSurfaceAttrib" => 1,
+            "eglGetError" => 0x3000,
+            "eglBindAPI" => 1,
+            "eglQueryString" => {
+                let name = cpu.x[1] as u32;
+                let s = match name {
+                    0x3053 => "MiniDeX",
+                    0x3054 => "1.5 MiniDeX",
+                    0x3055 => {
+                        "EGL_KHR_image_base EGL_KHR_fence_sync EGL_ANDROID_presentation_time EGL_KHR_surfaceless_context"
+                    }
+                    0x308D => "OpenGL_ES",
+                    _ => "",
+                };
+                if s.is_empty() {
+                    0
+                } else {
+                    self.guest_string(mem, s)
+                }
+            }
+            "eglChooseConfig" | "eglGetConfigs" => {
+                let configs_ptr = cpu.x[2];
+                let config_size = cpu.x[3] as usize;
+                let num_config_ptr = cpu.x[4];
+                if num_config_ptr != 0 {
+                    let _ = mem.write_u32(num_config_ptr, 1);
+                }
+                if configs_ptr != 0 && config_size >= 1 {
+                    let _ = mem.write_u64(configs_ptr, 0xE601);
+                }
+                1
+            }
+            "eglGetConfigAttrib" => {
+                let attr = cpu.x[2] as u32;
+                let value_ptr = cpu.x[3];
+                let value: u32 = match attr {
+                    0x3020 => 24,
+                    0x3021 => 8,
+                    0x3022 => 8,
+                    0x3023 => 8,
+                    0x3024 => 8,
+                    0x3025 => 24,
+                    0x3026 => 8,
+                    0x3028 => 1,
+                    0x3031 => 0,
+                    0x3032 => 0,
+                    0x3033 => 0x000C,
+                    0x3040 => 0x0044,
+                    0x3041 => 0x000F,
+                    _ => 0,
+                };
+                if value_ptr != 0 {
+                    let _ = mem.write_u32(value_ptr, value);
+                }
+                1
+            }
+            "eglCreateContext" => {
+                self.egl_context = 0xE6C1;
+                self.egl_context
+            }
+            "eglDestroyContext" => {
+                if self.egl_context == cpu.x[1] {
+                    self.egl_context = 0;
+                }
+                1
+            }
+            "eglCreateWindowSurface" | "eglCreatePbufferSurface" => {
+                self.egl_surface = 0xE650;
+                self.egl_surface
+            }
+            "eglDestroySurface" => {
+                if self.egl_surface == cpu.x[1] {
+                    self.egl_surface = 0;
+                }
+                1
+            }
+            "eglMakeCurrent" => {
+                self.egl_context = cpu.x[3];
+                self.egl_surface = cpu.x[1];
+                if self.egl_display == 0 {
+                    self.egl_display = cpu.x[0];
+                }
+                1
+            }
+            "eglGetCurrentContext" => self.egl_context,
+            "eglGetCurrentSurface" => self.egl_surface,
+            "eglGetCurrentDisplay" => self.egl_display,
+            "eglQuerySurface" => {
+                let attr = cpu.x[2] as u32;
+                let value_ptr = cpu.x[3];
+                let (w, h) = self.window_dims(angle.as_deref(), gpu.as_deref());
+                let value: u32 = match attr {
+                    0x3057 => w,
+                    0x3056 => h,
+                    0x3028 => 1,
+                    _ => 0,
+                };
+                if value_ptr != 0 {
+                    let _ = mem.write_u32(value_ptr, value);
+                }
+                1
+            }
+            "eglGetProcAddress" => {
+                let name = mem.read_cstr(cpu.x[0], 256).unwrap_or_default();
+                if name.starts_with("gl") || name.starts_with("egl") || name.starts_with("__egl") {
+                    mem.allocate_hle_slot(&name).unwrap_or(0)
+                } else {
+                    0
+                }
+            }
             "eglSwapBuffers" => {
                 if let Some(a) = angle {
                     a.egl_swap_buffers();
@@ -789,7 +1510,7 @@ impl HleRegistry {
             "pthread_cond_broadcast" => self.pthread.cond_broadcast(cpu.x[0]) as u64,
             "pthread_cond_wait" => self.pthread.cond_wait(cpu.x[0], cpu.x[1]) as u64,
             "pthread_cond_destroy" => self.pthread.cond_destroy(cpu.x[0]) as u64,
-            "sched_yield" | "usleep" | "nanosleep" => 0,
+            "sched_yield" => 0,
 
             // AAudio / OpenSL ES HLE
             "AAudio_createStreamBuilder" => {
@@ -835,6 +1556,105 @@ impl HleRegistry {
                 }
                 0 // SL_RESULT_SUCCESS
             }
+
+            // AAudio extended stream/builder surface
+            "AAudioStreamBuilder_setDeviceId"
+            | "AAudioStreamBuilder_setSampleRate"
+            | "AAudioStreamBuilder_setChannelCount"
+            | "AAudioStreamBuilder_setFormat"
+            | "AAudioStreamBuilder_setBufferCapacityInFrames"
+            | "AAudioStreamBuilder_setBufferSizeInFrames"
+            | "AAudioStreamBuilder_setFramesPerDataCallback"
+            | "AAudioStreamBuilder_setDataCallback"
+            | "AAudioStreamBuilder_setErrorCallback"
+            | "AAudioStreamBuilder_setDirection"
+            | "AAudioStreamBuilder_setSharingMode"
+            | "AAudioStreamBuilder_setPerformanceMode"
+            | "AAudioStreamBuilder_setUsage"
+            | "AAudioStreamBuilder_setContentType"
+            | "AAudioStreamBuilder_setSessionId"
+            | "AAudioStreamBuilder_setPackageName"
+            | "AAudioStreamBuilder_setAttributionTag"
+            | "AAudioStreamBuilder_setPrivacySensitive"
+            | "AAudioStreamBuilder_setChannelConversionAllowed"
+            | "AAudioStreamBuilder_setFormatConversionAllowed"
+            | "AAudioStreamBuilder_setSampleRateConversionQuality"
+            | "AAudioStreamBuilder_setSpatializationBehavior"
+            | "AAudioStreamBuilder_setIsContentSpatialized"
+            | "AAudioStreamBuilder_delete" => 0,
+            "AAudioStream_read" => {
+                let id = cpu.x[0];
+                let buf = cpu.x[1];
+                let frames = cpu.x[2] as usize;
+                match self.audio.streams.get(&id) {
+                    Some(s) => {
+                        let byte_len = frames
+                            .saturating_mul(s.channels as usize)
+                            .saturating_mul(2)
+                            .min(16 * 1024 * 1024);
+                        if buf != 0 && byte_len > 0 {
+                            let _ = mem.write_bytes(buf, &vec![0u8; byte_len]);
+                        }
+                        frames as u64
+                    }
+                    None => (-899i64) as u64,
+                }
+            }
+            "AAudioStream_requestPause" | "AAudioStream_requestFlush" => {
+                if self.audio.streams.contains_key(&cpu.x[0]) {
+                    0
+                } else {
+                    (-899i64) as u64
+                }
+            }
+            "AAudioStream_requestStop" => match self.audio.streams.get_mut(&cpu.x[0]) {
+                Some(s) => {
+                    s.started = false;
+                    0
+                }
+                None => (-899i64) as u64,
+            },
+            "AAudioStream_waitForStateChange" => {
+                let id = cpu.x[0];
+                let next_ptr = cpu.x[2];
+                match self.audio.streams.get(&id) {
+                    Some(s) => {
+                        if next_ptr != 0 {
+                            let _ = mem.write_u32(next_ptr, if s.started { 3 } else { 1 });
+                        }
+                        0
+                    }
+                    None => (-899i64) as u64,
+                }
+            }
+            "AAudioStream_getState" => match self.audio.streams.get(&cpu.x[0]) {
+                Some(s) => {
+                    if s.started {
+                        3
+                    } else {
+                        1
+                    }
+                }
+                None => 0,
+            },
+            "AAudioStream_getFramesWritten" => match self.audio.streams.get(&cpu.x[0]) {
+                Some(s) => s.frames_written,
+                None => 0,
+            },
+            "AAudioStream_getFramesRead" => 0,
+            "AAudioStream_getSampleRate" => match self.audio.streams.get(&cpu.x[0]) {
+                Some(s) => s.sample_rate as u64,
+                None => 0,
+            },
+            "AAudioStream_getChannelCount" => match self.audio.streams.get(&cpu.x[0]) {
+                Some(s) => s.channels as u64,
+                None => 0,
+            },
+            "AAudioStream_getFormat" => 1,
+            "AAudioStream_getBufferSizeInFrames" | "AAudioStream_getBufferCapacityInFrames" => 1024,
+            "AAudioStream_getXRunCount" => 0,
+            "AAudioStream_isMMapUsed" => 0,
+            "AAudioStream_getPerformanceMode" => 12,
 
             // AInputQueue / AMotionEvent / AKeyEvent HLE
             "AInputQueue_getEvent" => {
@@ -1350,14 +2170,74 @@ impl HleRegistry {
                 self.activity.finish();
                 0
             }
-            "ANativeWindow_getWidth" => angle
-                .map(|a| a.width as u64)
-                .or_else(|| gpu.map(|g| g.width as u64))
-                .unwrap_or(1280),
-            "ANativeWindow_getHeight" => angle
-                .map(|a| a.height as u64)
-                .or_else(|| gpu.map(|g| g.height as u64))
-                .unwrap_or(720),
+            "ANativeWindow_fromSurface" | "ANativeWindow_fromSurfaceTexture" => 0x4E57_0001,
+            "ANativeWindow_acquire" | "ANativeWindow_release" => 0,
+            "ANativeWindow_toSurface" => 0,
+            "ANativeWindow_getWidth" => {
+                let (w, _) = self.window_dims(angle.as_deref(), gpu.as_deref());
+                w as u64
+            }
+            "ANativeWindow_getHeight" => {
+                let (_, h) = self.window_dims(angle.as_deref(), gpu.as_deref());
+                h as u64
+            }
+            "ANativeWindow_getFormat" => {
+                if self.window.format != 0 {
+                    self.window.format as u64
+                } else {
+                    1
+                }
+            }
+            "ANativeWindow_setBuffersGeometry" => {
+                let w = cpu.x[1] as i32;
+                let h = cpu.x[2] as i32;
+                let fmt = cpu.x[3] as i32;
+                if w > 0 {
+                    self.window.width = w as u32;
+                }
+                if h > 0 {
+                    self.window.height = h as u32;
+                }
+                if fmt != 0 {
+                    self.window.format = fmt;
+                }
+                0
+            }
+            "ANativeWindow_lock" => {
+                let out_ptr = cpu.x[1];
+                if out_ptr == 0 {
+                    (-1i64) as u64
+                } else {
+                    let (w, h) = self.window_dims(angle.as_deref(), gpu.as_deref());
+                    let need = (w as usize)
+                        .saturating_mul(h as usize)
+                        .saturating_mul(4);
+                    if self.window.pixel_size != need || self.window.pixel_va == 0 {
+                        self.window.pixel_va = mem.malloc_simple(need.max(1) as u64);
+                        self.window.pixel_size = need;
+                    }
+                    let mut buf = [0u8; 72];
+                    buf[0..4].copy_from_slice(&(w as i32).to_le_bytes());
+                    buf[4..8].copy_from_slice(&(h as i32).to_le_bytes());
+                    buf[8..12].copy_from_slice(&(w as i32).to_le_bytes());
+                    buf[12..16].copy_from_slice(&(self.window.format.max(1)).to_le_bytes());
+                    buf[16..24].copy_from_slice(&self.window.pixel_va.to_le_bytes());
+                    let _ = mem.write_bytes(out_ptr, &buf);
+                    0
+                }
+            }
+            "ANativeWindow_unlockAndPost" => {
+                self.window.frames_posted += 1;
+                0
+            }
+            "ANativeWindow_setBuffersTransform"
+            | "ANativeWindow_setBuffersDataSpace"
+            | "ANativeWindow_setFrameRateWithChangeStrategy" => 0,
+            "ANativeWindow_setFrameRate" => {
+                self.window.frame_rate = f32::from_bits(cpu.v[0] as u32);
+                0
+            }
+            "AAssetManager_fromJava" => 0xAA01,
             "AAssetManager_open" => {
                 let path = mem.read_cstr(cpu.x[1], 512).unwrap_or_default();
                 let key = path.trim_start_matches('/').replace('\\', "/");
@@ -1369,17 +2249,70 @@ impl HleRegistry {
                         OpenAsset {
                             data: bytes.clone(),
                             offset: 0,
+                            buf_va: None,
                         },
                     );
                     handle
                 } else {
+                    self.set_errno(mem, 2);
                     0
                 }
             }
-            "AAsset_getLength" => self
+            "AAssetManager_openDir" => {
+                let dir_raw = mem.read_cstr(cpu.x[1], 512).unwrap_or_default();
+                let prefix = dir_raw.trim_matches('/').to_string();
+                let mut entries: Vec<String> = self
+                    .assets
+                    .keys()
+                    .filter_map(|k| {
+                        let norm = k.trim_start_matches('/');
+                        if prefix.is_empty() {
+                            Some(norm.to_string())
+                        } else {
+                            let head = format!("{prefix}/");
+                            norm.strip_prefix(head.as_str()).map(|rest| rest.to_string())
+                        }
+                    })
+                    .collect();
+                entries.sort();
+                let handle = self.next_asset_dir_handle;
+                self.next_asset_dir_handle += 1;
+                self.asset_dirs.insert(handle, AssetDir { entries, cursor: 0 });
+                handle
+            }
+            "AAssetDir_getNextFileName" => {
+                let handle = cpu.x[0];
+                let next = self.asset_dirs.get_mut(&handle).and_then(|d| {
+                    let e = d.entries.get(d.cursor).cloned();
+                    if e.is_some() {
+                        d.cursor += 1;
+                    }
+                    e
+                });
+                match next {
+                    Some(name) => self.alloc_string(mem, &name),
+                    None => 0,
+                }
+            }
+            "AAssetDir_rewind" => {
+                if let Some(d) = self.asset_dirs.get_mut(&cpu.x[0]) {
+                    d.cursor = 0;
+                }
+                0
+            }
+            "AAssetDir_close" => {
+                self.asset_dirs.remove(&cpu.x[0]);
+                0
+            }
+            "AAsset_getLength" | "AAsset_getLength64" => self
                 .open_assets
                 .get(&cpu.x[0])
                 .map(|a| a.data.len() as u64)
+                .unwrap_or(0),
+            "AAsset_getRemainingLength" | "AAsset_getRemainingLength64" => self
+                .open_assets
+                .get(&cpu.x[0])
+                .map(|a| a.data.len().saturating_sub(a.offset) as u64)
                 .unwrap_or(0),
             "AAsset_read" => {
                 let handle = cpu.x[0];
@@ -1398,9 +2331,421 @@ impl HleRegistry {
                     (-1i64) as u64
                 }
             }
+            "AAsset_seek" | "AAsset_seek64" => {
+                let handle = cpu.x[0];
+                let offset = cpu.x[1] as i64;
+                let whence = cpu.x[2] as i32;
+                if let Some(asset) = self.open_assets.get_mut(&handle) {
+                    let len = asset.data.len() as i64;
+                    let base = match whence {
+                        1 => asset.offset as i64,
+                        2 => len,
+                        _ => 0,
+                    };
+                    let target = base.saturating_add(offset);
+                    if target < 0 || target > len {
+                        (-1i64) as u64
+                    } else {
+                        asset.offset = target as usize;
+                        target as u64
+                    }
+                } else {
+                    (-1i64) as u64
+                }
+            }
+            "AAsset_getBuffer" => {
+                let handle = cpu.x[0];
+                let needs_copy = match self.open_assets.get(&handle) {
+                    Some(a) => {
+                        if a.buf_va.is_some() {
+                            None
+                        } else {
+                            Some(a.data.clone())
+                        }
+                    }
+                    None => None,
+                };
+                if let Some(bytes) = needs_copy {
+                    let va = mem.malloc_simple(bytes.len().max(1) as u64);
+                    if va != 0 {
+                        let _ = mem.write_bytes(va, &bytes);
+                        if let Some(a) = self.open_assets.get_mut(&handle) {
+                            a.buf_va = Some(va);
+                        }
+                    }
+                    va
+                } else {
+                    self.open_assets
+                        .get(&handle)
+                        .and_then(|a| a.buf_va)
+                        .unwrap_or(0)
+                }
+            }
+            "AAsset_isAllocated" => (self.open_assets.contains_key(&cpu.x[0])) as u64,
+            "AAsset_isCompressed" => 0,
+            "AAsset_openFileDescriptor" | "AAsset_openFileDescriptor64" => {
+                self.set_errno(mem, 38);
+                (-1i64) as u64
+            }
             "AAsset_close" => {
                 self.open_assets.remove(&cpu.x[0]);
                 0
+            }
+
+            // AMediaFormat / AMediaCodec / AMediaExtractor stubs
+            "AMediaFormat_new" => self.new_format(),
+            "AMediaFormat_delete" => {
+                self.media_formats.remove(&cpu.x[0]);
+                0
+            }
+            "AMediaFormat_setInt32" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                self.format_set(cpu.x[0], &key, FormatValue::Int(cpu.x[2] as i32 as i64));
+                0
+            }
+            "AMediaFormat_setInt64" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                self.format_set(cpu.x[0], &key, FormatValue::Int(cpu.x[2] as i64));
+                0
+            }
+            "AMediaFormat_setFloat" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                let val = f32::from_bits(cpu.v[0] as u32);
+                self.format_set(cpu.x[0], &key, FormatValue::Float(val));
+                0
+            }
+            "AMediaFormat_setString" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                let val = mem.read_cstr(cpu.x[2], 1024).unwrap_or_default();
+                self.format_set(cpu.x[0], &key, FormatValue::Str(val));
+                0
+            }
+            "AMediaFormat_setBuffer" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                let ptr = cpu.x[2];
+                let size = (cpu.x[3] as usize).min(64 * 1024 * 1024);
+                let mut bytes = vec![0u8; size];
+                if ptr != 0 && size > 0 {
+                    let _ = mem.read_bytes(ptr, &mut bytes);
+                }
+                let va = if size > 0 {
+                    let v = mem.malloc_simple(size as u64);
+                    let _ = mem.write_bytes(v, &bytes);
+                    v
+                } else {
+                    0
+                };
+                self.format_set(
+                    cpu.x[0],
+                    &key,
+                    FormatValue::Buf { bytes, va },
+                );
+                0
+            }
+            "AMediaFormat_getInt32" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                match self.format_get(cpu.x[0], &key) {
+                    Some(FormatValue::Int(v)) => {
+                        if cpu.x[2] != 0 {
+                            let _ = mem.write_u32(cpu.x[2], v as u32);
+                        }
+                        1
+                    }
+                    _ => 0,
+                }
+            }
+            "AMediaFormat_getInt64" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                match self.format_get(cpu.x[0], &key) {
+                    Some(FormatValue::Int(v)) => {
+                        if cpu.x[2] != 0 {
+                            let _ = mem.write_u64(cpu.x[2], v as u64);
+                        }
+                        1
+                    }
+                    _ => 0,
+                }
+            }
+            "AMediaFormat_getFloat" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                match self.format_get(cpu.x[0], &key) {
+                    Some(FormatValue::Float(v)) => {
+                        if cpu.x[2] != 0 {
+                            let _ = mem.write_u32(cpu.x[2], v.to_bits());
+                        }
+                        1
+                    }
+                    _ => 0,
+                }
+            }
+            "AMediaFormat_getString" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                let out_ptr = cpu.x[2];
+                match self.format_get(cpu.x[0], &key) {
+                    Some(FormatValue::Str(s)) => {
+                        let va = self.alloc_string(mem, &s);
+                        if out_ptr != 0 {
+                            let _ = mem.write_u64(out_ptr, va);
+                        }
+                        1
+                    }
+                    _ => 0,
+                }
+            }
+            "AMediaFormat_getBuffer" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                let data_out = cpu.x[2];
+                let size_out = cpu.x[3];
+                match self.format_get(cpu.x[0], &key) {
+                    Some(FormatValue::Buf { bytes, va }) => {
+                        if data_out != 0 {
+                            let _ = mem.write_u64(data_out, va);
+                        }
+                        if size_out != 0 {
+                            let _ = mem.write_u64(size_out, bytes.len() as u64);
+                        }
+                        1
+                    }
+                    _ => 0,
+                }
+            }
+            "AMediaFormat_containsKey" => {
+                let key = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                self.format_get(cpu.x[0], &key).is_some() as u64
+            }
+            "AMediaFormat_toString" => {
+                let text = match self.media_formats.get(&cpu.x[0]) {
+                    Some(f) => f
+                        .values
+                        .iter()
+                        .map(|(k, v)| match v {
+                            FormatValue::Int(i) => format!("{k}={i}"),
+                            FormatValue::Float(x) => format!("{k}={x}"),
+                            FormatValue::Str(s) => format!("{k}={s}"),
+                            FormatValue::Buf { bytes, .. } => {
+                                format!("{k}=<{} bytes>", bytes.len())
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    None => String::new(),
+                };
+                self.alloc_string(mem, &text)
+            }
+            "AMediaCodec_createDecoderByType" | "AMediaCodec_createEncoderByType" => {
+                let mime = mem.read_cstr(cpu.x[0], 128).unwrap_or_default();
+                if mime.is_empty() {
+                    0
+                } else {
+                    let h = self.next_media_codec;
+                    self.next_media_codec += 1;
+                    self.media_codecs.insert(h, MediaCodecState::new(mime));
+                    h
+                }
+            }
+            "AMediaCodec_delete" | "AMediaCodec_release" => {
+                self.media_codecs.remove(&cpu.x[0]);
+                0
+            }
+            "AMediaCodec_configure" => {
+                let codec = cpu.x[0];
+                let fmt = cpu.x[1];
+                match self.media_codecs.get_mut(&codec) {
+                    Some(c) => {
+                        if fmt != 0 {
+                            c.format = Some(fmt);
+                        }
+                        0
+                    }
+                    None => (-10004i64) as u64,
+                }
+            }
+            "AMediaCodec_start" => match self.media_codecs.get_mut(&cpu.x[0]) {
+                Some(c) => {
+                    c.started = true;
+                    0
+                }
+                None => (-10004i64) as u64,
+            },
+            "AMediaCodec_stop" => match self.media_codecs.get_mut(&cpu.x[0]) {
+                Some(c) => {
+                    c.started = false;
+                    0
+                }
+                None => (-10004i64) as u64,
+            },
+            "AMediaCodec_flush" => match self.media_codecs.get_mut(&cpu.x[0]) {
+                Some(c) => {
+                    c.eos_pending = false;
+                    c.eos_delivered = false;
+                    0
+                }
+                None => (-10004i64) as u64,
+            },
+            "AMediaCodec_getName" => match self.media_codecs.get(&cpu.x[0]) {
+                Some(c) => {
+                    let mime = c.mime.clone();
+                    self.guest_string(mem, &mime)
+                }
+                None => 0,
+            },
+            "AMediaCodec_getInputBuffer" | "AMediaCodec_getOutputBuffer" => {
+                let codec = cpu.x[0];
+                let idx = cpu.x[1] as usize;
+                let out_size = cpu.x[2];
+                let is_input = symbol == "AMediaCodec_getInputBuffer";
+                const CAP: usize = 256 * 1024;
+                if idx >= 16 {
+                    0
+                } else {
+                    match self.media_codecs.get_mut(&codec) {
+                        Some(c) => {
+                            let slots = if is_input {
+                                &mut c.input_va
+                            } else {
+                                &mut c.output_va
+                            };
+                            while slots.len() <= idx {
+                                slots.push(0);
+                            }
+                            if slots[idx] == 0 {
+                                slots[idx] = mem.malloc_simple(CAP as u64);
+                            }
+                            let va = slots[idx];
+                            if out_size != 0 {
+                                let _ = mem.write_u64(out_size, CAP as u64);
+                            }
+                            va
+                        }
+                        None => 0,
+                    }
+                }
+            }
+            "AMediaCodec_dequeueInputBuffer" => match self.media_codecs.get_mut(&cpu.x[0]) {
+                Some(c) if c.started => {
+                    let idx = c.input_dequeued % 4;
+                    c.input_dequeued += 1;
+                    idx
+                }
+                _ => (-1i64) as u64,
+            },
+            "AMediaCodec_queueInputBuffer" | "AMediaCodec_queueSecureInputBuffer" => {
+                match self.media_codecs.get_mut(&cpu.x[0]) {
+                    Some(c) => {
+                        if (cpu.x[5] as u32 & 4) != 0 {
+                            c.eos_pending = true;
+                        }
+                        0
+                    }
+                    None => (-10004i64) as u64,
+                }
+            }
+            "AMediaCodec_dequeueOutputBuffer" => {
+                let codec = cpu.x[0];
+                let info_ptr = cpu.x[1];
+                match self.media_codecs.get_mut(&codec) {
+                    Some(c) => {
+                        if c.eos_pending && !c.eos_delivered {
+                            c.eos_delivered = true;
+                            if info_ptr != 0 {
+                                let mut info = [0u8; 24];
+                                info[16..20].copy_from_slice(&4u32.to_le_bytes());
+                                let _ = mem.write_bytes(info_ptr, &info);
+                            }
+                            0
+                        } else {
+                            (-1i64) as u64
+                        }
+                    }
+                    None => (-10004i64) as u64,
+                }
+            }
+            "AMediaCodec_getOutputFormat" => self.codec_output_format(cpu.x[0]),
+            "AMediaCodec_getInputFormat" => self.codec_output_format(cpu.x[0]),
+            "AMediaCodec_releaseOutputBuffer" | "AMediaCodec_releaseOutputBufferAtTime" => {
+                match self.media_codecs.contains_key(&cpu.x[0]) {
+                    true => 0,
+                    false => (-10004i64) as u64,
+                }
+            }
+            "AMediaCodec_signalEndOfInputStream" => match self.media_codecs.get_mut(&cpu.x[0]) {
+                Some(c) => {
+                    c.eos_pending = true;
+                    0
+                }
+                None => (-10004i64) as u64,
+            },
+            "AMediaCodec_createInputSurface" => {
+                let codec = cpu.x[0];
+                let out_ptr = cpu.x[1];
+                if self.media_codecs.contains_key(&codec) {
+                    if out_ptr != 0 {
+                        let _ = mem.write_u64(out_ptr, 0xE650);
+                    }
+                    0
+                } else {
+                    (-10004i64) as u64
+                }
+            }
+            "AMediaCodec_setAsyncNotifyCallback" => {
+                (self.media_codecs.contains_key(&cpu.x[0])) as u64
+            }
+            "AMediaExtractor_new" => {
+                let h = self.next_media_extractor;
+                self.next_media_extractor += 1;
+                self.media_extractors
+                    .insert(h, MediaExtractorState::default());
+                h
+            }
+            "AMediaExtractor_delete" => {
+                self.media_extractors.remove(&cpu.x[0]);
+                0
+            }
+            "AMediaExtractor_setDataSource"
+            | "AMediaExtractor_setDataSourceFd"
+            | "AMediaExtractor_setDataSourceFromFd"
+            | "AMediaExtractor_setDataSourceFromUri" => 0,
+            "AMediaExtractor_selectTrack" => {
+                if let Some(e) = self.media_extractors.get_mut(&cpu.x[0]) {
+                    e.track = cpu.x[1] as i64;
+                    e.selected = Some(cpu.x[1]);
+                }
+                0
+            }
+            "AMediaExtractor_getTrackCount" => 1,
+            "AMediaExtractor_getTrackFormat" => {
+                if self.media_extractors.contains_key(&cpu.x[0]) {
+                    let fmt = self.new_format();
+                    self.format_set(fmt, "mime", FormatValue::Str("audio/mpeg".to_string()));
+                    if cpu.x[2] != 0 {
+                        let _ = mem.write_u64(cpu.x[2], fmt);
+                    }
+                    0
+                } else {
+                    (-10004i64) as u64
+                }
+            }
+            "AMediaExtractor_getFileFormat" => {
+                let fmt = self.new_format();
+                self.format_set(fmt, "mime", FormatValue::Str("video/mp4".to_string()));
+                fmt
+            }
+            "AMediaExtractor_readSampleData" => (-1i64) as u64,
+            "AMediaExtractor_advance" => 0,
+            "AMediaExtractor_getSampleTime" => (-1i64) as u64,
+            "AMediaExtractor_getSampleFlags" => 0,
+            "AMediaExtractor_getSampleTrackIndex" => (-1i64) as u64,
+            "AMediaExtractor_getSampleSize" => 0,
+            "AMediaExtractor_seekTo" => 0,
+            "AMediaCodecList_new" => 0x4D43_0001,
+            "AMediaCodecList_delete" => 0,
+            "AMediaCodecList_getCodecCount" => 2,
+            "AMediaCodecList_getCodecName" => {
+                let names = ["c2.android.avc.decoder", "c2.android.aac.decoder"];
+                match names.get(cpu.x[1] as usize) {
+                    Some(n) => self.guest_string(mem, n),
+                    None => 0,
+                }
             }
 
             _ => {
@@ -1411,4 +2756,411 @@ impl HleRegistry {
         };
         cpu.x[0] = ret;
     }
+}
+
+trait ArgSource {
+    fn next_int(&mut self) -> u64;
+    fn next_f64(&mut self) -> f64;
+}
+
+struct RegArgs<'a> {
+    cpu: &'a Arm64CpuState,
+    int_idx: usize,
+    fp_idx: usize,
+}
+
+impl<'a> RegArgs<'a> {
+    fn new(cpu: &'a Arm64CpuState, first_int: usize) -> Self {
+        Self {
+            cpu,
+            int_idx: first_int,
+            fp_idx: 0,
+        }
+    }
+}
+
+impl<'a> ArgSource for RegArgs<'a> {
+    fn next_int(&mut self) -> u64 {
+        let v = if self.int_idx <= 7 {
+            self.cpu.x[self.int_idx]
+        } else {
+            0
+        };
+        self.int_idx += 1;
+        v
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        let bits = if self.fp_idx <= 7 {
+            self.cpu.v[self.fp_idx] as u32
+        } else {
+            0
+        };
+        self.fp_idx += 1;
+        f32::from_bits(bits) as f64
+    }
+}
+
+struct VaArgs<'a> {
+    mem: &'a GuestMemory,
+    stack: u64,
+    gr_top: u64,
+    vr_top: u64,
+    gr_offs: i32,
+    vr_offs: i32,
+}
+
+impl<'a> VaArgs<'a> {
+    fn new(mem: &'a GuestMemory, va_ptr: u64) -> Self {
+        Self {
+            mem,
+            stack: mem.read_u64(va_ptr).unwrap_or(0),
+            gr_top: mem.read_u64(va_ptr + 8).unwrap_or(0),
+            vr_top: mem.read_u64(va_ptr + 16).unwrap_or(0),
+            gr_offs: mem.read_u32(va_ptr + 24).unwrap_or(0) as i32,
+            vr_offs: mem.read_u32(va_ptr + 28).unwrap_or(0) as i32,
+        }
+    }
+}
+
+impl<'a> ArgSource for VaArgs<'a> {
+    fn next_int(&mut self) -> u64 {
+        if self.gr_offs < 0 {
+            let addr = (self.gr_top as i64 + self.gr_offs as i64) as u64;
+            self.gr_offs += 8;
+            self.mem.read_u64(addr).unwrap_or(0)
+        } else {
+            let v = self.mem.read_u64(self.stack).unwrap_or(0);
+            self.stack += 8;
+            v
+        }
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        if self.vr_offs < 0 {
+            let addr = (self.vr_top as i64 + self.vr_offs as i64) as u64;
+            self.vr_offs += 16;
+            let bits = self.mem.read_u32(addr).unwrap_or(0);
+            f32::from_bits(bits) as f64
+        } else {
+            let bits = self.mem.read_u32(self.stack).unwrap_or(0);
+            self.stack += 8;
+            f32::from_bits(bits) as f64
+        }
+    }
+}
+
+fn format_log(fmt: &str, args: &mut dyn ArgSource, mem: &GuestMemory) -> String {
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= chars.len() {
+            out.push('%');
+            break;
+        }
+        if chars[i] == '%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let mut left = false;
+        let mut zero = false;
+        while i < chars.len() && matches!(chars[i], '-' | '0' | '+' | ' ' | '#') {
+            match chars[i] {
+                '-' => left = true,
+                '0' => zero = true,
+                _ => {}
+            }
+            i += 1;
+        }
+        let mut width = 0usize;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            width = width * 10 + (chars[i] as usize - '0' as usize);
+            i += 1;
+        }
+        let mut precision: Option<usize> = None;
+        if i < chars.len() && chars[i] == '.' {
+            i += 1;
+            let mut p = 0usize;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                p = p * 10 + (chars[i] as usize - '0' as usize);
+                i += 1;
+            }
+            precision = Some(p);
+        }
+        while i < chars.len() && matches!(chars[i], 'l' | 'h' | 'z' | 'j' | 't' | 'L') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let spec = chars[i];
+        i += 1;
+        let piece = match spec {
+            'd' | 'i' => format!("{}", args.next_int() as i64),
+            'u' => format!("{}", args.next_int()),
+            'x' => format!("{:x}", args.next_int()),
+            'X' => format!("{:X}", args.next_int()),
+            'o' => format!("{:o}", args.next_int()),
+            'p' => format!("0x{:x}", args.next_int()),
+            'c' => char::from_u32((args.next_int() & 0xFF) as u32)
+                .unwrap_or('?')
+                .to_string(),
+            's' => {
+                let va = args.next_int();
+                if va == 0 {
+                    "(null)".to_string()
+                } else {
+                    mem.read_cstr(va, 4096).unwrap_or_default()
+                }
+            }
+            'f' | 'F' => {
+                let v = args.next_f64();
+                format!("{:.*}", precision.unwrap_or(6), v)
+            }
+            'g' | 'G' | 'e' | 'E' => format!("{}", args.next_f64()),
+            _ => format!("%{spec}"),
+        };
+        let plen = piece.chars().count();
+        if width > plen {
+            let pad = width - plen;
+            let padc = if zero && !left { '0' } else { ' ' };
+            if left {
+                out.push_str(&piece);
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+            } else {
+                for _ in 0..pad {
+                    out.push(padc);
+                }
+                out.push_str(&piece);
+            }
+        } else {
+            out.push_str(&piece);
+        }
+    }
+    out
+}
+
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let mut out = [0u8; 4];
+    for (i, p) in parts.iter().enumerate() {
+        if p.is_empty() || p.len() > 3 {
+            return None;
+        }
+        let v: u32 = p.parse().ok()?;
+        if v > 255 {
+            return None;
+        }
+        out[i] = v as u8;
+    }
+    Some(out)
+}
+
+fn errno_text(e: i32) -> &'static str {
+    match e {
+        2 => "No such file or directory",
+        9 => "Bad file descriptor",
+        14 => "Bad address",
+        19 => "No such device",
+        22 => "Invalid argument",
+        28 => "No space left on device",
+        38 => "Function not implemented",
+        97 => "Address family not supported by protocol",
+        101 => "Network is unreachable",
+        111 => "Connection refused",
+        _ => "Unknown error",
+    }
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = ((m + 9) % 12) as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + (doe as i64) - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        if m <= 2 { y + 1 } else { y },
+        m as u32,
+        d as u32,
+    )
+}
+
+fn tm_fields_from_unix(secs: i64) -> ([i32; 9], i64) {
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    let hour = (sod / 3600) as i32;
+    let min = ((sod % 3600) / 60) as i32;
+    let sec = (sod % 60) as i32;
+    let wday = ((days + 4).rem_euclid(7)) as i32;
+    let jan1 = days_from_civil(y, 1, 1);
+    let yday = (days - jan1) as i32;
+    (
+        [
+            sec,
+            min,
+            hour,
+            d as i32,
+            (m - 1) as i32,
+            (y - 1900) as i32,
+            wday,
+            yday,
+            0,
+        ],
+        0,
+    )
+}
+
+fn unix_from_tm(f: &[i32; 9]) -> i64 {
+    let year = f[5] as i64 + 1900;
+    let mon = (f[4] as i64).rem_euclid(12);
+    let day = f[3] as i64;
+    let days = days_from_civil(year, (mon + 1) as u32, 1) + (day - 1);
+    days * 86400 + f[2] as i64 * 3600 + f[1] as i64 * 60 + f[0] as i64
+}
+
+fn write_tm(mem: &mut GuestMemory, va: u64, f: &[i32; 9], gmtoff: i64, zone_va: u64) {
+    if va == 0 {
+        return;
+    }
+    let mut buf = [0u8; 56];
+    for (i, v) in f.iter().enumerate() {
+        buf[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    buf[40..48].copy_from_slice(&gmtoff.to_le_bytes());
+    buf[48..56].copy_from_slice(&zone_va.to_le_bytes());
+    let _ = mem.write_bytes(va, &buf);
+}
+
+fn read_tm(mem: &GuestMemory, va: u64) -> Option<([i32; 9], i64)> {
+    if va == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 56];
+    mem.read_bytes(va, &mut buf).ok()?;
+    let mut f = [0i32; 9];
+    for i in 0..9 {
+        f[i] = i32::from_le_bytes([buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]]);
+    }
+    let gmtoff = i64::from_le_bytes(buf[40..48].try_into().ok()?);
+    Some((f, gmtoff))
+}
+
+fn strftime_format(fmt: &str, f: &[i32; 9], epoch: i64) -> String {
+    const WDAY_SHORT: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const WDAY_LONG: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MON_SHORT: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const MON_LONG: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let year = f[5] as i64 + 1900;
+    let mon = f[4].rem_euclid(12) as usize;
+    let mday = f[3];
+    let hour = f[2].rem_euclid(24);
+    let min = f[1].rem_euclid(60);
+    let sec = f[0].rem_euclid(60);
+    let wday = f[6].rem_euclid(7) as usize;
+    let yday = f[7].rem_euclid(366);
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i < chars.len() && (chars[i] == 'E' || chars[i] == 'O') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            out.push('%');
+            break;
+        }
+        let c = chars[i];
+        i += 1;
+        match c {
+            '%' => out.push('%'),
+            'Y' => out.push_str(&format!("{year}")),
+            'y' => out.push_str(&format!("{:02}", year.rem_euclid(100))),
+            'm' => out.push_str(&format!("{:02}", mon + 1)),
+            'd' => out.push_str(&format!("{:02}", mday)),
+            'e' => out.push_str(&format!("{:2}", mday)),
+            'H' => out.push_str(&format!("{:02}", hour)),
+            'M' => out.push_str(&format!("{:02}", min)),
+            'S' => out.push_str(&format!("{:02}", sec)),
+            'j' => out.push_str(&format!("{:03}", yday + 1)),
+            'a' => out.push_str(WDAY_SHORT.get(wday).copied().unwrap_or("")),
+            'A' => out.push_str(WDAY_LONG.get(wday).copied().unwrap_or("")),
+            'b' | 'h' => out.push_str(MON_SHORT.get(mon).copied().unwrap_or("")),
+            'B' => out.push_str(MON_LONG.get(mon).copied().unwrap_or("")),
+            'p' => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+            'I' => {
+                let h12 = match hour % 12 {
+                    0 => 12,
+                    v => v,
+                };
+                out.push_str(&format!("{:02}", h12));
+            }
+            'Z' => out.push_str("UTC"),
+            'z' => out.push_str("+0000"),
+            's' => out.push_str(&format!("{epoch}")),
+            'F' => out.push_str(&format!("{year}-{:02}-{:02}", mon + 1, mday)),
+            'T' => out.push_str(&format!("{:02}:{:02}:{:02}", hour, min, sec)),
+            other => {
+                out.push('%');
+                out.push(other);
+            }
+        }
+    }
+    out
 }

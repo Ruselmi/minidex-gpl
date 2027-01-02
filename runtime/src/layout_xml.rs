@@ -14,10 +14,96 @@ const NO_INDEX: u32 = 0xFFFF_FFFF;
 const UTF8_FLAG: u32 = 0x100;
 
 const TYPE_REFERENCE: u8 = 0x01;
+const TYPE_ATTRIBUTE: u8 = 0x02;
 const TYPE_STRING: u8 = 0x03;
+const TYPE_FLOAT: u8 = 0x04;
+const TYPE_DIMENSION: u8 = 0x05;
+const TYPE_DYNAMIC_REFERENCE: u8 = 0x07;
+const TYPE_DYNAMIC_ATTRIBUTE: u8 = 0x08;
 const TYPE_INT_DEC: u8 = 0x10;
 const TYPE_INT_HEX: u8 = 0x11;
 const TYPE_INT_BOOLEAN: u8 = 0x12;
+const TYPE_LAST_INT: u8 = 0x1f;
+
+/// Well-known `android:` attribute resource ids mapped to their local names.
+/// Used to recover attribute names when an APK's binary XML strips the name
+/// strings and relies only on the XML resource map, and to resolve
+/// `?attr/name` references without an `attr` entry in the app's table.
+const ANDROID_ATTRS: &[(&str, u32)] = &[
+    ("theme", 0x0101_0000),
+    ("enabled", 0x0101_000e),
+    ("textColor", 0x0101_0098),
+    ("textSize", 0x0101_0095),
+    ("textStyle", 0x0101_0097),
+    ("gravity", 0x0101_00af),
+    ("layout_gravity", 0x0101_00b3),
+    ("orientation", 0x0101_00c4),
+    ("id", 0x0101_00d0),
+    ("background", 0x0101_00d4),
+    ("padding", 0x0101_00d5),
+    ("paddingLeft", 0x0101_00d6),
+    ("paddingTop", 0x0101_00d7),
+    ("paddingRight", 0x0101_00d8),
+    ("paddingBottom", 0x0101_00d9),
+    ("visibility", 0x0101_00dc),
+    ("layout_alignLeft", 0x0101_00e8),
+    ("layout_alignTop", 0x0101_00e9),
+    ("layout_alignRight", 0x0101_00ea),
+    ("layout_alignBottom", 0x0101_00eb),
+    ("layout_centerHorizontal", 0x0101_00ec),
+    ("layout_centerVertical", 0x0101_00ed),
+    ("layout_alignParentLeft", 0x0101_00ee),
+    ("layout_alignParentRight", 0x0101_00f0),
+    ("layout_alignParentTop", 0x0101_00f1),
+    ("layout_alignParentBottom", 0x0101_00f2),
+    ("layout_toLeftOf", 0x0101_00f3),
+    ("layout_width", 0x0101_00f4),
+    ("layout_height", 0x0101_00f5),
+    ("layout_margin", 0x0101_00f6),
+    ("layout_marginLeft", 0x0101_00f7),
+    ("layout_marginTop", 0x0101_00f8),
+    ("layout_marginRight", 0x0101_00f9),
+    ("layout_marginBottom", 0x0101_00fa),
+    ("layout_toRightOf", 0x0101_00fb),
+    ("layout_below", 0x0101_00fc),
+    ("layout_above", 0x0101_00fd),
+    ("checked", 0x0101_0106),
+    ("src", 0x0101_0119),
+    ("text", 0x0101_014f),
+    ("hint", 0x0101_0150),
+    ("maxLines", 0x0101_0153),
+    ("singleLine", 0x0101_015d),
+    ("layout_weight", 0x0101_0181),
+    ("inputType", 0x0101_0220),
+    ("textAllCaps", 0x0101_038c),
+    ("paddingStart", 0x0101_03b3),
+    ("paddingEnd", 0x0101_03b4),
+    ("layout_marginStart", 0x0101_03b5),
+    ("layout_marginEnd", 0x0101_03b6),
+    ("colorPrimary", 0x0101_0433),
+    ("colorAccent", 0x0101_0435),
+    ("layout_marginHorizontal", 0x0101_053b),
+    ("layout_marginVertical", 0x0101_053c),
+    ("paddingHorizontal", 0x0101_053d),
+    ("paddingVertical", 0x0101_053e),
+];
+
+/// Local attribute name for a well-known `android:` attribute id.
+pub fn android_attr_name(id: u32) -> Option<&'static str> {
+    ANDROID_ATTRS
+        .iter()
+        .find(|(_, rid)| *rid == id)
+        .map(|(name, _)| *name)
+}
+
+/// Resource id for a well-known `android:` attribute local name.
+pub fn android_attr_id(name: &str) -> Option<u32> {
+    let local = normalize_attr_name(name);
+    ANDROID_ATTRS
+        .iter()
+        .find(|(n, _)| *n == local)
+        .map(|(_, id)| *id)
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AttrValue {
@@ -207,15 +293,28 @@ fn decode_attr_value(raw: u32, data_type: u8, data: u32, strings: &[String]) -> 
     match data_type {
         TYPE_STRING => {
             let idx = if data != NO_INDEX { data } else { raw };
-            match strings.get(idx as usize) {
-                Some(s) => AttrValue::Str(s.clone()),
-                None => AttrValue::Other,
-            }
+            strings
+                .get(idx as usize)
+                .map(|s| AttrValue::Str(s.clone()))
+                .unwrap_or(AttrValue::Other)
         }
+        TYPE_REFERENCE | TYPE_DYNAMIC_REFERENCE => AttrValue::Ref(data),
+        // `?attr/...`: kept as a theme attribute reference marker resolved by
+        // the inflater against the active style/theme chain.
+        TYPE_ATTRIBUTE | TYPE_DYNAMIC_ATTRIBUTE => AttrValue::Str(format!("?0x{data:08x}")),
+        TYPE_DIMENSION if data != 0 => AttrValue::Str(crate::res::dimension_string(data)),
+        TYPE_FLOAT => AttrValue::Str(crate::res::float_string(data)),
         TYPE_INT_DEC | TYPE_INT_HEX => AttrValue::Int(data as i32),
         TYPE_INT_BOOLEAN => AttrValue::Bool(data != 0),
-        TYPE_REFERENCE => AttrValue::Ref(data),
-        _ => AttrValue::Other,
+        dt if dt >= TYPE_INT_DEC && dt <= TYPE_LAST_INT => AttrValue::Int(data as i32),
+        _ => {
+            if raw != NO_INDEX {
+                if let Some(s) = strings.get(raw as usize) {
+                    return AttrValue::Str(s.clone());
+                }
+            }
+            AttrValue::Other
+        }
     }
 }
 
@@ -235,6 +334,7 @@ fn parse_start_element(
     header_size: usize,
     chunk_size: usize,
     strings: &[String],
+    resource_map: &[u32],
 ) -> Result<LayoutNode, String> {
     if header_size < 16 || chunk_size < header_size {
         return Err("start element chunk too small".into());
@@ -274,7 +374,17 @@ fn parse_start_element(
         let data_type = bytes[a + 15];
         let data = u32_at(bytes, a + 16)?;
         let raw_name = string_at(strings, name_idx, "attribute name")?;
-        let key = normalize_attr_name(&raw_name);
+        let mut key = normalize_attr_name(&raw_name);
+        if key.is_empty() {
+            if let Some(rid) = resource_map.get(name_idx as usize) {
+                if let Some(name) = android_attr_name(*rid) {
+                    key = name.to_string();
+                }
+            }
+        }
+        if key.is_empty() {
+            continue;
+        }
         let value = decode_attr_value(raw, data_type, data, strings);
         node.attrs.push((key, value));
     }
@@ -299,6 +409,7 @@ pub fn parse_layout(bytes: &[u8]) -> Result<LayoutNode, String> {
     }
 
     let mut strings: Vec<String> = Vec::new();
+    let mut resource_map: Vec<u32> = Vec::new();
     let mut stack: Vec<LayoutNode> = Vec::new();
     let mut root: Option<LayoutNode> = None;
 
@@ -321,12 +432,21 @@ pub fn parse_layout(bytes: &[u8]) -> Result<LayoutNode, String> {
             RES_STRING_POOL_TYPE => {
                 strings = parse_string_pool(bytes, off, chs, csz)?;
             }
-            RES_XML_RESOURCE_MAP_TYPE
-            | RES_XML_START_NAMESPACE_TYPE
+            RES_XML_RESOURCE_MAP_TYPE => {
+                let count = csz.saturating_sub(chs) / 4;
+                let mut map = Vec::with_capacity(count);
+                for i in 0..count {
+                    if let Ok(rid) = u32_at(bytes, off + chs + i * 4) {
+                        map.push(rid);
+                    }
+                }
+                resource_map = map;
+            }
+            RES_XML_START_NAMESPACE_TYPE
             | RES_XML_END_NAMESPACE_TYPE
             | RES_XML_CDATA_TYPE => {}
             RES_XML_START_ELEMENT_TYPE => {
-                let node = parse_start_element(bytes, off, chs, csz, &strings)?;
+                let node = parse_start_element(bytes, off, chs, csz, &strings, &resource_map)?;
                 stack.push(node);
             }
             RES_XML_END_ELEMENT_TYPE => {

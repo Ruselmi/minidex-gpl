@@ -26,6 +26,12 @@ libloading = "0.8"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 winit = "0.30"
 raw-window-handle = "0.6"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+webpki-roots = "0.26"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[dev-dependencies]
+rustls-pemfile = "2"
 
 [lib]
 name = "minidex_m8"

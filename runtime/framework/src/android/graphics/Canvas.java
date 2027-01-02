@@ -549,7 +549,109 @@ public class Canvas {
         }
     }
 
-    public void drawPath(Path path, Paint paint) {}
+    public void drawPath(Path path, Paint paint) {
+        if (path == null || bitmap == null || path.isEmpty()) {
+            return;
+        }
+        int style = paintStyle(paint);
+        int count = path.pointCount();
+        if (style != 1) {
+            fillPath(path, paint);
+        }
+        if (style != 0) {
+            int start = -1;
+            for (int i = 0; i < count; i++) {
+                if (path.contourStart(i)) {
+                    if (start >= 0) {
+                        drawContourLines(path, start, i, paint, path.contourClosed(start));
+                    }
+                    start = i;
+                }
+            }
+            if (start >= 0) {
+                drawContourLines(path, start, count, paint, path.contourClosed(start));
+            }
+        }
+    }
+
+    private void drawContourLines(Path path, int from, int to, Paint paint, boolean closed) {
+        for (int i = from; i + 1 < to; i++) {
+            drawLine(path.pointX(i), path.pointY(i), path.pointX(i + 1), path.pointY(i + 1), paint);
+        }
+        if (closed && to - from > 2) {
+            drawLine(path.pointX(to - 1), path.pointY(to - 1), path.pointX(from), path.pointY(from),
+                    paint);
+        }
+    }
+
+    private void fillPath(Path path, Paint paint) {
+        if (bitmap == null || scaleX == 0f || scaleY == 0f || path.isEmpty()) {
+            return;
+        }
+        int count = path.pointCount();
+        float[] xs = new float[count];
+        float[] ys = new float[count];
+        float minX = 1e30f;
+        float maxX = -1e30f;
+        float minY = 1e30f;
+        float maxY = -1e30f;
+        for (int i = 0; i < count; i++) {
+            float x = transX + path.pointX(i) * scaleX;
+            float y = transY + path.pointY(i) * scaleY;
+            xs[i] = x;
+            ys[i] = y;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+        }
+        int bx0 = (int) Math.floor(minX);
+        int bx1 = (int) Math.ceil(maxX);
+        int by0 = (int) Math.floor(minY);
+        int by1 = (int) Math.ceil(maxY);
+        if (bx0 < clipLeft) bx0 = clipLeft;
+        if (by0 < clipTop) by0 = clipTop;
+        if (bx1 > clipRight) bx1 = clipRight;
+        if (by1 > clipBottom) by1 = clipBottom;
+        int color = paintColor(paint);
+        int alpha = paintAlpha(paint);
+        for (int y = by0; y < by1; y++) {
+            float py = y + 0.5f;
+            for (int x = bx0; x < bx1; x++) {
+                float px = x + 0.5f;
+                boolean inside = false;
+                for (int i = 0; i < count; i++) {
+                    if (!path.contourStart(i)) {
+                        continue;
+                    }
+                    int end = i + 1;
+                    while (end < count && !path.contourStart(end)) {
+                        end++;
+                    }
+                    boolean closed = path.contourClosed(i);
+                    int edges = closed ? end - i : end - i - 1;
+                    for (int j = 0; j < edges; j++) {
+                        int cur = i + j;
+                        int nxt = (j + 1 < end - i) ? cur + 1 : i;
+                        float x1 = xs[cur];
+                        float y1 = ys[cur];
+                        float x2 = xs[nxt];
+                        float y2 = ys[nxt];
+                        if ((y1 > py) != (y2 > py)) {
+                            float ix = x1 + (py - y1) * (x2 - x1) / (y2 - y1);
+                            if (ix > px) {
+                                inside = !inside;
+                            }
+                        }
+                    }
+                    i = end - 1;
+                }
+                if (inside) {
+                    blendPixel(x, y, color, alpha);
+                }
+            }
+        }
+    }
 
     public void drawText(String text, float x, float y, Paint paint) {
         if (text == null || text.length() == 0) {
@@ -631,22 +733,208 @@ public class Canvas {
         drawText(text.toString(), start, end, x, y, paint);
     }
 
-    public void drawBitmap(Bitmap bitmap, float left, float top, Paint paint) {}
+    public void drawBitmap(Bitmap bitmap, float left, float top, Paint paint) {
+        if (bitmap == null || bitmap.isRecycled()) {
+            return;
+        }
+        drawBitmapRegion(bitmap, 0f, 0f, bitmap.getWidth(), bitmap.getHeight(),
+                left, top, left + bitmap.getWidth(), top + bitmap.getHeight(), paint);
+    }
 
-    public void drawBitmap(Bitmap bitmap, Rect src, Rect dest, Paint paint) {}
+    public void drawBitmap(Bitmap bitmap, Rect src, Rect dest, Paint paint) {
+        if (bitmap == null || dest == null || bitmap.isRecycled()) {
+            return;
+        }
+        float sl = 0f;
+        float st = 0f;
+        float sr = bitmap.getWidth();
+        float sb = bitmap.getHeight();
+        if (src != null) {
+            sl = src.left;
+            st = src.top;
+            sr = src.right;
+            sb = src.bottom;
+        }
+        drawBitmapRegion(bitmap, sl, st, sr, sb,
+                dest.left, dest.top, dest.right, dest.bottom, paint);
+    }
 
-    public void drawBitmap(Bitmap bitmap, Rect src, RectF dest, Paint paint) {}
+    public void drawBitmap(Bitmap bitmap, Rect src, RectF dest, Paint paint) {
+        if (bitmap == null || dest == null || bitmap.isRecycled()) {
+            return;
+        }
+        float sl = 0f;
+        float st = 0f;
+        float sr = bitmap.getWidth();
+        float sb = bitmap.getHeight();
+        if (src != null) {
+            sl = src.left;
+            st = src.top;
+            sr = src.right;
+            sb = src.bottom;
+        }
+        drawBitmapRegion(bitmap, sl, st, sr, sb,
+                dest.left, dest.top, dest.right, dest.bottom, paint);
+    }
 
-    public boolean clipOutRect(android.graphics.RectF p0) { return false; }
-    public boolean clipPath(android.graphics.Path p0) { return false; }
-    public boolean clipPath(android.graphics.Path p0, android.graphics.Region.Op p1) { return false; }
-    public boolean clipRect(android.graphics.Rect p0, android.graphics.Region.Op p1) { return false; }
-    public boolean clipRect(android.graphics.RectF p0, android.graphics.Region.Op p1) { return false; }
-    public void concat(android.graphics.Matrix p0) {}
-    public void drawBitmap(android.graphics.Bitmap p0, android.graphics.Matrix p1, android.graphics.Paint p2) {}
-    public boolean getClipBounds(android.graphics.Rect p0) { return false; }
-    public void getMatrix(android.graphics.Matrix p0) {}
-    public int saveLayerAlpha(float p0, float p1, float p2, float p3, int p4) { return 0; }
+    public void drawBitmap(Bitmap bitmap, Matrix matrix, Paint paint) {
+        if (bitmap == null || bitmap.isRecycled()) {
+            return;
+        }
+        float left = 0f;
+        float top = 0f;
+        float right = bitmap.getWidth();
+        float bottom = bitmap.getHeight();
+        if (matrix != null) {
+            float[] pts = new float[] { left, top, right, bottom };
+            matrix.mapPoints(pts);
+            left = pts[0] < pts[2] ? pts[0] : pts[2];
+            right = pts[0] < pts[2] ? pts[2] : pts[0];
+            top = pts[1] < pts[3] ? pts[1] : pts[3];
+            bottom = pts[1] < pts[3] ? pts[3] : pts[1];
+        }
+        drawBitmapRegion(bitmap, 0f, 0f, bitmap.getWidth(), bitmap.getHeight(),
+                left, top, right, bottom, paint);
+    }
+
+    private void drawBitmapRegion(Bitmap bmp, float srcL, float srcT, float srcR, float srcB,
+            float dstL, float dstT, float dstR, float dstB, Paint paint) {
+        if (bitmap == null || bmp == null || bmp.isRecycled()
+                || scaleX == 0f || scaleY == 0f) {
+            return;
+        }
+        if (dstR == dstL || dstB == dstT) {
+            return;
+        }
+        float d0x = transX + dstL * scaleX;
+        float d1x = transX + dstR * scaleX;
+        float d0y = transY + dstT * scaleY;
+        float d1y = transY + dstB * scaleY;
+        float minX = d0x < d1x ? d0x : d1x;
+        float maxX = d0x < d1x ? d1x : d0x;
+        float minY = d0y < d1y ? d0y : d1y;
+        float maxY = d0y < d1y ? d1y : d0y;
+        int bx0 = (int) Math.floor(minX);
+        int bx1 = (int) Math.ceil(maxX);
+        int by0 = (int) Math.floor(minY);
+        int by1 = (int) Math.ceil(maxY);
+        if (bx0 < clipLeft) bx0 = clipLeft;
+        if (by0 < clipTop) by0 = clipTop;
+        if (bx1 > clipRight) bx1 = clipRight;
+        if (by1 > clipBottom) by1 = clipBottom;
+        int bw = bmp.getWidth();
+        int bh = bmp.getHeight();
+        int paintA = paintAlpha(paint);
+        float srcW = srcR - srcL;
+        float srcH = srcB - srcT;
+        float dstW = dstR - dstL;
+        float dstH = dstB - dstT;
+        for (int y = by0; y < by1; y++) {
+            float ly = (y + 0.5f - transY) / scaleY;
+            float fy = (ly - dstT) / dstH;
+            if (fy < 0f || fy >= 1f) {
+                continue;
+            }
+            int sy = (int) Math.floor(srcT + fy * srcH);
+            if (sy < 0) sy = 0;
+            if (sy >= bh) sy = bh - 1;
+            for (int x = bx0; x < bx1; x++) {
+                float lx = (x + 0.5f - transX) / scaleX;
+                float fx = (lx - dstL) / dstW;
+                if (fx < 0f || fx >= 1f) {
+                    continue;
+                }
+                int sx = (int) Math.floor(srcL + fx * srcW);
+                if (sx < 0) sx = 0;
+                if (sx >= bw) sx = bw - 1;
+                int color = bmp.getPixel(sx, sy);
+                int alpha = ((color >>> 24) & 0xFF) * paintA / 255;
+                if (alpha > 0) {
+                    blendPixel(x, y, color, paintA);
+                }
+            }
+        }
+    }
+
+    public boolean clipOutRect(android.graphics.RectF rect) {
+        if (rect == null) {
+            return clipLeft < clipRight && clipTop < clipBottom;
+        }
+        if (rect.left <= clipLeft && rect.top <= clipTop
+                && rect.right >= clipRight && rect.bottom >= clipBottom) {
+            clipLeft = 0;
+            clipTop = 0;
+            clipRight = 0;
+            clipBottom = 0;
+            return false;
+        }
+        return clipLeft < clipRight && clipTop < clipBottom;
+    }
+
+    public boolean clipPath(android.graphics.Path path) {
+        if (bitmap == null || path == null || path.isEmpty()) {
+            return false;
+        }
+        RectF bounds = new RectF();
+        path.computeBounds(bounds, true);
+        return clipRect(bounds.left, bounds.top, bounds.right, bounds.bottom);
+    }
+
+    public boolean clipPath(android.graphics.Path path, android.graphics.Region.Op op) {
+        return clipPath(path);
+    }
+
+    public boolean clipRect(android.graphics.Rect rect, android.graphics.Region.Op op) {
+        if (rect == null) {
+            return false;
+        }
+        return clipRect(rect);
+    }
+
+    public boolean clipRect(android.graphics.RectF rect, android.graphics.Region.Op op) {
+        if (rect == null) {
+            return false;
+        }
+        return clipRect(rect);
+    }
+
+    public void concat(android.graphics.Matrix matrix) {
+        if (matrix == null) {
+            return;
+        }
+        float[] v = new float[9];
+        matrix.getValues(v);
+        transX = transX + v[2] * scaleX;
+        transY = transY + v[5] * scaleY;
+        scaleX = scaleX * v[0];
+        scaleY = scaleY * v[4];
+    }
+
+    public boolean getClipBounds(android.graphics.Rect out) {
+        if (bitmap == null) {
+            return false;
+        }
+        if (out != null) {
+            out.set(clipLeft, clipTop, clipRight, clipBottom);
+        }
+        return clipLeft < clipRight && clipTop < clipBottom;
+    }
+
+    public void getMatrix(android.graphics.Matrix matrix) {
+        if (matrix == null) {
+            return;
+        }
+        float[] v = new float[] {
+            scaleX, 0f, transX,
+            0f, scaleY, transY,
+            0f, 0f, 1f
+        };
+        matrix.setValues(v);
+    }
+
+    public int saveLayerAlpha(float left, float top, float right, float bottom, int alpha) {
+        return 0;
+    }
 
     private static int paintColor(Paint paint) {
         return paint == null ? 0xFF000000 : paint.getColor();
