@@ -224,3 +224,7 @@ pub mod native_services;
 pub mod media_codec_host;
 
 pub mod vulkan_hw_ext;
+
+pub mod app_install;
+pub mod launcher;
+pub mod ui_input_bridge;
