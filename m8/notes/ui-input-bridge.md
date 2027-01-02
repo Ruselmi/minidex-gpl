@@ -100,6 +100,46 @@ scope).
   `Back` (like dismissing an IME without leaving the field).
 - `Text` with no editable focus emits `TextInput { view: focused, text }`.
 
+## Android key events (`handle_key_event`)
+
+`KeyEvent { action: KeyAction::{Down, Up}, keycode, meta_state, repeat_count,
+timestamp_ms, text }` carries Android `AKEYCODE_*` keycodes (constants
+exported next to `key_input_for_android_keycode`). On `Down` the bridge emits
+`InputAction::KeyDown { keycode, repeat_count }` first and then applies the
+semantic key (`key_input_for_android_keycode`, with a host-supplied `text`
+override for printable keys). `repeat_count` is auto-incremented while the
+same keycode stays down unless the event supplies one explicitly. On `Up` it
+removes the pressed tracking and emits only `InputAction::KeyUp { keycode }`.
+Mapped keys reuse the existing `handle_key` behavior; Ctrl/Alt combos emit only
+the raw key event.
+
+## IME text and visibility (`handle_ime`)
+
+`ImeEvent::{Show, Hide, Compose(String), Commit(String), Cancel}` drives the
+soft-keyboard state:
+
+- `ime_visibility()` / `ime_visible()` report `ImeVisibility::{Hidden, Visible}`.
+  `Show`/`Hide` emit `ImeVisibilityChanged { visible }` only on transitions.
+  `Hide` cancels any active composition first.
+- `Compose` (`setComposingText`) replaces the active composition region (or
+  inserts at the cursor), updating the edit buffer and cursor and emitting
+  `TextChanged` then `CompositionChanged { view, text, composing, start, end }`
+  (character offsets). `composition()` returns the live
+  `Composition { view, start, end, text }`.
+- `Commit` (`commitText`) replaces the composition region (or inserts at the
+  cursor) with final text, clears the composition, and emits `TextChanged`
+  then `CompositionCommitted { view, text, committed }`.
+- `Cancel` rolls the composing text back out of the buffer and emits
+  `TextChanged` then `CompositionCancelled { view, text }`.
+- Focus changes and `set_text` clear an active composition; a direct key
+  press while composing finalizes the composition first
+  (`CompositionCommitted` precedes the key's own actions).
+- `AndroidInputEvent::{Key, Ime}` can be queued with `enqueue_input` and
+  drained with `flush_input` in strict FIFO order (actions concatenated in
+  input order); `handle_input_event` processes one event synchronously.
+
+Dedicated tests live in `m8/tests/m8_ime_input.rs` (26 tests).
+
 ## Accessibility
 
 `set_label(id, text)` is the content description. `accessibility_label(id)`

@@ -12,7 +12,7 @@
 //! without a GPU or window. No extra dependencies.
 
 use crate::ui_canvas::{Rect, ViewKind, ViewNode, ViewTree};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 pub const DEFAULT_LONG_PRESS_MS: u64 = 500;
 pub const DEFAULT_DOUBLE_CLICK_MS: u64 = 300;
@@ -262,6 +262,264 @@ pub enum KeyInput {
     End,
 }
 
+// ---------------------------------------------------------------------------
+// Android keycodes / meta state
+// ---------------------------------------------------------------------------
+
+pub const AKEYCODE_HOME: i32 = 3;
+pub const AKEYCODE_BACK: i32 = 4;
+pub const AKEYCODE_0: i32 = 7;
+pub const AKEYCODE_1: i32 = 8;
+pub const AKEYCODE_2: i32 = 9;
+pub const AKEYCODE_3: i32 = 10;
+pub const AKEYCODE_4: i32 = 11;
+pub const AKEYCODE_5: i32 = 12;
+pub const AKEYCODE_6: i32 = 13;
+pub const AKEYCODE_7: i32 = 14;
+pub const AKEYCODE_8: i32 = 15;
+pub const AKEYCODE_9: i32 = 16;
+pub const AKEYCODE_STAR: i32 = 17;
+pub const AKEYCODE_POUND: i32 = 18;
+pub const AKEYCODE_DPAD_UP: i32 = 19;
+pub const AKEYCODE_DPAD_DOWN: i32 = 20;
+pub const AKEYCODE_DPAD_LEFT: i32 = 21;
+pub const AKEYCODE_DPAD_RIGHT: i32 = 22;
+pub const AKEYCODE_DPAD_CENTER: i32 = 23;
+pub const AKEYCODE_A: i32 = 29;
+pub const AKEYCODE_B: i32 = 30;
+pub const AKEYCODE_C: i32 = 31;
+pub const AKEYCODE_D: i32 = 32;
+pub const AKEYCODE_E: i32 = 33;
+pub const AKEYCODE_F: i32 = 34;
+pub const AKEYCODE_G: i32 = 35;
+pub const AKEYCODE_H: i32 = 36;
+pub const AKEYCODE_I: i32 = 37;
+pub const AKEYCODE_J: i32 = 38;
+pub const AKEYCODE_K: i32 = 39;
+pub const AKEYCODE_L: i32 = 40;
+pub const AKEYCODE_M: i32 = 41;
+pub const AKEYCODE_N: i32 = 42;
+pub const AKEYCODE_O: i32 = 43;
+pub const AKEYCODE_P: i32 = 44;
+pub const AKEYCODE_Q: i32 = 45;
+pub const AKEYCODE_R: i32 = 46;
+pub const AKEYCODE_S: i32 = 47;
+pub const AKEYCODE_T: i32 = 48;
+pub const AKEYCODE_U: i32 = 49;
+pub const AKEYCODE_V: i32 = 50;
+pub const AKEYCODE_W: i32 = 51;
+pub const AKEYCODE_X: i32 = 52;
+pub const AKEYCODE_Y: i32 = 53;
+pub const AKEYCODE_Z: i32 = 54;
+pub const AKEYCODE_COMMA: i32 = 55;
+pub const AKEYCODE_PERIOD: i32 = 56;
+pub const AKEYCODE_TAB: i32 = 61;
+pub const AKEYCODE_SPACE: i32 = 62;
+pub const AKEYCODE_ENTER: i32 = 66;
+pub const AKEYCODE_DEL: i32 = 67;
+pub const AKEYCODE_GRAVE: i32 = 68;
+pub const AKEYCODE_MINUS: i32 = 69;
+pub const AKEYCODE_EQUALS: i32 = 70;
+pub const AKEYCODE_LEFT_BRACKET: i32 = 71;
+pub const AKEYCODE_RIGHT_BRACKET: i32 = 72;
+pub const AKEYCODE_BACKSLASH: i32 = 73;
+pub const AKEYCODE_SEMICOLON: i32 = 74;
+pub const AKEYCODE_APOSTROPHE: i32 = 75;
+pub const AKEYCODE_SLASH: i32 = 76;
+pub const AKEYCODE_AT: i32 = 77;
+pub const AKEYCODE_PLUS: i32 = 81;
+pub const AKEYCODE_ESCAPE: i32 = 111;
+pub const AKEYCODE_FORWARD_DEL: i32 = 112;
+pub const AKEYCODE_MOVE_HOME: i32 = 122;
+pub const AKEYCODE_MOVE_END: i32 = 123;
+
+pub const AMETA_SHIFT_ON: u32 = 0x1;
+pub const AMETA_ALT_ON: u32 = 0x2;
+pub const AMETA_CTRL_ON: u32 = 0x1000;
+
+/// Key event phase: Android `ACTION_DOWN` / `ACTION_UP`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    Down,
+    Up,
+}
+
+/// Android-flavoured key event delivered to the bridge.
+///
+/// `keycode` is an Android `AKEYCODE_*` value. `text` carries the printable
+/// text resolved by the host (winit `KeyEvent::text`), which takes precedence
+/// over the keycode-derived ASCII fallback for printable keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub action: KeyAction,
+    pub keycode: i32,
+    pub meta_state: u32,
+    pub repeat_count: u32,
+    pub timestamp_ms: u64,
+    pub text: Option<String>,
+}
+
+impl KeyEvent {
+    pub fn down(keycode: i32, timestamp_ms: u64) -> Self {
+        Self {
+            action: KeyAction::Down,
+            keycode,
+            meta_state: 0,
+            repeat_count: 0,
+            timestamp_ms,
+            text: None,
+        }
+    }
+
+    pub fn up(keycode: i32, timestamp_ms: u64) -> Self {
+        Self {
+            action: KeyAction::Up,
+            keycode,
+            meta_state: 0,
+            repeat_count: 0,
+            timestamp_ms,
+            text: None,
+        }
+    }
+
+    pub fn with_meta_state(mut self, meta_state: u32) -> Self {
+        self.meta_state = meta_state;
+        self
+    }
+
+    pub fn with_repeat_count(mut self, repeat_count: u32) -> Self {
+        self.repeat_count = repeat_count;
+        self
+    }
+
+    pub fn with_text(mut self, text: impl Into<String>) -> Self {
+        self.text = Some(text.into());
+        self
+    }
+}
+
+/// Resolve an Android keycode (+ meta state) to the bridge's semantic key.
+/// Returns `None` for unmapped keycodes (the raw `KeyDown`/`KeyUp` action is
+/// still emitted).
+pub fn key_input_for_android_keycode(keycode: i32, meta_state: u32) -> Option<KeyInput> {
+    let shift = meta_state & AMETA_SHIFT_ON != 0;
+    match keycode {
+        AKEYCODE_BACK | AKEYCODE_ESCAPE => return Some(KeyInput::Back),
+        AKEYCODE_DEL => return Some(KeyInput::Backspace),
+        AKEYCODE_FORWARD_DEL => return Some(KeyInput::Delete),
+        AKEYCODE_ENTER | AKEYCODE_DPAD_CENTER => return Some(KeyInput::Enter),
+        AKEYCODE_TAB => {
+            return Some(if shift {
+                KeyInput::ShiftTab
+            } else {
+                KeyInput::Tab
+            })
+        }
+        AKEYCODE_DPAD_UP => return Some(KeyInput::Up),
+        AKEYCODE_DPAD_DOWN => return Some(KeyInput::Down),
+        AKEYCODE_DPAD_LEFT => return Some(KeyInput::Left),
+        AKEYCODE_DPAD_RIGHT => return Some(KeyInput::Right),
+        AKEYCODE_MOVE_HOME => return Some(KeyInput::Home),
+        AKEYCODE_MOVE_END => return Some(KeyInput::End),
+        _ => {}
+    }
+    if meta_state & (AMETA_CTRL_ON | AMETA_ALT_ON) != 0 {
+        return None;
+    }
+    if (AKEYCODE_A..=AKEYCODE_Z).contains(&keycode) {
+        let idx = (keycode - AKEYCODE_A) as u8;
+        let ch = if shift {
+            b'A' + idx
+        } else {
+            b'a' + idx
+        } as char;
+        return Some(KeyInput::Text(ch.to_string()));
+    }
+    if (AKEYCODE_0..=AKEYCODE_9).contains(&keycode) {
+        let digit = (keycode - AKEYCODE_0) as u8;
+        const SHIFTED: [char; 10] = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
+        let ch = if shift {
+            SHIFTED[digit as usize]
+        } else {
+            (b'0' + digit) as char
+        };
+        return Some(KeyInput::Text(ch.to_string()));
+    }
+    let (plain, shifted) = match keycode {
+        AKEYCODE_SPACE => (' ', ' '),
+        AKEYCODE_COMMA => (',', '<'),
+        AKEYCODE_PERIOD => ('.', '>'),
+        AKEYCODE_GRAVE => ('`', '~'),
+        AKEYCODE_MINUS => ('-', '_'),
+        AKEYCODE_EQUALS => ('=', '+'),
+        AKEYCODE_LEFT_BRACKET => ('[', '{'),
+        AKEYCODE_RIGHT_BRACKET => (']', '}'),
+        AKEYCODE_BACKSLASH => ('\\', '|'),
+        AKEYCODE_SEMICOLON => (';', ':'),
+        AKEYCODE_APOSTROPHE => ('\'', '"'),
+        AKEYCODE_SLASH => ('/', '?'),
+        AKEYCODE_STAR => ('*', '+'),
+        AKEYCODE_POUND => ('#', '#'),
+        AKEYCODE_AT => ('@', '@'),
+        AKEYCODE_PLUS => ('+', '+'),
+        _ => return None,
+    };
+    Some(KeyInput::Text(
+        if shift { shifted } else { plain }.to_string(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// IME state and events
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImeVisibility {
+    Hidden,
+    Visible,
+}
+
+/// IME commands from the on-screen keyboard / host input connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImeEvent {
+    /// Show the soft keyboard.
+    Show,
+    /// Hide the soft keyboard (cancels an active composition first).
+    Hide,
+    /// `setComposingText`: replace the current composing region, or insert at
+    /// the cursor when there is none.
+    Compose(String),
+    /// `commitText`: replace the composing region (or insert at the cursor)
+    /// with final text and clear the composition.
+    Commit(String),
+    /// `finishComposingText` with rollback: remove composing text and restore
+    /// the buffer that existed before composition.
+    Cancel,
+}
+
+/// Snapshot of the active composition (character offsets, not bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Composition {
+    pub view: String,
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveComposition {
+    view: String,
+    start: usize,
+    end: usize,
+}
+
+/// Ordered input event for the deterministic queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AndroidInputEvent {
+    Key(KeyEvent),
+    Ime(ImeEvent),
+}
+
 /// Callbacks emitted by the bridge for the launcher / app views.
 ///
 /// Coordinates are in view-canvas pixels (floored).
@@ -332,6 +590,38 @@ pub enum InputAction {
     },
     /// Back with no focus to clear.
     Back,
+    /// Raw key-down event (emitted before any semantic text/focus action).
+    KeyDown {
+        keycode: i32,
+        repeat_count: u32,
+    },
+    /// Raw key-up event.
+    KeyUp {
+        keycode: i32,
+    },
+    /// Soft keyboard visibility changed.
+    ImeVisibilityChanged {
+        visible: bool,
+    },
+    /// Composing region changed (`setComposingText`).
+    CompositionChanged {
+        view: String,
+        text: String,
+        composing: String,
+        start: usize,
+        end: usize,
+    },
+    /// Composition was replaced by final text (`commitText`).
+    CompositionCommitted {
+        view: String,
+        text: String,
+        committed: String,
+    },
+    /// Composition was rolled back and removed.
+    CompositionCancelled {
+        view: String,
+        text: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +736,19 @@ impl TextEdit {
         true
     }
 
+    /// Replace character range `start..end` with `s`; returns the new cursor
+    /// (immediately after the inserted text).
+    fn replace_range(&mut self, start: usize, end: usize, s: &str) -> usize {
+        let len = self.char_len();
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+        let b0 = byte_index(&self.text, start);
+        let b1 = byte_index(&self.text, end);
+        self.text.replace_range(b0..b1, s);
+        self.cursor = start + s.chars().count();
+        self.cursor
+    }
+
     fn move_left(&mut self) {
         self.cursor = self.cursor.saturating_sub(1);
     }
@@ -480,6 +783,10 @@ pub struct InputBridge {
     edits: HashMap<String, TextEdit>,
     active: Option<ActivePointer>,
     last_click: Option<(String, u64)>,
+    composition: Option<ActiveComposition>,
+    ime_visible: bool,
+    pressed_keys: HashMap<i32, u32>,
+    queued_input: VecDeque<AndroidInputEvent>,
 }
 
 impl InputBridge {
@@ -498,6 +805,10 @@ impl InputBridge {
             edits: HashMap::new(),
             active: None,
             last_click: None,
+            composition: None,
+            ime_visible: false,
+            pressed_keys: HashMap::new(),
+            queued_input: VecDeque::new(),
         }
     }
 
@@ -828,6 +1139,7 @@ impl InputBridge {
         if self.focused == to {
             return Vec::new();
         }
+        let mut actions = self.cancel_composition();
         let from = self.focused.clone();
         if let Some(id) = &to {
             if self.view_kind(id) == Some(ViewKind::EditText) {
@@ -835,7 +1147,8 @@ impl InputBridge {
             }
         }
         self.focused = to.clone();
-        vec![InputAction::FocusChanged { from, to }]
+        actions.push(InputAction::FocusChanged { from, to });
+        actions
     }
 
     /// Focus a view by id (must be registered; EditText/Button are focusable
@@ -936,11 +1249,25 @@ impl InputBridge {
 
     /// Replace the edit buffer of a view (used to prefill an EditText).
     pub fn set_text(&mut self, id: &str, text: &str) {
+        if self
+            .composition
+            .as_ref()
+            .map(|c| c.view.as_str())
+            == Some(id)
+        {
+            self.composition = None;
+        }
         self.edits
             .insert(id.to_string(), TextEdit::new(text));
     }
 
     pub fn handle_key(&mut self, tree: &mut ViewTree, key: KeyInput) -> Vec<InputAction> {
+        let mut actions = self.finalize_composition();
+        actions.extend(self.handle_key_inner(tree, key));
+        actions
+    }
+
+    fn handle_key_inner(&mut self, tree: &mut ViewTree, key: KeyInput) -> Vec<InputAction> {
         match key {
             KeyInput::Text(s) => self.type_text(&s),
             KeyInput::Backspace => {
@@ -1051,6 +1378,264 @@ impl InputBridge {
                 Vec::new()
             }
         }
+    }
+
+    // -- IME and Android key events -----------------------------------------
+
+    pub fn ime_visibility(&self) -> ImeVisibility {
+        if self.ime_visible {
+            ImeVisibility::Visible
+        } else {
+            ImeVisibility::Hidden
+        }
+    }
+
+    pub fn ime_visible(&self) -> bool {
+        self.ime_visible
+    }
+
+    /// Active composition snapshot, if any.
+    pub fn composition(&self) -> Option<Composition> {
+        let c = self.composition.as_ref()?;
+        let full = self.edits.get(&c.view)?.text.as_str();
+        let text: String = full
+            .chars()
+            .skip(c.start)
+            .take(c.end.saturating_sub(c.start))
+            .collect();
+        Some(Composition {
+            view: c.view.clone(),
+            start: c.start,
+            end: c.end,
+            text,
+        })
+    }
+
+    /// Apply an IME command (compose / commit / cancel / show / hide).
+    pub fn handle_ime(&mut self, ev: ImeEvent) -> Vec<InputAction> {
+        match ev {
+            ImeEvent::Show => {
+                if self.ime_visible {
+                    return Vec::new();
+                }
+                self.ime_visible = true;
+                vec![InputAction::ImeVisibilityChanged { visible: true }]
+            }
+            ImeEvent::Hide => {
+                let was_visible = self.ime_visible;
+                let mut actions = self.cancel_composition();
+                if was_visible {
+                    self.ime_visible = false;
+                    actions.push(InputAction::ImeVisibilityChanged { visible: false });
+                }
+                actions
+            }
+            ImeEvent::Compose(text) => self.apply_composition(&text),
+            ImeEvent::Commit(text) => self.commit_text(&text),
+            ImeEvent::Cancel => self.cancel_composition(),
+        }
+    }
+
+    /// Apply a key down/up event. `Down` emits `KeyDown` first, then the
+    /// semantic actions for the mapped key; `Up` emits only `KeyUp`.
+    pub fn handle_key_event(&mut self, tree: &mut ViewTree, ev: KeyEvent) -> Vec<InputAction> {
+        match ev.action {
+            KeyAction::Down => {
+                let prev = self.pressed_keys.get(&ev.keycode).copied().unwrap_or(0);
+                let repeat = if ev.repeat_count > 0 {
+                    ev.repeat_count
+                } else {
+                    prev
+                };
+                self.pressed_keys.insert(ev.keycode, prev.saturating_add(1));
+                let mut actions = vec![InputAction::KeyDown {
+                    keycode: ev.keycode,
+                    repeat_count: repeat,
+                }];
+                let mapped = key_input_for_android_keycode(ev.keycode, ev.meta_state);
+                let resolved = match mapped {
+                    Some(KeyInput::Text(default)) => Some(KeyInput::Text(
+                        ev.text
+                            .clone()
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or(default),
+                    )),
+                    Some(k) => Some(k),
+                    None => ev
+                        .text
+                        .clone()
+                        .filter(|t| !t.is_empty())
+                        .map(KeyInput::Text),
+                };
+                if let Some(key) = resolved {
+                    actions.extend(self.handle_key(tree, key));
+                }
+                actions
+            }
+            KeyAction::Up => {
+                self.pressed_keys.remove(&ev.keycode);
+                vec![InputAction::KeyUp {
+                    keycode: ev.keycode,
+                }]
+            }
+        }
+    }
+
+    /// Process one ordered Android text/key event.
+    pub fn handle_input_event(
+        &mut self,
+        tree: &mut ViewTree,
+        ev: AndroidInputEvent,
+    ) -> Vec<InputAction> {
+        match ev {
+            AndroidInputEvent::Key(k) => self.handle_key_event(tree, k),
+            AndroidInputEvent::Ime(i) => self.handle_ime(i),
+        }
+    }
+
+    /// Queue an event for deterministic FIFO delivery via `flush_input`.
+    pub fn enqueue_input(&mut self, ev: AndroidInputEvent) {
+        self.queued_input.push_back(ev);
+    }
+
+    pub fn queued_input_len(&self) -> usize {
+        self.queued_input.len()
+    }
+
+    /// Drain queued events in strict FIFO order, concatenating their actions in
+    /// the same order.
+    pub fn flush_input(&mut self, tree: &mut ViewTree) -> Vec<InputAction> {
+        let mut actions = Vec::new();
+        while let Some(ev) = self.queued_input.pop_front() {
+            actions.extend(self.handle_input_event(tree, ev));
+        }
+        actions
+    }
+
+    fn apply_composition(&mut self, text: &str) -> Vec<InputAction> {
+        let Some(view) = self.focused_edit_id() else {
+            return Vec::new();
+        };
+        self.ensure_edit(&view);
+        let (start, old_end) = match &self.composition {
+            Some(c) if c.view == view => (c.start, c.end),
+            _ => {
+                let cursor = self.edits.get(&view).map(|e| e.cursor).unwrap_or(0);
+                (cursor, cursor)
+            }
+        };
+        let end = self
+            .edits
+            .get_mut(&view)
+            .map(|e| e.replace_range(start, old_end, text))
+            .unwrap_or(start);
+        self.composition = Some(ActiveComposition {
+            view: view.clone(),
+            start,
+            end,
+        });
+        let full = self
+            .edits
+            .get(&view)
+            .map(|e| e.text.clone())
+            .unwrap_or_default();
+        vec![
+            InputAction::TextChanged {
+                view: view.clone(),
+                text: full.clone(),
+            },
+            InputAction::CompositionChanged {
+                view,
+                text: full,
+                composing: text.to_string(),
+                start,
+                end,
+            },
+        ]
+    }
+
+    fn commit_text(&mut self, text: &str) -> Vec<InputAction> {
+        let Some(view) = self.focused_edit_id() else {
+            return Vec::new();
+        };
+        self.ensure_edit(&view);
+        let active = self.composition.take().filter(|c| c.view == view);
+        if active.is_none() && text.is_empty() {
+            return Vec::new();
+        }
+        let (start, end) = match active {
+            Some(c) => (c.start, c.end),
+            None => {
+                let cursor = self.edits.get(&view).map(|e| e.cursor).unwrap_or(0);
+                (cursor, cursor)
+            }
+        };
+        if let Some(edit) = self.edits.get_mut(&view) {
+            edit.replace_range(start, end, text);
+        }
+        let full = self
+            .edits
+            .get(&view)
+            .map(|e| e.text.clone())
+            .unwrap_or_default();
+        vec![
+            InputAction::TextChanged {
+                view: view.clone(),
+                text: full.clone(),
+            },
+            InputAction::CompositionCommitted {
+                view,
+                text: full,
+                committed: text.to_string(),
+            },
+        ]
+    }
+
+    fn cancel_composition(&mut self) -> Vec<InputAction> {
+        let Some(comp) = self.composition.take() else {
+            return Vec::new();
+        };
+        if let Some(edit) = self.edits.get_mut(&comp.view) {
+            edit.replace_range(comp.start, comp.end, "");
+        }
+        let full = self
+            .edits
+            .get(&comp.view)
+            .map(|e| e.text.clone())
+            .unwrap_or_default();
+        vec![
+            InputAction::TextChanged {
+                view: comp.view.clone(),
+                text: full.clone(),
+            },
+            InputAction::CompositionCancelled {
+                view: comp.view,
+                text: full,
+            },
+        ]
+    }
+
+    /// Finish an active composition before a direct key is applied: the
+    /// composed text stays in the buffer and the composition is cleared.
+    fn finalize_composition(&mut self) -> Vec<InputAction> {
+        let Some(comp) = self.composition.take() else {
+            return Vec::new();
+        };
+        let full = self
+            .edits
+            .get(&comp.view)
+            .map(|e| e.text.clone())
+            .unwrap_or_default();
+        let composed: String = full
+            .chars()
+            .skip(comp.start)
+            .take(comp.end.saturating_sub(comp.start))
+            .collect();
+        vec![InputAction::CompositionCommitted {
+            view: comp.view,
+            text: full,
+            committed: composed,
+        }]
     }
 
     fn type_text(&mut self, text: &str) -> Vec<InputAction> {
