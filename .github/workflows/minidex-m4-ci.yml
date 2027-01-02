@@ -33,6 +33,14 @@ jobs:
           echo "NDK=$NDK"
           ANDROID_NDK_HOME="$NDK" cargo ndk -t x86_64-linux-android build --release --bin apkrun --bin binderd --bin binderping --bin jnirun --bin bindercli
           ls -l target/x86_64-linux-android/release/{apkrun,binderd,binderping,jnirun,bindercli}
+      - name: Build M5 host snapshot for presenter
+        run: |
+          set -euo pipefail
+          cargo run --release --manifest-path runtime/Cargo.toml --bin apkrun -- \
+            runtime/tests/fixtures/m5.apk --snapshot runtime/m5-host.png \
+            --width 240 --height 160
+          test -s runtime/m5-host.png
+          ls -l runtime/m5-host.png
       - name: Build native JNI probe for Android
         run: |
           NDK=$(ls -d ${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/ndk/* | sort -V | tail -1)
@@ -55,6 +63,14 @@ jobs:
             --key-pass pass:android --out runtime/install_demo-signed.apk \
             runtime/install_demo-aligned.apk
           "$BT/apksigner" verify --verbose --print-certs runtime/install_demo-signed.apk
+      - name: Build presenter and GLES probe APKs
+        run: |
+          set -euo pipefail
+          python3 runtime/scripts/build_presenter_apk.py \
+            --asset runtime/m5-host.png \
+            --keystore runtime/install-debug.jks \
+            --out-dir runtime
+          ls -l runtime/presenter-signed.apk runtime/glprobe-signed.apk
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -68,6 +84,7 @@ jobs:
           arch: x86_64
           profile: pixel_6
           disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: |
             adb wait-for-device
             echo "SDK=$(adb shell getprop ro.build.version.sdk | tr -d '\r')"
@@ -104,9 +121,52 @@ jobs:
             adb shell "cd /data/local/tmp/minidex && ./bindercli --service-list | head -5 && ./bindercli --package-path android && ./bindercli --packages | head -5"
             adb shell "cd /data/local/tmp/minidex && ./apkrun m5.apk --tree --snapshot m5.png --width 240 --height 160"
             adb pull /data/local/tmp/minidex/m5.png runtime/m5-snapshot.png
+            echo "M6 PRESENTER + GLES:"
+            adb install -r runtime/presenter-signed.apk
+            adb install -r runtime/glprobe-signed.apk
+            adb logcat -c
+            adb shell am force-stop com.example.present || true
+            adb shell am start -W -n com.example.present/.PresenterActivity
+            sleep 2
+            adb shell screencap -p /sdcard/present.png
+            adb pull /sdcard/present.png runtime/m6-presenter.png
+            adb shell am force-stop com.example.present || true
+            adb shell am force-stop com.example.glprobe || true
+            adb shell am start -W -n com.example.glprobe/.GlActivity
+            sleep 2
+            adb shell screencap -p /sdcard/gles.png
+            adb pull /sdcard/gles.png runtime/m6-gles.png
+            adb shell am force-stop com.example.glprobe || true
+            adb logcat -d | grep -E "M6Present|M6GL" > runtime/m6-logcat.txt || true
+            cat runtime/m6-logcat.txt
+            if [ ! -s runtime/m6-presenter.png ]; then
+              echo "missing or empty runtime/m6-presenter.png"
+              exit 1
+            fi
+            if [ ! -s runtime/m6-gles.png ]; then
+              echo "missing or empty runtime/m6-gles.png"
+              exit 1
+            fi
+            if ! grep -q "M6Present" runtime/m6-logcat.txt; then
+              echo "missing M6Present log marker"
+              exit 1
+            fi
+            if ! grep -q "M6GL" runtime/m6-logcat.txt; then
+              echo "missing M6GL log marker"
+              exit 1
+            fi
 
       - name: Upload M5 snapshot artifact
         uses: actions/upload-artifact@v4
         with:
           name: m5-snapshot
           path: runtime/m5-snapshot.png
+
+      - name: Upload M6 presentation and GLES artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m6-window-gpu
+          path: |
+            runtime/m6-presenter.png
+            runtime/m6-gles.png
