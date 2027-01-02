@@ -93,7 +93,8 @@ impl M8Runtime {
         self.hle.jni.install(&mut self.mem)
     }
 
-    /// Load an AArch64 ELF64 `.so` into sequential 16 MiB slots and invoke
+    /// Load an AArch64 ELF64 `.so` into sequential 16 MiB slots, resolve cross-`.so`
+    /// symbols, run `DT_INIT` / `DT_INIT_ARRAY` constructors, and invoke
     /// `JNI_OnLoad(JAVA_VM_VA, NULL)` automatically when exported.
     pub fn load_arm64_so(&mut self, name: &str, bytes: &[u8]) -> Result<Elf64Image> {
         self.install_jni()?;
@@ -102,7 +103,17 @@ impl M8Runtime {
         }
         let base_va = self.next_so_base;
         self.next_so_base = self.next_so_base.saturating_add(SO_BASE_STRIDE);
-        let img = Elf64Image::load(bytes, &mut self.mem, base_va)?;
+        let img = Elf64Image::load_with_exports(
+            bytes,
+            &mut self.mem,
+            base_va,
+            &self.hle.global_exports,
+        )?;
+        self.hle.register_exports(&img.exports);
+
+        for &init_va in &img.init_fns {
+            self.call(init_va, 100_000)?;
+        }
 
         if let Some(&onload_va) = img.exports.get("JNI_OnLoad") {
             self.hle.jni.onload_calls += 1;
@@ -113,6 +124,22 @@ impl M8Runtime {
 
         self.loaded_libs.push((name.to_string(), img.clone()));
         Ok(img)
+    }
+
+    /// Load assets and all `lib/arm64-v8a/*.so` libraries from an APK bundle,
+    /// sorting libraries with fewer dependencies first.
+    pub fn load_apk_libraries(&mut self, bundle: &ApkNativeBundle) -> Result<Vec<String>> {
+        self.load_apk_bundle(bundle);
+        let mut names: Vec<String> = bundle.arm64_libs.keys().cloned().collect();
+        names.sort();
+        let mut loaded = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(bytes) = bundle.arm64_libs.get(&name) {
+                self.load_arm64_so(&name, bytes)?;
+                loaded.push(name);
+            }
+        }
+        Ok(loaded)
     }
 
     pub fn lookup_jni_native(

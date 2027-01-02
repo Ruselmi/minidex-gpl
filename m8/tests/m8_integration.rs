@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use minidex_m8::elf64::{
-    Elf64Image, DT_JMPREL, DT_NEEDED, DT_NULL, DT_PLTRELSZ, DT_STRSZ, DT_STRTAB, DT_SYMENT,
-    DT_SYMTAB, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_AARCH64, PF_R, PF_W, PF_X, PT_DYNAMIC,
-    PT_LOAD, R_AARCH64_JUMP_SLOT,
+    Elf64Image, DT_INIT_ARRAY, DT_INIT_ARRAYSZ, DT_JMPREL, DT_NEEDED, DT_NULL, DT_PLTRELSZ,
+    DT_RELA, DT_RELAENT, DT_RELASZ, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB, ELFCLASS64,
+    ELFDATA2LSB, ELF_MAGIC, EM_AARCH64, PF_R, PF_W, PF_X, PT_DYNAMIC, PT_LOAD,
+    R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE,
 };
 use minidex_m8::memory::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use minidex_m8::M8Runtime;
@@ -1456,4 +1457,297 @@ fn cranelift_jit_stage5_fp32_mem_fcmp_convert_and_fmadd() {
     assert_eq!(rt.cpu.x[0], 14);
     assert_eq!(f32::from_bits(rt.cpu.v[4] as u32), 14.0f32);
     assert_eq!(f32::from_bits(rt.cpu.v[5] as u32), -14.0f32);
+}
+
+fn build_libmath_elf64() -> Vec<u8> {
+    // Layout (0x1000 bytes):
+    // 0x0040: PT_LOAD, 0x0078: PT_DYNAMIC
+    // 0x0200: init_ctor -> writes 0x7777u64 to [0x0900] (PC-relative ADRP + ADD or LDR literal)
+    // 0x0280: triple_add(x0, x1) -> (x0 + x1) * 3
+    // 0x0380: .dynsym (null, triple_add)
+    // 0x0400: .dynstr ("\0triple_add\0")
+    // 0x0500: .rela.dyn (R_AARCH64_RELATIVE for init_array[0] -> 0x0200)
+    // 0x0600: .init_array (8 bytes, filled by relocation)
+    // 0x0700: .dynamic
+    // 0x0900: marker slot (written by init_ctor)
+    let mut buf = vec![0u8; 0x1000];
+    buf[0..4].copy_from_slice(&ELF_MAGIC);
+    buf[4] = ELFCLASS64;
+    buf[5] = ELFDATA2LSB;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    let write_ph = |b: &mut [u8], off: usize, p_type: u32, p_flags: u32, p_off: u64, p_va: u64, p_sz: u64| {
+        b[off..off + 4].copy_from_slice(&p_type.to_le_bytes());
+        b[off + 4..off + 8].copy_from_slice(&p_flags.to_le_bytes());
+        b[off + 8..off + 16].copy_from_slice(&p_off.to_le_bytes());
+        b[off + 16..off + 24].copy_from_slice(&p_va.to_le_bytes());
+        b[off + 24..off + 32].copy_from_slice(&p_va.to_le_bytes());
+        b[off + 32..off + 40].copy_from_slice(&p_sz.to_le_bytes());
+        b[off + 40..off + 48].copy_from_slice(&p_sz.to_le_bytes());
+        b[off + 48..off + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    };
+    write_ph(&mut buf, 0x40, PT_LOAD, PF_R | PF_W | PF_X, 0, 0, 0x1000);
+    write_ph(&mut buf, 0x78, PT_DYNAMIC, PF_R | PF_W, 0x0700, 0x0700, 0x0100);
+
+    // init_ctor @ 0x0200: ADR X9, 0x0900 (+0x700); MOVZ X10, #0x7777; STR X10, [X9]; RET
+    let ctor: [u32; 4] = [
+        0x1000_3809, // ADR X9, +0x700 (immhi=0xE0, immlo=0 -> 0x700)
+        movz64(10, 0x7777, 0),
+        0xF900_012A, // STR X10, [X9, #0]
+        0xD65F_03C0, // RET
+    ];
+    for (i, w) in ctor.iter().enumerate() {
+        buf[0x0200 + i * 4..0x0200 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    // triple_add @ 0x0280: ADD X0, X0, X1; MOVZ X2, #3; MUL X0, X0, X2; RET
+    let fn_code: [u32; 4] = [
+        add_reg(0, 0, 1),
+        movz64(2, 3, 0),
+        0x9B02_7C00, // MADD X0, X0, X2, XZR
+        0xD65F_03C0, // RET
+    ];
+    for (i, w) in fn_code.iter().enumerate() {
+        buf[0x0280 + i * 4..0x0280 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    let dynstr = b"\0triple_add\0";
+    buf[0x0400..0x0400 + dynstr.len()].copy_from_slice(dynstr);
+
+    let mut dynsym = Vec::new();
+    dynsym.extend_from_slice(&[0u8; 24]);
+    push_u32(&mut dynsym, 1);
+    dynsym.push(0x12);
+    dynsym.push(0);
+    push_u16(&mut dynsym, 1);
+    push_u64(&mut dynsym, 0x0280);
+    push_u64(&mut dynsym, 16);
+    buf[0x0380..0x0380 + dynsym.len()].copy_from_slice(&dynsym);
+
+    // .rela.dyn at 0x0500: R_AARCH64_RELATIVE at 0x0600 -> base_va + 0x0200
+    let mut rela = Vec::new();
+    push_u64(&mut rela, 0x0600);
+    push_u64(&mut rela, R_AARCH64_RELATIVE as u64);
+    push_u64(&mut rela, 0x0200);
+    buf[0x0500..0x0500 + rela.len()].copy_from_slice(&rela);
+
+    let mut dyn_tbl = Vec::new();
+    for (tag, val) in [
+        (DT_STRTAB, 0x0400u64),
+        (DT_STRSZ, dynstr.len() as u64),
+        (DT_SYMTAB, 0x0380u64),
+        (DT_SYMENT, 24u64),
+        (DT_RELA, 0x0500u64),
+        (DT_RELASZ, rela.len() as u64),
+        (DT_RELAENT, 24u64),
+        (DT_INIT_ARRAY, 0x0600u64),
+        (DT_INIT_ARRAYSZ, 8u64),
+        (DT_NULL, 0u64),
+    ] {
+        push_u64(&mut dyn_tbl, tag as u64);
+        push_u64(&mut dyn_tbl, val);
+    }
+    buf[0x0700..0x0700 + dyn_tbl.len()].copy_from_slice(&dyn_tbl);
+    buf
+}
+
+fn build_libapp_elf64() -> Vec<u8> {
+    // Imports: triple_add (R_AARCH64_GLOB_DAT @ 0x0800), dlopen (JUMP_SLOT @ 0x0808), dlsym (JUMP_SLOT @ 0x0810)
+    // Exports: run_app(a, b) @ 0x0200 -> calls triple_add(a, b), calls dlopen("libm.so", 1),
+    //          calls dlsym(h, "triple_add") into X1, returns triple_add(a, b) in X0.
+    let mut buf = vec![0u8; 0x1000];
+    buf[0..4].copy_from_slice(&ELF_MAGIC);
+    buf[4] = ELFCLASS64;
+    buf[5] = ELFDATA2LSB;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes());
+    buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    let write_ph = |b: &mut [u8], off: usize, p_type: u32, p_flags: u32, p_off: u64, p_va: u64, p_sz: u64| {
+        b[off..off + 4].copy_from_slice(&p_type.to_le_bytes());
+        b[off + 4..off + 8].copy_from_slice(&p_flags.to_le_bytes());
+        b[off + 8..off + 16].copy_from_slice(&p_off.to_le_bytes());
+        b[off + 16..off + 24].copy_from_slice(&p_va.to_le_bytes());
+        b[off + 24..off + 32].copy_from_slice(&p_va.to_le_bytes());
+        b[off + 32..off + 40].copy_from_slice(&p_sz.to_le_bytes());
+        b[off + 40..off + 48].copy_from_slice(&p_sz.to_le_bytes());
+        b[off + 48..off + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    };
+    write_ph(&mut buf, 0x40, PT_LOAD, PF_R | PF_W | PF_X, 0, 0, 0x1000);
+    write_ph(&mut buf, 0x78, PT_DYNAMIC, PF_R | PF_W, 0x0700, 0x0700, 0x0100);
+
+    // Strings at 0x0900 & 0x0920
+    buf[0x0900..0x0908].copy_from_slice(b"libm.so\0");
+    buf[0x0920..0x092B].copy_from_slice(b"triple_add\0");
+
+    // run_app(x0=a, x1=b) @ 0x0200
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // ADR X19, 0x0800 (offset from 0x0204 = +0x5FC)
+    let imm = 0x5FCu32;
+    c.push(0x1000_0013 | ((imm & 3) << 29) | (((imm >> 2) & 0x7_FFFF) << 5));
+    // call GOT[0] = triple_add(a, b)
+    c.push(ldr_u64(9, 19, 0));
+    c.push(blr(9));
+    c.push(orr_mov(20, 0)); // X20 = result
+    // dlopen("libm.so", 1): ADR X0, 0x0900 (from pc=0x0214 -> +0x6EC)
+    let imm_lib = 0x6ECu32;
+    c.push(0x1000_0000 | ((imm_lib & 3) << 29) | (((imm_lib >> 2) & 0x7_FFFF) << 5));
+    c.push(movz64(1, 1, 0));
+    c.push(ldr_u64(9, 19, 8));
+    c.push(blr(9));
+    // dlsym(h, "triple_add"): ADR X1, 0x0920 (from pc=0x0224 -> +0x6FC)
+    let imm_sym = 0x6FCu32;
+    c.push(0x1000_0001 | ((imm_sym & 3) << 29) | (((imm_sym >> 2) & 0x7_FFFF) << 5));
+    c.push(ldr_u64(9, 19, 16));
+    c.push(blr(9));
+    c.push(orr_mov(1, 0));  // X1 = dlsym("triple_add")
+    c.push(orr_mov(0, 20)); // X0 = triple_add(a, b)
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+    for (i, w) in c.iter().enumerate() {
+        buf[0x0200 + i * 4..0x0200 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    let dynstr = b"\0run_app\0triple_add\0dlopen\0dlsym\0";
+    buf[0x0400..0x0400 + dynstr.len()].copy_from_slice(dynstr);
+
+    let mut dynsym = Vec::new();
+    dynsym.extend_from_slice(&[0u8; 24]); // 0: null
+    // 1: run_app
+    push_u32(&mut dynsym, 1); dynsym.push(0x12); dynsym.push(0); push_u16(&mut dynsym, 1); push_u64(&mut dynsym, 0x0200); push_u64(&mut dynsym, 64);
+    // 2: triple_add (undef)
+    push_u32(&mut dynsym, 9); dynsym.push(0x12); dynsym.push(0); push_u16(&mut dynsym, 0); push_u64(&mut dynsym, 0); push_u64(&mut dynsym, 0);
+    // 3: dlopen (undef)
+    push_u32(&mut dynsym, 20); dynsym.push(0x12); dynsym.push(0); push_u16(&mut dynsym, 0); push_u64(&mut dynsym, 0); push_u64(&mut dynsym, 0);
+    // 4: dlsym (undef)
+    push_u32(&mut dynsym, 27); dynsym.push(0x12); dynsym.push(0); push_u16(&mut dynsym, 0); push_u64(&mut dynsym, 0); push_u64(&mut dynsym, 0);
+    buf[0x0380..0x0380 + dynsym.len()].copy_from_slice(&dynsym);
+
+    let mut rela = Vec::new();
+    push_u64(&mut rela, 0x0800); push_u64(&mut rela, (2u64 << 32) | R_AARCH64_GLOB_DAT as u64); push_u64(&mut rela, 0);
+    push_u64(&mut rela, 0x0808); push_u64(&mut rela, (3u64 << 32) | R_AARCH64_JUMP_SLOT as u64); push_u64(&mut rela, 0);
+    push_u64(&mut rela, 0x0810); push_u64(&mut rela, (4u64 << 32) | R_AARCH64_JUMP_SLOT as u64); push_u64(&mut rela, 0);
+    buf[0x0500..0x0500 + rela.len()].copy_from_slice(&rela);
+
+    let mut dyn_tbl = Vec::new();
+    for (tag, val) in [
+        (DT_STRTAB, 0x0400u64),
+        (DT_STRSZ, dynstr.len() as u64),
+        (DT_SYMTAB, 0x0380u64),
+        (DT_SYMENT, 24u64),
+        (DT_RELA, 0x0500u64),
+        (DT_RELASZ, rela.len() as u64),
+        (DT_RELAENT, 24u64),
+        (DT_NULL, 0u64),
+    ] {
+        push_u64(&mut dyn_tbl, tag as u64);
+        push_u64(&mut dyn_tbl, val);
+    }
+    buf[0x0700..0x0700 + dyn_tbl.len()].copy_from_slice(&dyn_tbl);
+    buf
+}
+
+#[test]
+fn elf64_multi_so_init_array_cross_linking_and_dlsym() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let libmath = rt.load_arm64_so("libmath.so", &build_libmath_elf64()).unwrap();
+    let ctor_marker = rt.mem.read_u64(libmath.base_va + 0x0900).unwrap();
+    assert_eq!(ctor_marker, 0x7777, "DT_INIT_ARRAY constructor should have run");
+
+    let libapp = rt.load_arm64_so("libapp.so", &build_libapp_elf64()).unwrap();
+    let run_app = *libapp.exports.get("run_app").expect("run_app exported");
+    rt.cpu.x[0] = 5;
+    rt.cpu.x[1] = 9;
+    rt.call(run_app, 10_000).unwrap();
+    assert_eq!(rt.cpu.x[0], 42);
+    assert_eq!(rt.cpu.x[1], *libmath.exports.get("triple_add").unwrap());
+}
+
+#[test]
+fn bionic_vfs_openat_read_lseek_fstat_and_getrandom() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    rt.syscalls
+        .add_vfs_file("/data/local/tmp/level.dat", b"minidex-stage7-vfs!".to_vec());
+
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let path_va = data_va;
+    let stat_va = data_va + 0x100;
+    let read_va = data_va + 0x200;
+    let rnd_va = data_va + 0x300;
+    rt.mem.write_cstr(path_va, "/data/local/tmp/level.dat").unwrap();
+
+    let svc0 = 0xD400_0001u32;
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+    };
+    let mut c = Vec::new();
+    // openat(-100, path_va, 0)
+    c.push(movz64(0, 0, 0));
+    push_u64_imm(&mut c, 1, path_va);
+    c.push(movz64(2, 0, 0));
+    c.push(movz64(8, 56, 0));
+    c.push(svc0);
+    c.push(orr_mov(19, 0)); // X19 = fd
+
+    // fstat(fd, stat_va)
+    c.push(orr_mov(0, 19));
+    push_u64_imm(&mut c, 1, stat_va);
+    c.push(movz64(8, 80, 0));
+    c.push(svc0);
+
+    // lseek(fd, 8, SEEK_SET=0)
+    c.push(orr_mov(0, 19));
+    c.push(movz64(1, 8, 0));
+    c.push(movz64(2, 0, 0));
+    c.push(movz64(8, 62, 0));
+    c.push(svc0);
+
+    // read(fd, read_va, 11)
+    c.push(orr_mov(0, 19));
+    push_u64_imm(&mut c, 1, read_va);
+    c.push(movz64(2, 11, 0));
+    c.push(movz64(8, 63, 0));
+    c.push(svc0);
+    c.push(orr_mov(20, 0)); // X20 = bytes_read
+
+    // close(fd)
+    c.push(orr_mov(0, 19));
+    c.push(movz64(8, 57, 0));
+    c.push(svc0);
+
+    // getrandom(rnd_va, 16, 0)
+    push_u64_imm(&mut c, 0, rnd_va);
+    c.push(movz64(1, 16, 0));
+    c.push(movz64(2, 0, 0));
+    c.push(movz64(8, 278, 0));
+    c.push(svc0);
+
+    c.push(orr_mov(0, 20));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_7000, &c);
+    rt.call(0x0040_7000, 10_000).unwrap();
+
+    assert_eq!(rt.cpu.x[0], 11);
+    assert_eq!(rt.mem.read_u64(stat_va + 48).unwrap(), 19);
+    let mut out = [0u8; 11];
+    rt.mem.read_bytes(read_va, &mut out).unwrap();
+    assert_eq!(&out, b"stage7-vfs!");
+    let mut rnd = [0u8; 16];
+    rt.mem.read_bytes(rnd_va, &mut rnd).unwrap();
+    assert!(rnd.iter().any(|&b| b != 0), "getrandom returned all zeros");
 }

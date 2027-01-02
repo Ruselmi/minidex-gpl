@@ -27,6 +27,9 @@ pub struct HleRegistry {
     pub audio: AudioState,
     pub input: InputQueueState,
     pub pending_join: Option<(u64, u64)>,
+    pub global_exports: HashMap<String, u64>,
+    dl_handles: HashMap<u64, String>,
+    next_dl_handle: u64,
     gl_string_cache: HashMap<u32, u64>,
     open_assets: HashMap<u64, OpenAsset>,
     next_asset_handle: u64,
@@ -44,9 +47,18 @@ impl HleRegistry {
             audio: AudioState::new(),
             input: InputQueueState::new(),
             pending_join: None,
+            global_exports: HashMap::new(),
+            dl_handles: HashMap::new(),
+            next_dl_handle: 2,
             gl_string_cache: HashMap::new(),
             open_assets: HashMap::new(),
             next_asset_handle: 1,
+        }
+    }
+
+    pub fn register_exports(&mut self, exports: &HashMap<String, u64>) {
+        for (k, &v) in exports {
+            self.global_exports.insert(k.clone(), v);
         }
     }
 
@@ -117,6 +129,156 @@ impl HleRegistry {
                 .read_cstr(cpu.x[0], 65536)
                 .map(|s| s.len() as u64)
                 .unwrap_or(0),
+            "calloc" => {
+                let total = cpu.x[0].saturating_mul(cpu.x[1]);
+                let va = mem.malloc_simple(total);
+                if va != 0 && total > 0 {
+                    let zeros = vec![0u8; (total as usize).min(64 * 1024 * 1024)];
+                    let _ = mem.write_bytes(va, &zeros);
+                }
+                va
+            }
+            "realloc" => {
+                let old_va = cpu.x[0];
+                let new_sz = cpu.x[1];
+                let new_va = mem.malloc_simple(new_sz);
+                if old_va != 0 && new_va != 0 && new_sz > 0 {
+                    let copy_n = (new_sz as usize).min(65536);
+                    let mut buf = vec![0u8; copy_n];
+                    if mem.read_bytes(old_va, &mut buf).is_ok() {
+                        let _ = mem.write_bytes(new_va, &buf);
+                    }
+                }
+                new_va
+            }
+            "memmove" => {
+                let dst = cpu.x[0];
+                let src = cpu.x[1];
+                let n = (cpu.x[2] as usize).min(64 * 1024 * 1024);
+                let mut buf = vec![0u8; n];
+                if mem.read_bytes(src, &mut buf).is_ok() {
+                    let _ = mem.write_bytes(dst, &buf);
+                }
+                dst
+            }
+            "memcmp" => {
+                let n = (cpu.x[2] as usize).min(64 * 1024 * 1024);
+                let mut a = vec![0u8; n];
+                let mut b = vec![0u8; n];
+                let _ = mem.read_bytes(cpu.x[0], &mut a);
+                let _ = mem.read_bytes(cpu.x[1], &mut b);
+                let mut cmp = 0i64;
+                for i in 0..n {
+                    if a[i] != b[i] {
+                        cmp = (a[i] as i64) - (b[i] as i64);
+                        break;
+                    }
+                }
+                cmp as u64
+            }
+            "strcmp" => {
+                let a = mem.read_cstr(cpu.x[0], 65536).unwrap_or_default();
+                let b = mem.read_cstr(cpu.x[1], 65536).unwrap_or_default();
+                match a.cmp(&b) {
+                    std::cmp::Ordering::Less => (-1i64) as u64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }
+            }
+            "strncmp" => {
+                let n = (cpu.x[2] as usize).min(65536);
+                let a = mem.read_cstr(cpu.x[0], n).unwrap_or_default();
+                let b = mem.read_cstr(cpu.x[1], n).unwrap_or_default();
+                let ab = &a.as_bytes()[..a.len().min(n)];
+                let bb = &b.as_bytes()[..b.len().min(n)];
+                match ab.cmp(bb) {
+                    std::cmp::Ordering::Less => (-1i64) as u64,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }
+            }
+            "strcpy" => {
+                let dst = cpu.x[0];
+                let s = mem.read_cstr(cpu.x[1], 65536).unwrap_or_default();
+                let _ = mem.write_cstr(dst, &s);
+                dst
+            }
+            "strncpy" => {
+                let dst = cpu.x[0];
+                let n = (cpu.x[2] as usize).min(65536);
+                let s = mem.read_cstr(cpu.x[1], n).unwrap_or_default();
+                let mut out = vec![0u8; n];
+                let sb = s.as_bytes();
+                let copy_len = sb.len().min(n);
+                out[..copy_len].copy_from_slice(&sb[..copy_len]);
+                let _ = mem.write_bytes(dst, &out);
+                dst
+            }
+
+            // libdl.so
+            "dlopen" => {
+                if cpu.x[0] == 0 {
+                    1
+                } else {
+                    let name = mem.read_cstr(cpu.x[0], 512).unwrap_or_default();
+                    let h = self.next_dl_handle.max(2);
+                    self.next_dl_handle = h + 1;
+                    self.dl_handles.insert(h, name);
+                    h
+                }
+            }
+            "dlsym" => {
+                let sym = mem.read_cstr(cpu.x[1], 512).unwrap_or_default();
+                if let Some(&va) = self.global_exports.get(&sym) {
+                    va
+                } else {
+                    mem.allocate_hle_slot(&sym).unwrap_or(0)
+                }
+            }
+            "dlclose" | "dlerror" => 0,
+
+            // libm.so (FP32 AAPCS64)
+            "sinf" => {
+                let r = f32::from_bits(cpu.v[0] as u32).sin();
+                cpu.v[0] = r.to_bits() as u128;
+                r.to_bits() as u64
+            }
+            "cosf" => {
+                let r = f32::from_bits(cpu.v[0] as u32).cos();
+                cpu.v[0] = r.to_bits() as u128;
+                r.to_bits() as u64
+            }
+            "tanf" => {
+                let r = f32::from_bits(cpu.v[0] as u32).tan();
+                cpu.v[0] = r.to_bits() as u128;
+                r.to_bits() as u64
+            }
+            "sqrtf" => {
+                let r = f32::from_bits(cpu.v[0] as u32).sqrt();
+                cpu.v[0] = r.to_bits() as u128;
+                r.to_bits() as u64
+            }
+            "floorf" => {
+                let r = f32::from_bits(cpu.v[0] as u32).floor();
+                cpu.v[0] = r.to_bits() as u128;
+                r.to_bits() as u64
+            }
+            "ceilf" => {
+                let r = f32::from_bits(cpu.v[0] as u32).ceil();
+                cpu.v[0] = r.to_bits() as u128;
+                r.to_bits() as u64
+            }
+            "powf" => {
+                let r = f32::from_bits(cpu.v[0] as u32).powf(f32::from_bits(cpu.v[1] as u32));
+                cpu.v[0] = r.to_bits() as u128;
+                r.to_bits() as u64
+            }
+            "atan2f" => {
+                let r = f32::from_bits(cpu.v[0] as u32).atan2(f32::from_bits(cpu.v[1] as u32));
+                cpu.v[0] = r.to_bits() as u128;
+                r.to_bits() as u64
+            }
+
             "pthread_self" => 1,
 
             // libEGL.so

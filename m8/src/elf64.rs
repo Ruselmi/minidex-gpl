@@ -26,7 +26,10 @@ pub const DT_RELASZ: i64 = 8;
 pub const DT_RELAENT: i64 = 9;
 pub const DT_STRSZ: i64 = 10;
 pub const DT_SYMENT: i64 = 11;
+pub const DT_INIT: i64 = 12;
 pub const DT_JMPREL: i64 = 23;
+pub const DT_INIT_ARRAY: i64 = 25;
+pub const DT_INIT_ARRAYSZ: i64 = 27;
 
 pub const R_AARCH64_ABS64: u32 = 257;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
@@ -43,6 +46,7 @@ pub struct Elf64Image {
     pub exports: HashMap<String, u64>,
     pub imports: HashMap<u64, String>,
     pub reloc_count: usize,
+    pub init_fns: Vec<u64>,
 }
 
 fn read_u16(b: &[u8], off: usize) -> Result<u16> {
@@ -67,6 +71,17 @@ fn read_i64(b: &[u8], off: usize) -> Result<i64> {
 impl Elf64Image {
     /// Load an ELF64 little-endian AArch64 shared object into `mem` at `base_va`.
     pub fn load(bytes: &[u8], mem: &mut GuestMemory, base_va: u64) -> Result<Self> {
+        Self::load_with_exports(bytes, mem, base_va, &HashMap::new())
+    }
+
+    /// Load an ELF64 little-endian AArch64 shared object, resolving undefined symbols
+    /// against `global_exports` before falling back to HLE trampoline slots.
+    pub fn load_with_exports(
+        bytes: &[u8],
+        mem: &mut GuestMemory,
+        base_va: u64,
+        global_exports: &HashMap<String, u64>,
+    ) -> Result<Self> {
         if bytes.len() < 64 {
             bail!("ELF too small: {} bytes", bytes.len());
         }
@@ -145,6 +160,9 @@ impl Elf64Image {
         let mut relaent: usize = 24;
         let mut jmprel_va: Option<u64> = None;
         let mut pltrelsz: usize = 0;
+        let mut init_va: Option<u64> = None;
+        let mut init_array_va: Option<u64> = None;
+        let mut init_arraysz: usize = 0;
 
         // 2. Parse PT_DYNAMIC table from mapped guest memory.
         if let Some(dva) = dyn_va {
@@ -165,6 +183,17 @@ impl Elf64Image {
                     DT_RELAENT => relaent = val.max(24) as usize,
                     DT_JMPREL => jmprel_va = Some(base_va.wrapping_add(val)),
                     DT_PLTRELSZ => pltrelsz = val as usize,
+                    DT_INIT => {
+                        if val != 0 {
+                            init_va = Some(base_va.wrapping_add(val));
+                        }
+                    }
+                    DT_INIT_ARRAY => {
+                        if val != 0 {
+                            init_array_va = Some(base_va.wrapping_add(val));
+                        }
+                    }
+                    DT_INIT_ARRAYSZ => init_arraysz = val as usize,
                     _ => {}
                 }
             }
@@ -205,6 +234,9 @@ impl Elf64Image {
             let name = mem.read_cstr(strtab + st_name as u64, strsz.max(256))?;
 
             if st_shndx == SHN_UNDEF || st_value == 0 {
+                if let Some(&ext_va) = global_exports.get(&name) {
+                    return Ok(ext_va);
+                }
                 let slot = mem.allocate_hle_slot(&name)?;
                 imports.insert(slot, name);
                 Ok(slot)
@@ -279,6 +311,23 @@ impl Elf64Image {
             }
         }
 
+        let mut init_fns = Vec::new();
+        if let Some(iva) = init_va {
+            if iva != 0 {
+                init_fns.push(iva);
+            }
+        }
+        if let Some(arr_va) = init_array_va {
+            let count = (init_arraysz / 8).min(512);
+            for i in 0..count {
+                if let Ok(fn_va) = mem.read_u64(arr_va + (i * 8) as u64) {
+                    if fn_va != 0 && fn_va != u64::MAX {
+                        init_fns.push(fn_va);
+                    }
+                }
+            }
+        }
+
         let _ = read_i64;
         Ok(Self {
             base_va,
@@ -287,6 +336,7 @@ impl Elf64Image {
             exports,
             imports,
             reloc_count,
+            init_fns,
         })
     }
 }
