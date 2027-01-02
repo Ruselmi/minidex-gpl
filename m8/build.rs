@@ -48,6 +48,11 @@ fn main() {
             }
         }
         #[cfg(target_os = "linux")]
-        println!("cargo:rustc-link-lib=dylib=stdc++");
+        {
+            if !found_libs.contains("fmt") {
+                println!("cargo:rustc-link-lib=dylib=fmt");
+            }
+            println!("cargo:rustc-link-lib=dylib=stdc++");
+        }
     }
 }
