@@ -384,7 +384,7 @@ impl FutexTable {
         self.wait_calls.fetch_add(1, Ordering::Relaxed);
         // Register while holding the queue-map lock so a concurrent cleanup
         // cannot unlink the queue between lookup and slot insertion.
-        let (q, mut st, ticket) = {
+        let (q, ticket) = {
             let mut map = self.queues.lock().unwrap_or_else(|p| p.into_inner());
             let q = map
                 .entry(addr)
@@ -402,11 +402,23 @@ impl FutexTable {
             let ticket = st.next_ticket;
             st.next_ticket += 1;
             st.slots.insert(ticket, false);
+            drop(st);
             drop(map);
-            (q, st, ticket)
+            (q, ticket)
         };
+        // Re-lock the queue state; a concurrent wake may already have marked
+        // the ticket as released, which the wait loop below observes.
+        let mut st = q.state.lock().unwrap_or_else(|p| p.into_inner());
 
-        let cur = mem.read_u32(addr)?;
+        let cur = match mem.read_u32(addr) {
+            Ok(v) => v,
+            Err(e) => {
+                st.slots.remove(&ticket);
+                drop(st);
+                self.maybe_cleanup(addr, &q);
+                return Err(e);
+            }
+        };
         if cur != expected {
             st.slots.remove(&ticket);
             drop(st);
@@ -831,7 +843,7 @@ impl CondvarTable {
         timeout: Option<Duration>,
     ) -> Result<bool> {
         self.wait_calls.fetch_add(1, Ordering::Relaxed);
-        let (entry, mut st, ticket) = {
+        let (entry, ticket) = {
             let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
             let entry = map
                 .entry(va)
@@ -849,9 +861,11 @@ impl CondvarTable {
             let ticket = st.next_ticket;
             st.next_ticket += 1;
             st.slots.insert(ticket, false);
+            drop(st);
             drop(map);
-            (entry, st, ticket)
+            (entry, ticket)
         };
+        let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
 
         // Release the mutex only after the waiter is registered, so a signal
         // sent immediately after the unlock cannot be lost.
@@ -1424,15 +1438,18 @@ impl ThreadRuntime {
                 let recovered = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
                 let mut reg =
                     self.inner.registry.lock().unwrap_or_else(|p| p.into_inner());
+                let mut release_slot = true;
                 if let Some(rec) = reg.records.get_mut(&tid) {
                     if rec.info.os_thread {
                         rec.info.os_thread = false;
-                        reg.os_threads = reg.os_threads.saturating_sub(1);
+                    } else {
+                        release_slot = false;
                     }
                     rec.info.cooperative = true;
                     rec.info.error = None;
                     rec.job = recovered;
-                } else {
+                }
+                if release_slot {
                     reg.os_threads = reg.os_threads.saturating_sub(1);
                 }
                 drop(reg);
