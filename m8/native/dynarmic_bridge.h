@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 typedef struct M8DynarmicHandle M8DynarmicHandle;
+typedef struct M8ExclusiveMonitor M8ExclusiveMonitor;
 
 // Must match Rust `#[repr(C)] struct Arm64CpuState` in src/arm64_jit.rs.
 typedef struct M8Arm64CpuState {
@@ -20,6 +21,7 @@ typedef struct M8Arm64CpuState {
     int32_t exit_code;
     int32_t _pad;
     uint64_t v[16];
+    uint64_t core_id;
 } M8Arm64CpuState;
 
 typedef uint8_t (*M8ReadU8Fn)(void* ctx, uint64_t va);
@@ -42,8 +44,20 @@ typedef struct M8MemoryCallbacks {
 } M8MemoryCallbacks;
 
 M8DynarmicHandle* m8_dynarmic_create(const M8MemoryCallbacks* callbacks);
+// Create a core attached to a shared exclusive monitor (unique processor id
+// is assigned from the monitor's pool; the handle retains the monitor).
+M8DynarmicHandle* m8_dynarmic_create_with_monitor(
+    const M8MemoryCallbacks* callbacks,
+    M8ExclusiveMonitor* monitor);
 void m8_dynarmic_destroy(M8DynarmicHandle* handle);
 uint64_t m8_dynarmic_run(M8DynarmicHandle* handle, M8Arm64CpuState* cpu, uint64_t max_cycles);
+
+// Shared multi-core exclusive monitor. Create with the maximum number of
+// concurrent cores; retain/release manage lifetime alongside handles.
+M8ExclusiveMonitor* m8_exclusive_monitor_create(uint32_t max_cores);
+void m8_exclusive_monitor_retain(M8ExclusiveMonitor* monitor);
+void m8_exclusive_monitor_release(M8ExclusiveMonitor* monitor);
+uint32_t m8_exclusive_monitor_processor_count(M8ExclusiveMonitor* monitor);
 
 #ifdef __cplusplus
 }

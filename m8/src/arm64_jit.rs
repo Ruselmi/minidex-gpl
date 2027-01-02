@@ -36,6 +36,7 @@ pub struct Arm64CpuState {
     pub exit_code: i32,
     pub _pad: i32,
     pub v: [u128; 8],
+    pub core_id: u64,
 }
 
 impl Default for Arm64CpuState {
@@ -50,6 +51,7 @@ impl Default for Arm64CpuState {
             exit_code: 0,
             _pad: 0,
             v: [0; 8],
+            core_id: 0,
         }
     }
 }
@@ -61,6 +63,7 @@ const OFF_NZCV: i32 = OFF_PC + 8;
 const OFF_HALTED: i32 = OFF_NZCV + 4;
 const OFF_TPIDR_EL0: i32 = std::mem::offset_of!(Arm64CpuState, tpidr_el0) as i32;
 const OFF_V: i32 = std::mem::offset_of!(Arm64CpuState, v) as i32;
+const OFF_CORE_ID: i32 = std::mem::offset_of!(Arm64CpuState, core_id) as i32;
 
 pub fn active_backend_name() -> &'static str {
     if cfg!(feature = "dynarmic-ffi") {
@@ -100,6 +103,32 @@ unsafe extern "C" fn host_mem_write_u16(mem: *mut GuestMemory, va: u64, val: u64
 }
 unsafe extern "C" fn host_mem_write_u8(mem: *mut GuestMemory, va: u64, val: u64) {
     let _ = (*mem).write_u8(va, val as u8);
+}
+unsafe extern "C" fn host_mem_exclusive_load_u64(mem: *mut GuestMemory, va: u64, core: u64) -> u64 {
+    (*mem).exclusive_load(core, va, 8).unwrap_or(0)
+}
+unsafe extern "C" fn host_mem_exclusive_load_u32(mem: *mut GuestMemory, va: u64, core: u64) -> u64 {
+    (*mem).exclusive_load(core, va, 4).unwrap_or(0)
+}
+unsafe extern "C" fn host_mem_exclusive_store_u64(
+    mem: *mut GuestMemory,
+    va: u64,
+    val: u64,
+    core: u64,
+) -> u64 {
+    u64::from(!matches!((*mem).exclusive_store(core, va, val, 8), Ok(true)))
+}
+unsafe extern "C" fn host_mem_exclusive_store_u32(
+    mem: *mut GuestMemory,
+    va: u64,
+    val: u64,
+    core: u64,
+) -> u64 {
+    u64::from(!matches!((*mem).exclusive_store(core, va, val, 4), Ok(true)))
+}
+unsafe extern "C" fn host_mem_clrex(mem: *mut GuestMemory, core: u64) -> u64 {
+    (*mem).clear_exclusive(core);
+    0
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +176,23 @@ impl CraneliftArm64Jit {
         builder.symbol("host_mem_write_u32", host_mem_write_u32 as *const u8);
         builder.symbol("host_mem_write_u16", host_mem_write_u16 as *const u8);
         builder.symbol("host_mem_write_u8", host_mem_write_u8 as *const u8);
+        builder.symbol(
+            "host_mem_exclusive_load_u64",
+            host_mem_exclusive_load_u64 as *const u8,
+        );
+        builder.symbol(
+            "host_mem_exclusive_load_u32",
+            host_mem_exclusive_load_u32 as *const u8,
+        );
+        builder.symbol(
+            "host_mem_exclusive_store_u64",
+            host_mem_exclusive_store_u64 as *const u8,
+        );
+        builder.symbol(
+            "host_mem_exclusive_store_u32",
+            host_mem_exclusive_store_u32 as *const u8,
+        );
+        builder.symbol("host_mem_clrex", host_mem_clrex as *const u8);
         let module = JITModule::new(builder);
         Ok(Self {
             module,
@@ -209,6 +255,44 @@ impl CraneliftArm64Jit {
         let w16_ref = self.module.declare_func_in_func(fn_write16, &mut ctx.func);
         let w8_ref = self.module.declare_func_in_func(fn_write8, &mut ctx.func);
 
+        let mut sig_xr = self.module.make_signature();
+        sig_xr.params.push(AbiParam::new(ptr_ty));
+        sig_xr.params.push(AbiParam::new(types::I64));
+        sig_xr.params.push(AbiParam::new(types::I64));
+        sig_xr.returns.push(AbiParam::new(types::I64));
+        let fn_xr64 = self
+            .module
+            .declare_function("host_mem_exclusive_load_u64", Linkage::Import, &sig_xr)?;
+        let fn_xr32 = self
+            .module
+            .declare_function("host_mem_exclusive_load_u32", Linkage::Import, &sig_xr)?;
+        let xr64_ref = self.module.declare_func_in_func(fn_xr64, &mut ctx.func);
+        let xr32_ref = self.module.declare_func_in_func(fn_xr32, &mut ctx.func);
+
+        let mut sig_xw = self.module.make_signature();
+        sig_xw.params.push(AbiParam::new(ptr_ty));
+        sig_xw.params.push(AbiParam::new(types::I64));
+        sig_xw.params.push(AbiParam::new(types::I64));
+        sig_xw.params.push(AbiParam::new(types::I64));
+        sig_xw.returns.push(AbiParam::new(types::I64));
+        let fn_xw64 = self
+            .module
+            .declare_function("host_mem_exclusive_store_u64", Linkage::Import, &sig_xw)?;
+        let fn_xw32 = self
+            .module
+            .declare_function("host_mem_exclusive_store_u32", Linkage::Import, &sig_xw)?;
+        let xw64_ref = self.module.declare_func_in_func(fn_xw64, &mut ctx.func);
+        let xw32_ref = self.module.declare_func_in_func(fn_xw32, &mut ctx.func);
+
+        let mut sig_cx = self.module.make_signature();
+        sig_cx.params.push(AbiParam::new(ptr_ty));
+        sig_cx.params.push(AbiParam::new(types::I64));
+        sig_cx.returns.push(AbiParam::new(types::I64));
+        let fn_cx = self
+            .module
+            .declare_function("host_mem_clrex", Linkage::Import, &sig_cx)?;
+        let cx_ref = self.module.declare_func_in_func(fn_cx, &mut ctx.func);
+
         let mut fb_ctx = FunctionBuilderContext::new();
         {
             let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
@@ -241,13 +325,23 @@ impl CraneliftArm64Jit {
                     continue;
                 }
 
+                // CLREX CRm (0xD503_305F | CRm << 8)
+                if (insn & 0xFFFF_F0FF) == 0xD503_305F {
+                    let core = b
+                        .ins()
+                        .load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_CORE_ID);
+                    b.ins().call(cx_ref, &[mem_ptr, core]);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
                 // Memory barriers: DMB / DSB / ISB (0xD503_301F | (CRm << 8) | (op2 << 5))
                 if (insn & 0xFFFF_F01F) == 0xD503_301F {
                     cur_pc = next_pc;
                     continue;
                 }
 
-                // Exclusive Load: LDXR / LDAXR (32/64-bit)
+                // Exclusive Load: LDXR / LDAXR (32/64-bit) — records a reservation
                 if (insn & 0xBFDF_7C00) == 0x885F_7C00 {
                     let is_64 = ((insn >> 30) & 1) != 0;
                     let rn = ((insn >> 5) & 31) as usize;
@@ -257,15 +351,19 @@ impl CraneliftArm64Jit {
                     } else {
                         load_reg(&mut b, cpu_ptr, rn, true)
                     };
-                    let f = if is_64 { r64_ref } else { r32_ref };
-                    let call = b.ins().call(f, &[mem_ptr, base]);
+                    let core = b
+                        .ins()
+                        .load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_CORE_ID);
+                    let f = if is_64 { xr64_ref } else { xr32_ref };
+                    let call = b.ins().call(f, &[mem_ptr, base, core]);
                     let val = b.inst_results(call)[0];
                     store_reg(&mut b, cpu_ptr, rt, val, is_64);
                     cur_pc = next_pc;
                     continue;
                 }
 
-                // Exclusive Store: STXR / STLXR (32/64-bit) — always succeeds (status=0) in single-core JIT
+                // Exclusive Store: STXR / STLXR (32/64-bit) — succeeds only with
+                // a matching reservation and unchanged memory; clears reservation.
                 if (insn & 0xBFE0_7C00) == 0x8800_7C00 {
                     let is_64 = ((insn >> 30) & 1) != 0;
                     let rs = ((insn >> 16) & 31) as usize;
@@ -277,10 +375,13 @@ impl CraneliftArm64Jit {
                         load_reg(&mut b, cpu_ptr, rn, true)
                     };
                     let val = load_reg(&mut b, cpu_ptr, rt, is_64);
-                    let f = if is_64 { w64_ref } else { w32_ref };
-                    b.ins().call(f, &[mem_ptr, base, val]);
-                    let ok = b.ins().iconst(types::I64, 0);
-                    store_reg(&mut b, cpu_ptr, rs, ok, false);
+                    let core = b
+                        .ins()
+                        .load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_CORE_ID);
+                    let f = if is_64 { xw64_ref } else { xw32_ref };
+                    let call = b.ins().call(f, &[mem_ptr, base, val, core]);
+                    let status = b.inst_results(call)[0];
+                    store_reg(&mut b, cpu_ptr, rs, status, false);
                     cur_pc = next_pc;
                     continue;
                 }
@@ -2643,6 +2744,9 @@ pub mod dynarmic {
     pub struct M8DynarmicHandle(c_void);
 
     #[repr(C)]
+    pub struct M8ExclusiveMonitor(c_void);
+
+    #[repr(C)]
     pub struct M8MemoryCallbacks {
         pub ctx: *mut c_void,
         pub read_u8: extern "C" fn(*mut c_void, u64) -> u8,
@@ -2656,12 +2760,61 @@ pub mod dynarmic {
 
     extern "C" {
         pub fn m8_dynarmic_create(callbacks: *const M8MemoryCallbacks) -> *mut M8DynarmicHandle;
+        pub fn m8_dynarmic_create_with_monitor(
+            callbacks: *const M8MemoryCallbacks,
+            monitor: *mut M8ExclusiveMonitor,
+        ) -> *mut M8DynarmicHandle;
         pub fn m8_dynarmic_destroy(handle: *mut M8DynarmicHandle);
         pub fn m8_dynarmic_run(
             handle: *mut M8DynarmicHandle,
             cpu: *mut Arm64CpuState,
             max_cycles: u64,
         ) -> u64;
+        pub fn m8_exclusive_monitor_create(max_cores: u32) -> *mut M8ExclusiveMonitor;
+        pub fn m8_exclusive_monitor_retain(monitor: *mut M8ExclusiveMonitor);
+        pub fn m8_exclusive_monitor_release(monitor: *mut M8ExclusiveMonitor);
+        pub fn m8_exclusive_monitor_processor_count(monitor: *mut M8ExclusiveMonitor) -> u32;
+    }
+
+    /// Shared Dynarmic `ExclusiveMonitor` spanning multiple guest cores.
+    ///
+    /// Clones retain the same underlying C++ monitor, so every
+    /// [`DynarmicBackend`] built from it gets a unique processor id and shares
+    /// reservation state with the other cores.
+    pub struct SharedExclusiveMonitor {
+        ptr: *mut M8ExclusiveMonitor,
+    }
+
+    unsafe impl Send for SharedExclusiveMonitor {}
+    unsafe impl Sync for SharedExclusiveMonitor {}
+
+    impl SharedExclusiveMonitor {
+        pub fn new(max_cores: u32) -> Result<Self> {
+            let ptr = unsafe { m8_exclusive_monitor_create(max_cores.max(1)) };
+            anyhow::ensure!(!ptr.is_null(), "m8_exclusive_monitor_create returned null");
+            Ok(Self { ptr })
+        }
+
+        pub fn processor_count(&self) -> u32 {
+            unsafe { m8_exclusive_monitor_processor_count(self.ptr) }
+        }
+
+        pub(crate) fn as_ptr(&self) -> *mut M8ExclusiveMonitor {
+            self.ptr
+        }
+    }
+
+    impl Clone for SharedExclusiveMonitor {
+        fn clone(&self) -> Self {
+            unsafe { m8_exclusive_monitor_retain(self.ptr) };
+            Self { ptr: self.ptr }
+        }
+    }
+
+    impl Drop for SharedExclusiveMonitor {
+        fn drop(&mut self) {
+            unsafe { m8_exclusive_monitor_release(self.ptr) };
+        }
     }
 
     struct CallbackCtx {
@@ -2705,13 +2858,9 @@ pub mod dynarmic {
     }
 
     impl DynarmicBackend {
-        pub fn new() -> Result<Self> {
-            let mut ctx = Box::new(CallbackCtx {
-                mem: std::ptr::null_mut(),
-                svc_pending: false,
-            });
-            let cbs = M8MemoryCallbacks {
-                ctx: (&mut *ctx as *mut CallbackCtx) as *mut c_void,
+        fn make_callbacks(ctx: &mut Box<CallbackCtx>) -> M8MemoryCallbacks {
+            M8MemoryCallbacks {
+                ctx: (&mut **ctx as *mut CallbackCtx) as *mut c_void,
                 read_u8: cb_read_u8,
                 read_u32: cb_read_u32,
                 read_u64: cb_read_u64,
@@ -2719,9 +2868,30 @@ pub mod dynarmic {
                 write_u32: cb_write_u32,
                 write_u64: cb_write_u64,
                 call_svc: cb_svc,
-            };
+            }
+        }
+
+        /// Create a backend with its own single-core exclusive monitor.
+        pub fn new() -> Result<Self> {
+            let mut ctx = Box::new(CallbackCtx {
+                mem: std::ptr::null_mut(),
+                svc_pending: false,
+            });
+            let cbs = Self::make_callbacks(&mut ctx);
             let handle = unsafe { m8_dynarmic_create(&cbs) };
             anyhow::ensure!(!handle.is_null(), "m8_dynarmic_create returned null");
+            Ok(Self { ctx, handle })
+        }
+
+        /// Create a backend attached to a shared multi-core exclusive monitor.
+        pub fn with_monitor(monitor: &SharedExclusiveMonitor) -> Result<Self> {
+            let mut ctx = Box::new(CallbackCtx {
+                mem: std::ptr::null_mut(),
+                svc_pending: false,
+            });
+            let cbs = Self::make_callbacks(&mut ctx);
+            let handle = unsafe { m8_dynarmic_create_with_monitor(&cbs, monitor.as_ptr()) };
+            anyhow::ensure!(!handle.is_null(), "m8_dynarmic_create_with_monitor returned null");
             Ok(Self { ctx, handle })
         }
     }
@@ -2769,6 +2939,7 @@ pub mod dynarmic {
                             worker_cpu.sp = (child_stack_base + child_stack_size) & !0xFu64;
                             worker_cpu.x[0] = arg;
                             worker_cpu.x[30] = EXIT_SENTINEL_VA;
+                            worker_cpu.core_id = tid;
                             self.run(
                                 &mut worker_cpu,
                                 mem,

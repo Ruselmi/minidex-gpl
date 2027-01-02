@@ -1179,6 +1179,11 @@ struct RegistryState {
     os_threads: usize,
 }
 
+#[cfg(feature = "dynarmic-ffi")]
+type SharedMonitorRef = crate::arm64_jit::dynarmic::SharedExclusiveMonitor;
+#[cfg(not(feature = "dynarmic-ffi"))]
+struct SharedMonitorRef;
+
 struct RuntimeInner {
     mem: SharedGuestMemory,
     futex: FutexTable,
@@ -1188,6 +1193,7 @@ struct RuntimeInner {
     registry: Mutex<RegistryState>,
     config: RuntimeConfig,
     stats: RuntimeStats,
+    shared_monitor: Option<SharedMonitorRef>,
 }
 
 /// Handle to a real-OS-thread runtime for the M8 JIT. Cheap to clone; all
@@ -1217,6 +1223,10 @@ impl ThreadRuntime {
     }
 
     pub fn new_with_memory(mem: SharedGuestMemory, config: RuntimeConfig) -> Self {
+        #[cfg(feature = "dynarmic-ffi")]
+        let shared_monitor = crate::arm64_jit::dynarmic::SharedExclusiveMonitor::new(64).ok();
+        #[cfg(not(feature = "dynarmic-ffi"))]
+        let shared_monitor: Option<SharedMonitorRef> = None;
         Self {
             inner: Arc::new(RuntimeInner {
                 mem,
@@ -1231,6 +1241,7 @@ impl ThreadRuntime {
                 }),
                 config,
                 stats: RuntimeStats::default(),
+                shared_monitor,
             }),
         }
     }
@@ -1713,16 +1724,21 @@ enum WorkerJit {
 }
 
 impl WorkerJit {
-    fn new() -> Result<Self> {
+    fn new(shared: Option<&SharedMonitorRef>) -> Result<Self> {
         #[cfg(not(feature = "dynarmic-ffi"))]
         {
+            let _ = shared;
             Ok(Self::Cranelift(CraneliftArm64Jit::new()?))
         }
         #[cfg(feature = "dynarmic-ffi")]
         {
-            Ok(Self::Dynarmic(
-                crate::arm64_jit::dynarmic::DynarmicBackend::new()?,
-            ))
+            let backend = match shared {
+                Some(monitor) => {
+                    crate::arm64_jit::dynarmic::DynarmicBackend::with_monitor(monitor)?
+                }
+                None => crate::arm64_jit::dynarmic::DynarmicBackend::new()?,
+            };
+            Ok(Self::Dynarmic(backend))
         }
     }
 
@@ -1885,8 +1901,10 @@ fn run_guest_inner(
     cpu.pc = entry_va;
     cpu.x[30] = EXIT_SENTINEL_VA;
     cpu.tpidr_el0 = tpidr_el0;
+    cpu.core_id = tid;
 
-    let mut jit = WorkerJit::new().map_err(|e| ThreadError::Jit(format!("jit init failed: {e:#}")))?;
+    let mut jit = WorkerJit::new(inner.shared_monitor.as_ref())
+        .map_err(|e| ThreadError::Jit(format!("jit init failed: {e:#}")))?;
     let mut syscalls = BionicSyscalls::new();
     syscalls.tpidr_el0 = tpidr_el0;
     syscalls.tid = tid;

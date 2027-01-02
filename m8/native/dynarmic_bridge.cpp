@@ -7,12 +7,15 @@
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <vector>
 
 namespace {
 
@@ -127,31 +130,117 @@ private:
 
 } // namespace
 
-struct M8DynarmicHandle {
-    M8Callbacks callbacks;
+struct M8ExclusiveMonitor {
+    std::atomic<uint32_t> refs{1};
     Dynarmic::ExclusiveMonitor monitor;
-    std::uint64_t tpidr_el0 = 0;
-    std::unique_ptr<Dynarmic::A64::Jit> jit;
+    uint32_t capacity;
+    std::mutex pool_mutex;
+    std::vector<uint8_t> used;
 
-    explicit M8DynarmicHandle(const M8MemoryCallbacks& cb)
-        : callbacks(cb), monitor(1) {
-        Dynarmic::A64::UserConfig cfg;
-        cfg.callbacks = &callbacks;
-        cfg.global_monitor = &monitor;
-        cfg.tpidr_el0 = &tpidr_el0;
-        cfg.code_cache_size = 8 * 1024 * 1024;
-        cfg.processor_id = 0;
-        jit = std::make_unique<Dynarmic::A64::Jit>(cfg);
-        callbacks.SetJit(jit.get());
+    explicit M8ExclusiveMonitor(uint32_t max_cores)
+        : monitor(max_cores ? max_cores : 1),
+          capacity(max_cores ? max_cores : 1),
+          used(capacity, 0) {}
+
+    int Acquire() {
+        std::lock_guard<std::mutex> g(pool_mutex);
+        for (uint32_t i = 0; i < capacity; ++i) {
+            if (!used[i]) {
+                used[i] = 1;
+                return static_cast<int>(i);
+            }
+        }
+        return -1;
+    }
+
+    void Release(int id) {
+        if (id < 0 || static_cast<uint32_t>(id) >= capacity) return;
+        std::lock_guard<std::mutex> g(pool_mutex);
+        used[static_cast<size_t>(id)] = 0;
     }
 };
 
+struct M8DynarmicHandle {
+    M8Callbacks callbacks;
+    M8ExclusiveMonitor* monitor = nullptr;
+    int processor_id = -1;
+    std::uint64_t tpidr_el0 = 0;
+    std::unique_ptr<Dynarmic::A64::Jit> jit;
+
+    M8DynarmicHandle(const M8MemoryCallbacks& cb, M8ExclusiveMonitor* mon, int proc_id)
+        : callbacks(cb), monitor(mon), processor_id(proc_id) {
+        Dynarmic::A64::UserConfig cfg;
+        cfg.callbacks = &callbacks;
+        cfg.global_monitor = &monitor->monitor;
+        cfg.tpidr_el0 = &tpidr_el0;
+        cfg.code_cache_size = 8 * 1024 * 1024;
+        cfg.processor_id = static_cast<size_t>(proc_id);
+        jit = std::make_unique<Dynarmic::A64::Jit>(cfg);
+        callbacks.SetJit(jit.get());
+    }
+
+    ~M8DynarmicHandle() {
+        jit.reset();
+        if (monitor) {
+            monitor->Release(processor_id);
+            m8_exclusive_monitor_release(monitor);
+        }
+    }
+};
+
+extern "C" M8ExclusiveMonitor* m8_exclusive_monitor_create(uint32_t max_cores) {
+    return new M8ExclusiveMonitor(max_cores);
+}
+
+extern "C" void m8_exclusive_monitor_retain(M8ExclusiveMonitor* monitor) {
+    if (!monitor) return;
+    monitor->refs.fetch_add(1, std::memory_order_relaxed);
+}
+
+extern "C" void m8_exclusive_monitor_release(M8ExclusiveMonitor* monitor) {
+    if (!monitor) return;
+    if (monitor->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete monitor;
+    }
+}
+
+extern "C" uint32_t m8_exclusive_monitor_processor_count(M8ExclusiveMonitor* monitor) {
+    return monitor ? monitor->capacity : 0;
+}
+
+extern "C" M8DynarmicHandle* m8_dynarmic_create_with_monitor(
+    const M8MemoryCallbacks* callbacks,
+    M8ExclusiveMonitor* monitor) {
+    if (!callbacks || !monitor) return nullptr;
+    const int proc_id = monitor->Acquire();
+    if (proc_id < 0) return nullptr;
+    monitor->refs.fetch_add(1, std::memory_order_relaxed);
+    auto t0 = std::chrono::steady_clock::now();
+    M8DynarmicHandle* h = nullptr;
+    try {
+        h = new M8DynarmicHandle(*callbacks, monitor, proc_id);
+    } catch (...) {
+        monitor->Release(proc_id);
+        m8_exclusive_monitor_release(monitor);
+        throw;
+    }
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[dyn] create=%lldms core=%d\n", static_cast<long long>(ms), proc_id);
+    return h;
+}
+
 extern "C" M8DynarmicHandle* m8_dynarmic_create(const M8MemoryCallbacks* callbacks) {
     if (!callbacks) return nullptr;
-    auto t0 = std::chrono::steady_clock::now();
-    auto* h = new M8DynarmicHandle(*callbacks);
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-    std::fprintf(stderr, "[dyn] create=%lldms\n", static_cast<long long>(ms));
+    M8ExclusiveMonitor* mon = m8_exclusive_monitor_create(1);
+    if (!mon) return nullptr;
+    M8DynarmicHandle* h = nullptr;
+    try {
+        h = m8_dynarmic_create_with_monitor(callbacks, mon);
+    } catch (...) {
+        m8_exclusive_monitor_release(mon);
+        throw;
+    }
+    m8_exclusive_monitor_release(mon);
     return h;
 }
 

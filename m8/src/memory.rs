@@ -32,6 +32,13 @@ impl MemoryRegion {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExclusiveReservation {
+    address: u64,
+    size: u8,
+    value: u128,
+}
+
 pub struct GuestMemory {
     regions: BTreeMap<u64, MemoryRegion>,
     next_mmap_va: u64,
@@ -40,6 +47,7 @@ pub struct GuestMemory {
     next_hle_slot: u64,
     hle_symbols: BTreeMap<u64, String>,
     symbol_to_hle: BTreeMap<String, u64>,
+    exclusive_reservations: BTreeMap<u64, ExclusiveReservation>,
 }
 
 impl Default for GuestMemory {
@@ -58,6 +66,7 @@ impl GuestMemory {
             next_hle_slot: HLE_TRAMPOLINE_BASE,
             hle_symbols: BTreeMap::new(),
             symbol_to_hle: BTreeMap::new(),
+            exclusive_reservations: BTreeMap::new(),
         }
     }
 
@@ -223,7 +232,77 @@ impl GuestMemory {
             .find_region_mut(va, bytes.len())
             .ok_or_else(|| anyhow::anyhow!("guest write out of bounds: {va:#x} ({} bytes)", bytes.len()))?;
         region.data[off..off + bytes.len()].copy_from_slice(bytes);
+        self.invalidate_exclusive_range(va, bytes.len() as u64);
         Ok(())
+    }
+
+    fn invalidate_exclusive_range(&mut self, va: u64, len: u64) {
+        let end = va.saturating_add(len);
+        self.exclusive_reservations.retain(|_, res| {
+            let res_end = res.address.saturating_add(res.size as u64);
+            res_end <= va || end <= res.address
+        });
+    }
+
+    /// Record an exclusive reservation for `core` after reading `size` bytes at
+    /// `va` (LDXR/LDAXR), returning the value loaded.
+    pub fn exclusive_load(&mut self, core: u64, va: u64, size: u32) -> Result<u64> {
+        let value = match size {
+            4 => self.read_u32(va)? as u128,
+            8 => self.read_u64(va)? as u128,
+            _ => bail!("unsupported exclusive load size: {size}"),
+        };
+        self.exclusive_reservations.insert(
+            core,
+            ExclusiveReservation {
+                address: va,
+                size: size as u8,
+                value,
+            },
+        );
+        Ok(value as u64)
+    }
+
+    /// Attempt the exclusive store (STXR/STLXR). Returns true on success.
+    /// The local reservation is always cleared, and overlapping reservations
+    /// from other cores are invalidated whether or not the store succeeds.
+    pub fn exclusive_store(&mut self, core: u64, va: u64, value: u64, size: u32) -> Result<bool> {
+        let reservation = self.exclusive_reservations.remove(&core);
+        let Some(res) = reservation else {
+            return Ok(false);
+        };
+        if res.address != va || u32::from(res.size) != size {
+            return Ok(false);
+        }
+        self.invalidate_exclusive_range(va, u64::from(size));
+        let current = match size {
+            4 => self.read_u32(va)? as u128,
+            8 => self.read_u64(va)? as u128,
+            _ => bail!("unsupported exclusive store size: {size}"),
+        };
+        if current != res.value {
+            return Ok(false);
+        }
+        match size {
+            4 => self.write_u32(va, value as u32)?,
+            8 => self.write_u64(va, value)?,
+            _ => bail!("unsupported exclusive store size: {size}"),
+        }
+        Ok(true)
+    }
+
+    /// CLREX: clear the exclusive reservation local to `core`.
+    pub fn clear_exclusive(&mut self, core: u64) {
+        self.exclusive_reservations.remove(&core);
+    }
+
+    /// Number of active exclusive reservations (diagnostics/tests).
+    pub fn exclusive_reservation_count(&self) -> usize {
+        self.exclusive_reservations.len()
+    }
+
+    pub fn has_exclusive_reservation(&self, core: u64) -> bool {
+        self.exclusive_reservations.contains_key(&core)
     }
 
     pub fn read_bytes(&self, va: u64, out: &mut [u8]) -> Result<()> {
