@@ -10,7 +10,7 @@ use minidex_m8::hle_thunks::HleRegistry;
 use minidex_m8::media_codec::{CodecBackendKind, CodecBridge};
 use minidex_m8::memory::{GuestMemory, PROT_READ, PROT_WRITE};
 use minidex_m8::thread_runtime::{RuntimeConfig, SharedGuestMemory, ThreadRuntime};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // -- ARM64 assembler helpers ------------------------------------------------
 
@@ -666,4 +666,107 @@ fn hle_sqlite_version_hooks_and_existing_open_exec_stay_green() {
         0
     );
     assert_eq!(call_args(&mut hle, &mut mem, "sqlite3_close", &[db]), 0);
+}
+
+
+#[test]
+fn hle_pthread_cond_timedwait_honours_absolute_realtime_deadline() {
+    let mem = SharedGuestMemory::new();
+    mem.alloc_at(0x0050_0000, 0x4000, PROT_READ | PROT_WRITE)
+        .unwrap();
+    let mutex_va = 0x0050_0000u64;
+    let cond_va = 0x0050_0040u64;
+    let ts_va = 0x0050_0100u64;
+    let mut hle = HleRegistry::with_shared_memory(mem.clone());
+    let rt = hle.thread_runtime().expect("runtime").clone();
+
+    let mut cpu = Arm64CpuState::default();
+    cpu.x[0] = mutex_va;
+    assert!(hle.dispatch_threaded("pthread_mutex_init", &mut cpu));
+    assert_eq!(cpu.x[0], 0);
+    let mut cpu = Arm64CpuState::default();
+    cpu.x[0] = cond_va;
+    assert!(hle.dispatch_threaded("pthread_cond_init", &mut cpu));
+    assert_eq!(cpu.x[0], 0);
+    let mut cpu = Arm64CpuState::default();
+    cpu.x[0] = mutex_va;
+    assert!(hle.dispatch_threaded("pthread_mutex_lock", &mut cpu));
+    assert_eq!(cpu.x[0], 0);
+
+    // The guest passes an absolute CLOCK_REALTIME deadline ~25ms from now.
+    let deadline = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        + Duration::from_millis(25);
+    mem.write_u64(ts_va, deadline.as_secs()).unwrap();
+    mem.write_u64(ts_va + 8, deadline.subsec_nanos() as u64)
+        .unwrap();
+    let start = std::time::Instant::now();
+    let mut cpu = Arm64CpuState::default();
+    cpu.x[0] = cond_va;
+    cpu.x[1] = mutex_va;
+    cpu.x[2] = ts_va;
+    assert!(hle.dispatch_threaded("pthread_cond_timedwait", &mut cpu));
+    assert_eq!(cpu.x[0], 110, "ETIMEDOUT");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(10) && elapsed < Duration::from_secs(2),
+        "timed wait should use the absolute deadline, elapsed {elapsed:?}"
+    );
+    assert!(
+        rt.mutexes().is_locked(mutex_va),
+        "timedwait must reacquire the mutex"
+    );
+    let mut cpu = Arm64CpuState::default();
+    cpu.x[0] = mutex_va;
+    assert!(hle.dispatch_threaded("pthread_mutex_unlock", &mut cpu));
+    assert_eq!(cpu.x[0], 0);
+}
+
+#[test]
+fn hle_threaded_dispatch_detach_reaps_real_os_thread() {
+    let mem = SharedGuestMemory::new();
+    mem.alloc_at(0x0050_0000, 0x4000, PROT_READ | PROT_WRITE)
+        .unwrap();
+    let tid_va = 0x0050_0000u64;
+    let result_va = 0x0050_0020u64;
+    let entry_va = 0x0040_0000u64;
+    emit_shared(&mem, entry_va, &worker_code(result_va));
+    let mut hle = HleRegistry::with_shared_memory(mem.clone());
+    let rt = hle.thread_runtime().expect("runtime").clone();
+
+    let mut cpu = Arm64CpuState::default();
+    cpu.x[0] = tid_va;
+    cpu.x[2] = entry_va;
+    cpu.x[3] = 13;
+    assert!(hle.dispatch_threaded("pthread_create", &mut cpu));
+    assert_eq!(cpu.x[0], 0);
+    let tid = mem.read_u64(tid_va).unwrap();
+    assert_ne!(tid, 0);
+
+    let mut cpu = Arm64CpuState::default();
+    cpu.x[0] = tid;
+    assert!(hle.dispatch_threaded("pthread_detach", &mut cpu));
+    assert_eq!(cpu.x[0], 0);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while (rt.thread_info(tid).is_some() || mem.read_u64(result_va).unwrap() != 26)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(mem.read_u64(result_va).unwrap(), 26);
+    assert!(
+        rt.thread_info(tid).is_none(),
+        "detached thread record must be reaped"
+    );
+    // Detaching twice (or joining a detached tid) reports ESRCH.
+    let mut cpu = Arm64CpuState::default();
+    cpu.x[0] = tid;
+    assert!(hle.dispatch_threaded("pthread_detach", &mut cpu));
+    assert_eq!(cpu.x[0], 3);
+    let mut cpu = Arm64CpuState::default();
+    cpu.x[0] = tid;
+    assert!(hle.dispatch_threaded("pthread_join", &mut cpu));
+    assert_eq!(cpu.x[0], 3);
+    assert_eq!(rt.live_thread_count(), 0);
 }

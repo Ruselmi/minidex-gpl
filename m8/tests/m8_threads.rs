@@ -707,3 +707,204 @@ fn detach_semantics() {
     assert!(matches!(rt.detach(tid), Err(ThreadError::InvalidThread(_))));
     assert!(matches!(rt.join(999_999), Err(ThreadError::InvalidThread(_))));
 }
+
+fn branch_rel(rel: i32) -> u32 {
+    0x1400_0000 | ((rel as u32) & 0x03FF_FFFF)
+}
+
+#[test]
+fn guest_pthread_self_identifies_running_thread_and_exit_sets_retval() {
+    let rt = ThreadRuntime::new();
+    let mem = rt.memory().clone();
+    let slot_self = mem.allocate_hle_slot("pthread_self").unwrap();
+    let slot_exit = mem.allocate_hle_slot("pthread_exit").unwrap();
+    let self_entry = 0x0040_0000u64;
+    {
+        let mut code = vec![stp_pre(29, 30, -2)];
+        code.extend(load_imm64(9, slot_self));
+        code.push(blr(9));
+        code.push(ldp_post(29, 30, 2));
+        code.push(ret());
+        emit_code(&mem, self_entry, &code);
+    }
+    let exit_entry = 0x0040_1000u64;
+    {
+        let mut code = vec![stp_pre(29, 30, -2)];
+        code.extend(load_imm64(0, 0xABCD));
+        code.extend(load_imm64(9, slot_exit));
+        code.push(blr(9));
+        code.push(movz64(0, 0, 0));
+        code.push(ldp_post(29, 30, 2));
+        code.push(ret());
+        emit_code(&mem, exit_entry, &code);
+    }
+
+    // Each guest thread observes its own registry id through pthread_self.
+    let tids: Vec<u64> = (0..4).map(|_| rt.spawn_guest(self_entry, 0)).collect();
+    for tid in tids {
+        assert_eq!(rt.join(tid).unwrap(), tid, "pthread_self == spawned id");
+    }
+
+    // pthread_exit(value) propagates the value as the join result.
+    let exit_tid = rt.spawn_guest(exit_entry, 0);
+    assert_eq!(rt.join(exit_tid).unwrap(), 0xABCD);
+
+    // Inside a closure run on an OS worker, current_tid matches the registry
+    // id, and a nested run_guest temporarily installs its own id without
+    // disturbing the outer value afterwards.
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen2 = seen.clone();
+    let tid = rt.spawn_closure(move |rt, tid| {
+        assert_eq!(rt.current_tid(), Some(tid));
+        let inner_tid = rt.run_guest(self_entry, 0).unwrap();
+        assert_ne!(inner_tid, tid, "nested run_guest gets a fresh id");
+        assert_eq!(rt.current_tid(), Some(tid), "outer id restored");
+        seen2.store(tid as usize, Ordering::SeqCst);
+        1
+    });
+    assert_eq!(rt.join(tid).unwrap(), 1);
+    assert_eq!(seen.load(Ordering::SeqCst) as u64, tid);
+}
+
+#[test]
+fn os_thread_slots_are_reused_after_join_and_detach() {
+    // With a single live OS-thread slot, sequentially joined threads must keep
+    // freeing their slot; a leaked reservation would force cooperative
+    // fallback on the next spawn.
+    let rt = ThreadRuntime::with_config(RuntimeConfig {
+        max_os_threads: Some(1),
+        ..Default::default()
+    });
+    for i in 0..64u64 {
+        let tid = rt.spawn_closure(move |_rt, _tid| i);
+        let info = rt.thread_info(tid).unwrap();
+        assert!(
+            info.os_thread && !info.cooperative,
+            "iteration {i} must run on an OS thread"
+        );
+        assert_eq!(rt.join(tid).unwrap(), i);
+    }
+    assert_eq!(rt.stats().os_threads_spawned, 64);
+    assert_eq!(rt.stats().cooperative_threads, 0);
+
+    // A detached OS thread also releases its slot and is reaped.
+    let gate = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let gate2 = gate.clone();
+    let done2 = done.clone();
+    let det = rt.spawn_closure(move |_rt, _tid| {
+        while !gate2.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        done2.store(true, Ordering::SeqCst);
+        5
+    });
+    assert!(rt.thread_info(det).unwrap().os_thread);
+    rt.detach(det).unwrap();
+    gate.store(true, Ordering::SeqCst);
+    assert!(wait_until(Duration::from_secs(3), || done.load(Ordering::SeqCst)));
+    assert!(
+        wait_until(Duration::from_secs(3), || rt.thread_info(det).is_none()),
+        "detached OS thread record must be reaped"
+    );
+    let next = rt.spawn_closure(|_rt, _tid| 77);
+    let info = rt.thread_info(next).unwrap();
+    assert!(info.os_thread, "slot released by detached thread");
+    assert_eq!(rt.join(next).unwrap(), 77);
+    assert_eq!(rt.live_thread_count(), 0);
+}
+
+#[test]
+fn guest_condvar_wait_blocks_until_broadcast() {
+    let rt = ThreadRuntime::new();
+    let mem = rt.memory().clone();
+    let mutex_va = 0x0070_0000u64;
+    let cond_va = 0x0070_0040u64;
+    let counter = 0x0070_0080u64;
+    let params = 0x0070_0100u64;
+    mem.alloc_at(0x0070_0000, 0x3000, PROT_READ | PROT_WRITE)
+        .unwrap();
+    mem.write_u64(counter, 0).unwrap();
+    mem.write_u64(params, mutex_va).unwrap();
+    mem.write_u64(params + 8, cond_va).unwrap();
+    mem.write_u64(params + 16, counter).unwrap();
+
+    let slot_lock = mem.allocate_hle_slot("pthread_mutex_lock").unwrap();
+    let slot_wait = mem.allocate_hle_slot("pthread_cond_wait").unwrap();
+    let slot_unlock = mem.allocate_hle_slot("pthread_mutex_unlock").unwrap();
+
+    let entry = 0x0040_0000u64;
+    let mut code = vec![stp_pre(29, 30, -2)];
+    code.push(orr_mov(19, 0)); // params
+    code.push(ldr_u64(20, 19, 0)); // mutex
+    code.push(ldr_u64(21, 19, 8)); // cond
+    code.push(ldr_u64(22, 19, 16)); // counter ptr
+    code.push(orr_mov(0, 20));
+    code.extend(load_imm64(9, slot_lock));
+    code.push(blr(9));
+    let loop_idx = code.len();
+    code.push(ldr_u64(1, 22, 0));
+    let cbnz_idx = code.len();
+    code.push(cbnz_rel(1, 0)); // patched to skip wait when counter != 0
+    code.push(orr_mov(0, 21));
+    code.push(orr_mov(1, 20));
+    code.extend(load_imm64(9, slot_wait));
+    code.push(blr(9));
+    let back = loop_idx as i32 - code.len() as i32;
+    code.push(branch_rel(back));
+    let done_idx = code.len();
+    code[cbnz_idx] = cbnz_rel(1, (done_idx - cbnz_idx) as i32);
+    code.push(ldr_u64(1, 22, 0));
+    code.push(add_imm(1, 1, 1));
+    code.push(str_u64(1, 22, 0));
+    code.push(orr_mov(0, 20));
+    code.extend(load_imm64(9, slot_unlock));
+    code.push(blr(9));
+    code.push(movz64(0, 1, 0));
+    code.push(ldp_post(29, 30, 2));
+    code.push(ret());
+    emit_code(&mem, entry, &code);
+
+    let tids: Vec<u64> = (0..2).map(|_| rt.spawn_guest(entry, params)).collect();
+    assert!(
+        wait_until(Duration::from_secs(3), || rt.condvars().waiter_count(cond_va) == 2),
+        "both guest threads should block on the condvar"
+    );
+    // Both workers are Running while blocked, not Pending.
+    for &tid in &tids {
+        assert_eq!(rt.thread_info(tid).unwrap().state, ThreadState::Running);
+    }
+    rt.mutexes().lock(mutex_va, 1);
+    mem.write_u64(counter, 1).unwrap();
+    assert_eq!(rt.condvars().broadcast(cond_va), 2);
+    rt.mutexes().unlock(mutex_va, 1);
+    for &tid in &tids {
+        assert_eq!(rt.join(tid).unwrap(), 1);
+    }
+    assert_eq!(mem.read_u64(counter).unwrap(), 3);
+    assert!(rt.condvars().wait_calls() >= 2);
+}
+
+#[test]
+fn futex_queue_cleanup_repeated_wait_wake_cycles_do_not_lose_wakes() {
+    let rt = ThreadRuntime::new();
+    let mem = rt.memory().clone();
+    let addr = 0x0071_0000u64;
+    mem.alloc_at(addr, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    for i in 0..50u32 {
+        mem.write_u32(addr, 0).unwrap();
+        let rt2 = rt.clone();
+        let mem2 = mem.clone();
+        let waiter = std::thread::spawn(move || {
+            rt2.futex().wait(&mem2, addr, 0).unwrap()
+        });
+        assert!(
+            wait_until(Duration::from_secs(3), || rt.futex().waiter_count(addr) == 1),
+            "iteration {i} waiter registered"
+        );
+        mem.write_u32(addr, i + 1).unwrap();
+        assert_eq!(rt.futex().wake(addr, 1), 1, "iteration {i} woke waiter");
+        assert_eq!(waiter.join().unwrap(), FutexWaitResult::Woken);
+        assert_eq!(rt.futex().waiter_count(addr), 0);
+    }
+}

@@ -35,7 +35,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
 // Shared guest memory
@@ -335,28 +335,16 @@ impl FutexTable {
         }
     }
 
-    fn queue_for(&self, addr: u64) -> Arc<FutexQueue> {
-        let mut map = self.queues.lock().unwrap_or_else(|p| p.into_inner());
-        map.entry(addr)
-            .or_insert_with(|| {
-                Arc::new(FutexQueue {
-                    state: Mutex::new(FutexQueueState {
-                        next_ticket: 1,
-                        slots: BTreeMap::new(),
-                    }),
-                    cv: Condvar::new(),
-                })
-            })
-            .clone()
-    }
-
     fn maybe_cleanup(&self, addr: u64, queue: &Arc<FutexQueue>) {
+        // Lock order is always `queues` -> `queue.state`. Removing an empty
+        // queue while holding both locks guarantees no waiter can be in the
+        // middle of registering on it (see `wait_inner`).
+        let mut map = self.queues.lock().unwrap_or_else(|p| p.into_inner());
         let empty = {
             let st = queue.state.lock().unwrap_or_else(|p| p.into_inner());
             st.slots.is_empty()
         };
         if empty {
-            let mut map = self.queues.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = map.get(&addr) {
                 if Arc::ptr_eq(existing, queue) {
                     map.remove(&addr);
@@ -394,14 +382,29 @@ impl FutexTable {
         timeout: Option<Duration>,
     ) -> Result<FutexWaitResult> {
         self.wait_calls.fetch_add(1, Ordering::Relaxed);
-        let q = self.queue_for(addr);
-        let mut st = q.state.lock().unwrap_or_else(|p| p.into_inner());
-
-        // Register before checking the word so a concurrent write+wake cannot
-        // be missed (the waker must take `q.state` before signalling).
-        let ticket = st.next_ticket;
-        st.next_ticket += 1;
-        st.slots.insert(ticket, false);
+        // Register while holding the queue-map lock so a concurrent cleanup
+        // cannot unlink the queue between lookup and slot insertion.
+        let (q, mut st, ticket) = {
+            let mut map = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+            let q = map
+                .entry(addr)
+                .or_insert_with(|| {
+                    Arc::new(FutexQueue {
+                        state: Mutex::new(FutexQueueState {
+                            next_ticket: 1,
+                            slots: BTreeMap::new(),
+                        }),
+                        cv: Condvar::new(),
+                    })
+                })
+                .clone();
+            let mut st = q.state.lock().unwrap_or_else(|p| p.into_inner());
+            let ticket = st.next_ticket;
+            st.next_ticket += 1;
+            st.slots.insert(ticket, false);
+            drop(map);
+            (q, st, ticket)
+        };
 
         let cur = mem.read_u32(addr)?;
         if cur != expected {
@@ -631,18 +634,16 @@ impl MutexTable {
     }
 
     pub fn destroy(&self, va: u64) -> bool {
-        let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        // Keep the entry in the table: another thread may already hold an
+        // `Arc` to it and be about to lock. Removing it here could split
+        // existing and new callers across two distinct mutex objects. A
+        // destroyed-and-reinitialised mutex at the same address simply reuses
+        // the unlocked entry.
+        let map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         match map.get(&va) {
             Some(e) => {
                 let st = e.state.lock().unwrap_or_else(|p| p.into_inner());
-                let free = st.owner.is_none();
-                drop(st);
-                if free {
-                    map.remove(&va);
-                    true
-                } else {
-                    false
-                }
+                st.owner.is_none() && st.depth == 0
             }
             None => false,
         }
@@ -743,12 +744,14 @@ impl CondvarTable {
     }
 
     fn maybe_cleanup(&self, va: u64, entry: &Arc<GuestCondvar>) {
+        // Hold the map lock while checking emptiness so a waiter that looked
+        // up this entry cannot insert a ticket after it was unlinked.
+        let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let empty = {
             let st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
             st.slots.is_empty()
         };
         if empty {
-            let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = map.get(&va) {
                 if Arc::ptr_eq(existing, entry) {
                     map.remove(&va);
@@ -828,11 +831,27 @@ impl CondvarTable {
         timeout: Option<Duration>,
     ) -> Result<bool> {
         self.wait_calls.fetch_add(1, Ordering::Relaxed);
-        let entry = self.entry_for(va);
-        let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
-        let ticket = st.next_ticket;
-        st.next_ticket += 1;
-        st.slots.insert(ticket, false);
+        let (entry, mut st, ticket) = {
+            let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = map
+                .entry(va)
+                .or_insert_with(|| {
+                    Arc::new(GuestCondvar {
+                        state: Mutex::new(CondvarState {
+                            next_ticket: 1,
+                            slots: BTreeMap::new(),
+                        }),
+                        cv: Condvar::new(),
+                    })
+                })
+                .clone();
+            let mut st = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+            let ticket = st.next_ticket;
+            st.next_ticket += 1;
+            st.slots.insert(ticket, false);
+            drop(map);
+            (entry, st, ticket)
+        };
 
         // Release the mutex only after the waiter is registered, so a signal
         // sent immediately after the unlock cannot be lost.
@@ -1316,6 +1335,7 @@ impl ThreadRuntime {
 
     fn spawn_job(&self, job: Job, entry_va: Option<u64>, arg: u64) -> u64 {
         self.inner.stats.threads_spawned.fetch_add(1, Ordering::Relaxed);
+        let mut job_slot = Some(job);
         let (tid, use_os) = {
             let mut reg = self.inner.registry.lock().unwrap_or_else(|p| p.into_inner());
             let tid = reg.next_id.max(2);
@@ -1325,6 +1345,12 @@ impl ThreadRuntime {
                 None => true,
             };
             let use_os = !self.inner.config.force_cooperative && under_limit;
+            // Reserve the OS-thread slot before spawning so a worker that
+            // finishes immediately cannot race the bookkeeping in this
+            // function (`finish_record` releases exactly this reservation).
+            if use_os {
+                reg.os_threads += 1;
+            }
             let info = ThreadInfo {
                 id: tid,
                 entry_va,
@@ -1332,88 +1358,90 @@ impl ThreadRuntime {
                 state: ThreadState::Pending,
                 retval: 0,
                 error: None,
-                cooperative: false,
+                cooperative: !use_os,
                 detached: false,
                 joined: false,
-                os_thread: false,
+                os_thread: use_os,
                 stack_base: 0,
                 stack_size: 0,
                 tpidr_el0: 0,
                 exit_code: 0,
             };
+            let record_job = if use_os { None } else { job_slot.take() };
             reg.records.insert(
                 tid,
                 ThreadRecord {
                     info,
                     join: None,
-                    job: None,
+                    job: record_job,
                 },
             );
             (tid, use_os)
         };
 
-        if use_os {
-            let slot: Arc<Mutex<Option<Job>>> = Arc::new(Mutex::new(Some(job)));
-            let worker_slot = slot.clone();
-            let inner = self.inner.clone();
-            let spawn_res = std::thread::Builder::new()
-                .name(format!("m8-guest-{tid}"))
-                .spawn(move || {
-                    let taken = worker_slot.lock().unwrap_or_else(|p| p.into_inner()).take();
-                    let job = match taken {
-                        Some(j) => j,
-                        None => return,
-                    };
-                    run_job_on_worker(&inner, tid, job);
-                });
-            match spawn_res {
-                Ok(handle) => {
-                    let mut reg =
-                        self.inner.registry.lock().unwrap_or_else(|p| p.into_inner());
-                    reg.os_threads += 1;
-                    if let Some(rec) = reg.records.get_mut(&tid) {
-                        rec.join = Some(handle);
-                        rec.info.os_thread = true;
-                    }
-                    self.inner
-                        .stats
-                        .os_threads_spawned
-                        .fetch_add(1, Ordering::Relaxed);
-                    drop(reg);
-                    tid
-                }
-                Err(err) => {
-                    // OS thread creation failed: recover the job and register
-                    // the thread as a cooperative fallback.
-                    let recovered = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
-                    let mut reg =
-                        self.inner.registry.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(rec) = reg.records.get_mut(&tid) {
-                        rec.info.cooperative = true;
-                        rec.info.error = None;
-                        rec.job = recovered;
-                        let _ = err;
-                    }
-                    self.inner
-                        .stats
-                        .cooperative_threads
-                        .fetch_add(1, Ordering::Relaxed);
-                    drop(reg);
-                    tid
-                }
-            }
-        } else {
-            let mut reg = self.inner.registry.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(rec) = reg.records.get_mut(&tid) {
-                rec.info.cooperative = true;
-                rec.job = Some(job);
-            }
+        if !use_os {
             self.inner
                 .stats
                 .cooperative_threads
                 .fetch_add(1, Ordering::Relaxed);
-            drop(reg);
-            tid
+            return tid;
+        }
+
+        let job = match job_slot.take() {
+            Some(j) => j,
+            None => return tid,
+        };
+        let slot: Arc<Mutex<Option<Job>>> = Arc::new(Mutex::new(Some(job)));
+        let worker_slot = slot.clone();
+        let inner = self.inner.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name(format!("m8-guest-{tid}"))
+            .spawn(move || {
+                let taken = worker_slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let job = match taken {
+                    Some(j) => j,
+                    None => return,
+                };
+                run_job_on_worker(&inner, tid, job);
+            });
+        match spawn_res {
+            Ok(handle) => {
+                let mut reg =
+                    self.inner.registry.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(rec) = reg.records.get_mut(&tid) {
+                    rec.join = Some(handle);
+                }
+                drop(reg);
+                self.inner
+                    .stats
+                    .os_threads_spawned
+                    .fetch_add(1, Ordering::Relaxed);
+                tid
+            }
+            Err(_) => {
+                // OS thread creation failed: give back the reservation,
+                // recover the job and register a cooperative fallback.
+                let recovered = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let mut reg =
+                    self.inner.registry.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(rec) = reg.records.get_mut(&tid) {
+                    if rec.info.os_thread {
+                        rec.info.os_thread = false;
+                        reg.os_threads = reg.os_threads.saturating_sub(1);
+                    }
+                    rec.info.cooperative = true;
+                    rec.info.error = None;
+                    rec.job = recovered;
+                } else {
+                    reg.os_threads = reg.os_threads.saturating_sub(1);
+                }
+                drop(reg);
+                self.inner
+                    .stats
+                    .cooperative_threads
+                    .fetch_add(1, Ordering::Relaxed);
+                tid
+            }
         }
     }
 
@@ -1422,7 +1450,7 @@ impl ThreadRuntime {
     pub fn join(&self, tid: u64) -> std::result::Result<u64, ThreadError> {
         self.inner.stats.joins.fetch_add(1, Ordering::Relaxed);
         enum JoinAction {
-            Already(std::result::Result<u64, ThreadError>),
+            Already(std::result::Result<u64, ThreadError>, Option<std::thread::JoinHandle<()>>),
             Cooperative(Job),
             Os(std::thread::JoinHandle<()>),
         }
@@ -1437,14 +1465,20 @@ impl ThreadRuntime {
                 return Err(ThreadError::Detached(tid));
             }
             match rec.info.state {
-                ThreadState::Finished => JoinAction::Already(Ok(rec.info.retval)),
-                ThreadState::Failed => JoinAction::Already(Err(rec
-                    .info
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| ThreadError::Jit("thread failed without detail".into())))),
+                ThreadState::Finished => {
+                    JoinAction::Already(Ok(rec.info.retval), rec.join.take())
+                }
+                ThreadState::Failed => JoinAction::Already(
+                    Err(rec
+                        .info
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| ThreadError::Jit("thread failed without detail".into()))),
+                    rec.join.take(),
+                ),
                 ThreadState::Pending | ThreadState::Running => {
                     if let Some(job) = rec.job.take() {
+                        rec.info.state = ThreadState::Running;
                         JoinAction::Cooperative(job)
                     } else if let Some(handle) = rec.join.take() {
                         JoinAction::Os(handle)
@@ -1458,7 +1492,10 @@ impl ThreadRuntime {
         };
 
         match action {
-            JoinAction::Already(res) => {
+            JoinAction::Already(res, handle) => {
+                if let Some(handle) = handle {
+                    let _ = handle.join();
+                }
                 self.mark_joined(tid);
                 res
             }
@@ -1534,14 +1571,13 @@ impl ThreadRuntime {
             rec.info.detached = true;
             rec.join = None;
             let state = rec.info.state;
-            let job = if matches!(state, ThreadState::Pending | ThreadState::Running) {
-                rec.job.take()
-            } else {
-                None
-            };
             if matches!(state, ThreadState::Finished | ThreadState::Failed) {
                 reg.records.remove(&tid);
                 return Ok(());
+            }
+            let job = rec.job.take();
+            if job.is_some() {
+                rec.info.state = ThreadState::Running;
             }
             job
         };
@@ -1553,9 +1589,9 @@ impl ThreadRuntime {
                 result: Err(ThreadError::Panic(panic_message(p.as_ref()))),
                 exit_code: 101,
             });
-            let _ = outcome;
-            let mut reg = self.inner.registry.lock().unwrap_or_else(|p| p.into_inner());
-            reg.records.remove(&tid);
+            self.inner.tls.clear_thread(tid);
+            // `detached` is set, so `finish_record` reaps the record.
+            finish_record(&self.inner, tid, &outcome.result, outcome.exit_code);
         }
         Ok(())
     }
@@ -1651,6 +1687,7 @@ impl ThreadRuntime {
         let _guard = CurrentTidGuard::set(tid);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self, tid)))
             .map_err(|p| ThreadError::Panic(panic_message(p.as_ref())));
+        self.inner.tls.clear_thread(tid);
         let mut reg = self.inner.registry.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(rec) = reg.records.get_mut(&tid) {
             match &outcome {
@@ -1780,6 +1817,7 @@ fn run_job_on_worker(inner: &Arc<RuntimeInner>, tid: u64, job: Job) {
 }
 
 fn execute_job(inner: &Arc<RuntimeInner>, tid: u64, job: Job) -> JobOutcome {
+    let _tid_guard = CurrentTidGuard::set(tid);
     match job {
         Job::Guest { entry_va, arg } => match run_guest_inner(inner, tid, entry_va, arg) {
             Ok((retval, exit_code)) => JobOutcome {
@@ -1830,15 +1868,14 @@ fn finish_record(
     if was_os {
         reg.os_threads = reg.os_threads.saturating_sub(1);
     }
+    if detach_now {
+        reg.records.remove(&tid);
+    }
     drop(reg);
     if outcome.is_ok() {
         inner.stats.threads_finished.fetch_add(1, Ordering::Relaxed);
     } else {
         inner.stats.threads_failed.fetch_add(1, Ordering::Relaxed);
-    }
-    if detach_now {
-        let mut reg = registry_lock(inner);
-        reg.records.remove(&tid);
     }
 }
 
@@ -1971,6 +2008,16 @@ fn read_timespec(inner: &RuntimeInner, va: u64) -> Option<Duration> {
     Some(total)
 }
 
+/// Read an absolute `CLOCK_REALTIME` timespec and convert it to the remaining
+/// duration (clamped to zero when the deadline already passed).
+fn read_abs_timespec(inner: &RuntimeInner, va: u64) -> Option<Duration> {
+    let target = read_timespec(inner, va)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    Some(target.saturating_sub(now))
+}
+
 /// Handle a thread/synchronisation HLE symbol directly on the real-thread
 /// runtime. Returns `true` if the symbol was consumed (the caller must set
 /// `cpu.pc = cpu.x[30]` unless the handler changed `pc`).
@@ -2082,7 +2129,7 @@ fn intercept_guest_hle(
             };
         }
         "pthread_cond_timedwait" => {
-            let timeout = read_timespec(inner, cpu.x[2]);
+            let timeout = read_abs_timespec(inner, cpu.x[2]);
             ret = match timeout {
                 Some(d) => match inner
                     .condvars

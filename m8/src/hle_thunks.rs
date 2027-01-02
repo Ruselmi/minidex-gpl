@@ -144,6 +144,15 @@ fn read_timespec_guest(mem: &GuestMemory, va: u64) -> Option<Duration> {
     )
 }
 
+/// Convert an absolute `CLOCK_REALTIME` timespec to the remaining duration.
+fn read_abs_timespec_guest(mem: &GuestMemory, va: u64) -> Option<Duration> {
+    let target = read_timespec_guest(mem, va)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO);
+    Some(target.saturating_sub(now))
+}
+
 fn thread_join_error_code(err: &ThreadError) -> u64 {
     match err {
         ThreadError::InvalidThread(_) | ThreadError::Detached(_) => 3,
@@ -179,6 +188,13 @@ fn handle_runtime_symbol(
             rt.memory().with(|m| read_timespec_guest(m, target))
         } else {
             mem.as_deref().and_then(|m| read_timespec_guest(m, target))
+        }
+    };
+    let read_abs_timespec = |target: u64, mem: &Option<&mut GuestMemory>| -> Option<Duration> {
+        if authoritative {
+            rt.memory().with(|m| read_abs_timespec_guest(m, target))
+        } else {
+            mem.as_deref().and_then(|m| read_abs_timespec_guest(m, target))
         }
     };
 
@@ -251,7 +267,7 @@ fn handle_runtime_symbol(
             Err(_) => 1,
         },
         "pthread_cond_timedwait" => {
-            let timeout = read_timespec(cpu.x[2], &mem);
+            let timeout = read_abs_timespec(cpu.x[2], &mem);
             match timeout {
                 Some(d) => {
                     match rt
