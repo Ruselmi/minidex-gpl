@@ -129,13 +129,17 @@ jobs:
             adb logcat -c
             adb shell am force-stop com.example.present || true
             adb shell am start -W -n com.example.present/.PresenterActivity
-            sleep 2
+            sleep 1
+            adb shell input tap 400 1634 || true
+            sleep 1
             adb shell screencap -p /sdcard/present.png
             adb pull /sdcard/present.png runtime/m6-presenter.png
             adb shell am force-stop com.example.present || true
             adb shell am force-stop com.example.glprobe || true
             adb shell am start -W -n com.example.glprobe/.GlActivity
-            sleep 2
+            sleep 1
+            adb shell input tap 400 1634 || true
+            sleep 1
             adb shell screencap -p /sdcard/gles.png
             adb pull /sdcard/gles.png runtime/m6-gles.png
             adb shell am force-stop com.example.glprobe || true
