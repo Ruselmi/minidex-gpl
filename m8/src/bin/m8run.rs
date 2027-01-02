@@ -333,6 +333,7 @@ fn main() -> Result<()> {
     let mut lib_name: Option<String> = None;
     let mut window_mode = false;
     let mut launcher_mode = false;
+    let mut demo3d_mode = false;
     let mut target_fps = 165u32;
     let mut vsync = false;
     let mut duration_secs: Option<f64> = None;
@@ -363,6 +364,10 @@ fn main() -> Result<()> {
                 launcher_mode = true;
                 i += 1;
             }
+            "--demo3d" => {
+                demo3d_mode = true;
+                i += 1;
+            }
             "--vsync" => {
                 vsync = true;
                 i += 1;
@@ -385,6 +390,27 @@ fn main() -> Result<()> {
             }
             _ => i += 1,
         }
+    }
+
+    if demo3d_mode {
+        let res = minidex_m8::game_demo_3d::run_3d_game_benchmark(
+            60,
+            win_w,
+            win_h,
+            snap_out.as_deref(),
+        )?;
+        println!(
+            "[DEMO3D] frames={} elapsed={:.3}s fps={:.1} draws={} audio_frames={} gl_err={} lit={}/{}",
+            res.frames,
+            res.elapsed_secs,
+            res.fps,
+            res.draw_calls,
+            res.audio_frames,
+            res.gl_error,
+            res.lit_pixels,
+            res.total_pixels
+        );
+        return Ok(());
     }
 
     if launcher_mode {

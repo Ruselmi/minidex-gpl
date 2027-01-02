@@ -23,6 +23,22 @@ pub const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
+pub const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
+pub const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
+pub const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
+pub const VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO: u32 = 31;
+pub const VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO: u32 = 32;
+pub const VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO: u32 = 38;
+pub const VK_IMAGE_TYPE_2D: u32 = 1;
+pub const VK_SAMPLE_COUNT_1_BIT: u32 = 1;
+pub const VK_IMAGE_TILING_OPTIMAL: u32 = 0;
+pub const VK_IMAGE_LAYOUT_UNDEFINED: u32 = 0;
+pub const VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: u32 = 2;
+pub const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
+pub const VK_ATTACHMENT_LOAD_OP_DONT_CARE: u32 = 2;
+pub const VK_ATTACHMENT_STORE_OP_STORE: u32 = 0;
+pub const VK_ATTACHMENT_STORE_OP_DONT_CARE: u32 = 1;
+pub const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 pub const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 pub const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x2;
 pub const VK_FENCE_CREATE_SIGNALED_BIT: u32 = 0x1;
@@ -159,6 +175,120 @@ struct VkMemoryAllocateInfo {
     memory_type_index: u32,
 }
 
+#[repr(C)]
+struct VkExtent3D {
+    width: u32,
+    height: u32,
+    depth: u32,
+}
+
+#[repr(C)]
+struct VkImageCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    image_type: u32,
+    format: u32,
+    extent: VkExtent3D,
+    mip_levels: u32,
+    array_layers: u32,
+    samples: u32,
+    tiling: u32,
+    usage: u32,
+    sharing_mode: u32,
+    queue_family_index_count: u32,
+    p_queue_family_indices: *const u32,
+    initial_layout: u32,
+}
+
+#[repr(C)]
+struct VkSamplerCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    mag_filter: u32,
+    min_filter: u32,
+    mipmap_mode: u32,
+    address_mode_u: u32,
+    address_mode_v: u32,
+    address_mode_w: u32,
+    mip_lod_bias: f32,
+    anisotropy_enable: u32,
+    max_anisotropy: f32,
+    compare_enable: u32,
+    compare_op: u32,
+    min_lod: f32,
+    max_lod: f32,
+    border_color: u32,
+    unnormalized_coordinates: u32,
+}
+
+#[repr(C)]
+struct VkAttachmentDescription {
+    flags: u32,
+    format: u32,
+    samples: u32,
+    load_op: u32,
+    store_op: u32,
+    stencil_load_op: u32,
+    stencil_store_op: u32,
+    initial_layout: u32,
+    final_layout: u32,
+}
+
+#[repr(C)]
+struct VkAttachmentReference {
+    attachment: u32,
+    layout: u32,
+}
+
+#[repr(C)]
+struct VkSubpassDescription {
+    flags: u32,
+    pipeline_bind_point: u32,
+    input_attachment_count: u32,
+    p_input_attachments: *const VkAttachmentReference,
+    color_attachment_count: u32,
+    p_color_attachments: *const VkAttachmentReference,
+    p_resolve_attachments: *const VkAttachmentReference,
+    p_depth_stencil_attachment: *const VkAttachmentReference,
+    preserve_attachment_count: u32,
+    p_preserve_attachments: *const u32,
+}
+
+#[repr(C)]
+struct VkRenderPassCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    attachment_count: u32,
+    p_attachments: *const VkAttachmentDescription,
+    subpass_count: u32,
+    p_subpasses: *const VkSubpassDescription,
+    dependency_count: u32,
+    p_dependencies: *const c_void,
+}
+
+#[repr(C)]
+struct VkDescriptorSetLayoutCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    binding_count: u32,
+    p_bindings: *const c_void,
+}
+
+#[repr(C)]
+struct VkPipelineLayoutCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: u32,
+    set_layout_count: u32,
+    p_set_layouts: *const *mut c_void,
+    push_constant_range_count: u32,
+    p_push_constant_ranges: *const c_void,
+}
+
 type VkEnumerateInstanceVersionFn = unsafe extern "C" fn(*mut u32) -> i32;
 type VkCreateInstanceFn =
     unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut *mut c_void) -> i32;
@@ -215,6 +345,50 @@ type VkAllocateMemoryFn = unsafe extern "C" fn(
 ) -> i32;
 type VkFreeMemoryFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void);
 type VkBindBufferMemoryFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, u64) -> i32;
+type VkMapMemoryFn =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u64, u32, *mut *mut c_void) -> i32;
+type VkUnmapMemoryFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type VkCreateImageFn =
+    unsafe extern "C" fn(*mut c_void, *const VkImageCreateInfo, *const c_void, *mut *mut c_void) -> i32;
+type VkDestroyImageFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void);
+type VkGetImageMemoryRequirementsFn =
+    unsafe extern "C" fn(*mut c_void, *mut c_void, *mut VkMemoryRequirements);
+type VkBindImageMemoryFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, u64) -> i32;
+type VkCreateImageViewFn =
+    unsafe extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut *mut c_void) -> i32;
+type VkDestroyImageViewFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void);
+type VkCreateSamplerFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const VkSamplerCreateInfo,
+    *const c_void,
+    *mut *mut c_void,
+) -> i32;
+type VkDestroySamplerFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void);
+type VkCreateRenderPassFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const VkRenderPassCreateInfo,
+    *const c_void,
+    *mut *mut c_void,
+) -> i32;
+type VkDestroyRenderPassFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void);
+type VkCreatePipelineLayoutFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const VkPipelineLayoutCreateInfo,
+    *const c_void,
+    *mut *mut c_void,
+) -> i32;
+type VkDestroyPipelineLayoutFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void);
+type VkCreateDescriptorSetLayoutFn = unsafe extern "C" fn(
+    *mut c_void,
+    *const VkDescriptorSetLayoutCreateInfo,
+    *const c_void,
+    *mut *mut c_void,
+) -> i32;
+type VkDestroyDescriptorSetLayoutFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void);
+type VkCmdBindPipelineFn = unsafe extern "C" fn(*mut c_void, u32, *mut c_void);
+type VkCmdDrawFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32);
+type VkCmdDrawIndexedFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32, i32, u32);
+type VkCmdDispatchFn = unsafe extern "C" fn(*mut c_void, u32, u32, u32);
 
 unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> Result<T> {
     let sym = lib
@@ -251,6 +425,30 @@ pub struct VulkanHostBridge {
     vk_allocate_memory: VkAllocateMemoryFn,
     vk_free_memory: VkFreeMemoryFn,
     vk_bind_buffer_memory: VkBindBufferMemoryFn,
+    vk_map_memory: VkMapMemoryFn,
+    vk_unmap_memory: VkUnmapMemoryFn,
+    vk_create_image: VkCreateImageFn,
+    vk_destroy_image: VkDestroyImageFn,
+    #[allow(dead_code)]
+    vk_get_image_memory_requirements: VkGetImageMemoryRequirementsFn,
+    #[allow(dead_code)]
+    vk_bind_image_memory: VkBindImageMemoryFn,
+    #[allow(dead_code)]
+    vk_create_image_view: VkCreateImageViewFn,
+    vk_destroy_image_view: VkDestroyImageViewFn,
+    vk_create_sampler: VkCreateSamplerFn,
+    vk_destroy_sampler: VkDestroySamplerFn,
+    vk_create_render_pass: VkCreateRenderPassFn,
+    vk_destroy_render_pass: VkDestroyRenderPassFn,
+    vk_create_pipeline_layout: VkCreatePipelineLayoutFn,
+    vk_destroy_pipeline_layout: VkDestroyPipelineLayoutFn,
+    vk_create_descriptor_set_layout: VkCreateDescriptorSetLayoutFn,
+    vk_destroy_descriptor_set_layout: VkDestroyDescriptorSetLayoutFn,
+    #[allow(dead_code)]
+    vk_cmd_bind_pipeline: VkCmdBindPipelineFn,
+    vk_cmd_draw: VkCmdDrawFn,
+    vk_cmd_draw_indexed: VkCmdDrawIndexedFn,
+    vk_cmd_dispatch: VkCmdDispatchFn,
 
     instances: HashMap<u64, *mut c_void>,
     phys_devs: HashMap<u64, *mut c_void>,
@@ -262,6 +460,12 @@ pub struct VulkanHostBridge {
     fences: HashMap<u64, (u64, *mut c_void)>,
     buffers: HashMap<u64, (u64, *mut c_void)>,
     memories: HashMap<u64, (u64, *mut c_void)>,
+    images: HashMap<u64, (u64, *mut c_void)>,
+    image_views: HashMap<u64, (u64, *mut c_void)>,
+    samplers: HashMap<u64, (u64, *mut c_void)>,
+    render_passes: HashMap<u64, (u64, *mut c_void)>,
+    pipeline_layouts: HashMap<u64, (u64, *mut c_void)>,
+    descriptor_set_layouts: HashMap<u64, (u64, *mut c_void)>,
     next_handle: u64,
 
     // Keep library alive until after Drop destroys all Vulkan handles.
@@ -321,6 +525,37 @@ impl VulkanHostBridge {
             let vk_free_memory: VkFreeMemoryFn = load_sym(&lib, b"vkFreeMemory\0")?;
             let vk_bind_buffer_memory: VkBindBufferMemoryFn =
                 load_sym(&lib, b"vkBindBufferMemory\0")?;
+            let vk_map_memory: VkMapMemoryFn = load_sym(&lib, b"vkMapMemory\0")?;
+            let vk_unmap_memory: VkUnmapMemoryFn = load_sym(&lib, b"vkUnmapMemory\0")?;
+            let vk_create_image: VkCreateImageFn = load_sym(&lib, b"vkCreateImage\0")?;
+            let vk_destroy_image: VkDestroyImageFn = load_sym(&lib, b"vkDestroyImage\0")?;
+            let vk_get_image_memory_requirements: VkGetImageMemoryRequirementsFn =
+                load_sym(&lib, b"vkGetImageMemoryRequirements\0")?;
+            let vk_bind_image_memory: VkBindImageMemoryFn =
+                load_sym(&lib, b"vkBindImageMemory\0")?;
+            let vk_create_image_view: VkCreateImageViewFn =
+                load_sym(&lib, b"vkCreateImageView\0")?;
+            let vk_destroy_image_view: VkDestroyImageViewFn =
+                load_sym(&lib, b"vkDestroyImageView\0")?;
+            let vk_create_sampler: VkCreateSamplerFn = load_sym(&lib, b"vkCreateSampler\0")?;
+            let vk_destroy_sampler: VkDestroySamplerFn = load_sym(&lib, b"vkDestroySampler\0")?;
+            let vk_create_render_pass: VkCreateRenderPassFn =
+                load_sym(&lib, b"vkCreateRenderPass\0")?;
+            let vk_destroy_render_pass: VkDestroyRenderPassFn =
+                load_sym(&lib, b"vkDestroyRenderPass\0")?;
+            let vk_create_pipeline_layout: VkCreatePipelineLayoutFn =
+                load_sym(&lib, b"vkCreatePipelineLayout\0")?;
+            let vk_destroy_pipeline_layout: VkDestroyPipelineLayoutFn =
+                load_sym(&lib, b"vkDestroyPipelineLayout\0")?;
+            let vk_create_descriptor_set_layout: VkCreateDescriptorSetLayoutFn =
+                load_sym(&lib, b"vkCreateDescriptorSetLayout\0")?;
+            let vk_destroy_descriptor_set_layout: VkDestroyDescriptorSetLayoutFn =
+                load_sym(&lib, b"vkDestroyDescriptorSetLayout\0")?;
+            let vk_cmd_bind_pipeline: VkCmdBindPipelineFn =
+                load_sym(&lib, b"vkCmdBindPipeline\0")?;
+            let vk_cmd_draw: VkCmdDrawFn = load_sym(&lib, b"vkCmdDraw\0")?;
+            let vk_cmd_draw_indexed: VkCmdDrawIndexedFn = load_sym(&lib, b"vkCmdDrawIndexed\0")?;
+            let vk_cmd_dispatch: VkCmdDispatchFn = load_sym(&lib, b"vkCmdDispatch\0")?;
 
             Ok(Self {
                 vk_enum_version,
@@ -350,6 +585,26 @@ impl VulkanHostBridge {
                 vk_allocate_memory,
                 vk_free_memory,
                 vk_bind_buffer_memory,
+                vk_map_memory,
+                vk_unmap_memory,
+                vk_create_image,
+                vk_destroy_image,
+                vk_get_image_memory_requirements,
+                vk_bind_image_memory,
+                vk_create_image_view,
+                vk_destroy_image_view,
+                vk_create_sampler,
+                vk_destroy_sampler,
+                vk_create_render_pass,
+                vk_destroy_render_pass,
+                vk_create_pipeline_layout,
+                vk_destroy_pipeline_layout,
+                vk_create_descriptor_set_layout,
+                vk_destroy_descriptor_set_layout,
+                vk_cmd_bind_pipeline,
+                vk_cmd_draw,
+                vk_cmd_draw_indexed,
+                vk_cmd_dispatch,
                 instances: HashMap::new(),
                 phys_devs: HashMap::new(),
                 devices: HashMap::new(),
@@ -360,6 +615,12 @@ impl VulkanHostBridge {
                 fences: HashMap::new(),
                 buffers: HashMap::new(),
                 memories: HashMap::new(),
+                images: HashMap::new(),
+                image_views: HashMap::new(),
+                samplers: HashMap::new(),
+                render_passes: HashMap::new(),
+                pipeline_layouts: HashMap::new(),
+                descriptor_set_layouts: HashMap::new(),
                 next_handle: 0x2000,
                 _lib: lib,
             })
@@ -531,6 +792,66 @@ impl VulkanHostBridge {
         for bh in stale_bufs {
             if let Some((_, raw_buf)) = self.buffers.remove(&bh) {
                 unsafe { (self.vk_destroy_buffer)(raw_dev, raw_buf, ptr::null()) };
+            }
+        }
+        let stale_pl: Vec<u64> = self
+            .pipeline_layouts
+            .iter()
+            .filter_map(|(&h, &(dh, _))| if dh == dev_handle { Some(h) } else { None })
+            .collect();
+        for h in stale_pl {
+            if let Some((_, raw)) = self.pipeline_layouts.remove(&h) {
+                unsafe { (self.vk_destroy_pipeline_layout)(raw_dev, raw, ptr::null()) };
+            }
+        }
+        let stale_dsl: Vec<u64> = self
+            .descriptor_set_layouts
+            .iter()
+            .filter_map(|(&h, &(dh, _))| if dh == dev_handle { Some(h) } else { None })
+            .collect();
+        for h in stale_dsl {
+            if let Some((_, raw)) = self.descriptor_set_layouts.remove(&h) {
+                unsafe { (self.vk_destroy_descriptor_set_layout)(raw_dev, raw, ptr::null()) };
+            }
+        }
+        let stale_rp: Vec<u64> = self
+            .render_passes
+            .iter()
+            .filter_map(|(&h, &(dh, _))| if dh == dev_handle { Some(h) } else { None })
+            .collect();
+        for h in stale_rp {
+            if let Some((_, raw)) = self.render_passes.remove(&h) {
+                unsafe { (self.vk_destroy_render_pass)(raw_dev, raw, ptr::null()) };
+            }
+        }
+        let stale_samp: Vec<u64> = self
+            .samplers
+            .iter()
+            .filter_map(|(&h, &(dh, _))| if dh == dev_handle { Some(h) } else { None })
+            .collect();
+        for h in stale_samp {
+            if let Some((_, raw)) = self.samplers.remove(&h) {
+                unsafe { (self.vk_destroy_sampler)(raw_dev, raw, ptr::null()) };
+            }
+        }
+        let stale_iv: Vec<u64> = self
+            .image_views
+            .iter()
+            .filter_map(|(&h, &(dh, _))| if dh == dev_handle { Some(h) } else { None })
+            .collect();
+        for h in stale_iv {
+            if let Some((_, raw)) = self.image_views.remove(&h) {
+                unsafe { (self.vk_destroy_image_view)(raw_dev, raw, ptr::null()) };
+            }
+        }
+        let stale_imgs: Vec<u64> = self
+            .images
+            .iter()
+            .filter_map(|(&h, &(dh, _))| if dh == dev_handle { Some(h) } else { None })
+            .collect();
+        for h in stale_imgs {
+            if let Some((_, raw)) = self.images.remove(&h) {
+                unsafe { (self.vk_destroy_image)(raw_dev, raw, ptr::null()) };
             }
         }
         let stale_mems: Vec<u64> = self
@@ -972,6 +1293,402 @@ impl VulkanHostBridge {
         }
         Ok(())
     }
+
+    pub fn map_memory_write(
+        &self,
+        dev_handle: u64,
+        mem_handle: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let Some(&raw_dev) = self.devices.get(&dev_handle) else {
+            bail!("unknown VkDevice handle {dev_handle:#x}");
+        };
+        let Some(&(mem_dev, raw_mem)) = self.memories.get(&mem_handle) else {
+            bail!("unknown VkDeviceMemory handle {mem_handle:#x}");
+        };
+        if mem_dev != dev_handle {
+            bail!("VkDeviceMemory {mem_handle:#x} does not belong to VkDevice {dev_handle:#x}");
+        }
+        let mut mapped: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            (self.vk_map_memory)(raw_dev, raw_mem, offset, data.len() as u64, 0, &mut mapped)
+        };
+        if rc != VK_SUCCESS || mapped.is_null() {
+            bail!("vkMapMemory failed (VkResult={rc})");
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(data.as_ptr(), mapped as *mut u8, data.len());
+            (self.vk_unmap_memory)(raw_dev, raw_mem);
+        }
+        Ok(())
+    }
+
+    pub fn map_memory_read(
+        &self,
+        dev_handle: u64,
+        mem_handle: u64,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(&raw_dev) = self.devices.get(&dev_handle) else {
+            bail!("unknown VkDevice handle {dev_handle:#x}");
+        };
+        let Some(&(mem_dev, raw_mem)) = self.memories.get(&mem_handle) else {
+            bail!("unknown VkDeviceMemory handle {mem_handle:#x}");
+        };
+        if mem_dev != dev_handle {
+            bail!("VkDeviceMemory {mem_handle:#x} does not belong to VkDevice {dev_handle:#x}");
+        }
+        let mut mapped: *mut c_void = ptr::null_mut();
+        let rc =
+            unsafe { (self.vk_map_memory)(raw_dev, raw_mem, offset, len as u64, 0, &mut mapped) };
+        if rc != VK_SUCCESS || mapped.is_null() {
+            bail!("vkMapMemory failed (VkResult={rc})");
+        }
+        let mut out = vec![0u8; len];
+        unsafe {
+            ptr::copy_nonoverlapping(mapped as *const u8, out.as_mut_ptr(), len);
+            (self.vk_unmap_memory)(raw_dev, raw_mem);
+        }
+        Ok(out)
+    }
+
+    pub fn create_image_2d(
+        &mut self,
+        dev_handle: u64,
+        width: u32,
+        height: u32,
+        format: u32,
+        usage: u32,
+    ) -> Result<u64> {
+        let Some(&raw_dev) = self.devices.get(&dev_handle) else {
+            bail!("unknown VkDevice handle {dev_handle:#x}");
+        };
+        let ci = VkImageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            image_type: VK_IMAGE_TYPE_2D,
+            format,
+            extent: VkExtent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            mip_levels: 1,
+            array_layers: 1,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            tiling: VK_IMAGE_TILING_OPTIMAL,
+            usage,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+        };
+        let mut raw_img: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (self.vk_create_image)(raw_dev, &ci, ptr::null(), &mut raw_img) };
+        if rc != VK_SUCCESS || raw_img.is_null() {
+            bail!("vkCreateImage failed (VkResult={rc})");
+        }
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.images.insert(h, (dev_handle, raw_img));
+        Ok(h)
+    }
+
+    pub fn destroy_image(&mut self, dev_handle: u64, img_handle: u64) {
+        let Some(&(owner_dev, _)) = self.images.get(&img_handle) else {
+            return;
+        };
+        if owner_dev != dev_handle {
+            return;
+        }
+        if let (Some((_, raw_img)), Some(&raw_dev)) =
+            (self.images.remove(&img_handle), self.devices.get(&dev_handle))
+        {
+            unsafe { (self.vk_destroy_image)(raw_dev, raw_img, ptr::null()) };
+        }
+    }
+
+    pub fn create_sampler(&mut self, dev_handle: u64) -> Result<u64> {
+        let Some(&raw_dev) = self.devices.get(&dev_handle) else {
+            bail!("unknown VkDevice handle {dev_handle:#x}");
+        };
+        let ci = VkSamplerCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            mag_filter: 1,
+            min_filter: 1,
+            mipmap_mode: 1,
+            address_mode_u: 0,
+            address_mode_v: 0,
+            address_mode_w: 0,
+            mip_lod_bias: 0.0,
+            anisotropy_enable: 0,
+            max_anisotropy: 1.0,
+            compare_enable: 0,
+            compare_op: 0,
+            min_lod: 0.0,
+            max_lod: 0.0,
+            border_color: 0,
+            unnormalized_coordinates: 0,
+        };
+        let mut raw_samp: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (self.vk_create_sampler)(raw_dev, &ci, ptr::null(), &mut raw_samp) };
+        if rc != VK_SUCCESS || raw_samp.is_null() {
+            bail!("vkCreateSampler failed (VkResult={rc})");
+        }
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.samplers.insert(h, (dev_handle, raw_samp));
+        Ok(h)
+    }
+
+    pub fn destroy_sampler(&mut self, dev_handle: u64, samp_handle: u64) {
+        let Some(&(owner_dev, _)) = self.samplers.get(&samp_handle) else {
+            return;
+        };
+        if owner_dev != dev_handle {
+            return;
+        }
+        if let (Some((_, raw_samp)), Some(&raw_dev)) =
+            (self.samplers.remove(&samp_handle), self.devices.get(&dev_handle))
+        {
+            unsafe { (self.vk_destroy_sampler)(raw_dev, raw_samp, ptr::null()) };
+        }
+    }
+
+    pub fn create_simple_render_pass(
+        &mut self,
+        dev_handle: u64,
+        color_format: u32,
+    ) -> Result<u64> {
+        let Some(&raw_dev) = self.devices.get(&dev_handle) else {
+            bail!("unknown VkDevice handle {dev_handle:#x}");
+        };
+        let attachment = VkAttachmentDescription {
+            flags: 0,
+            format: color_format,
+            samples: VK_SAMPLE_COUNT_1_BIT,
+            load_op: VK_ATTACHMENT_LOAD_OP_CLEAR,
+            store_op: VK_ATTACHMENT_STORE_OP_STORE,
+            stencil_load_op: VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencil_store_op: VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+            final_layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        };
+        let color_ref = VkAttachmentReference {
+            attachment: 0,
+            layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        };
+        let subpass = VkSubpassDescription {
+            flags: 0,
+            pipeline_bind_point: VK_PIPELINE_BIND_POINT_GRAPHICS,
+            input_attachment_count: 0,
+            p_input_attachments: ptr::null(),
+            color_attachment_count: 1,
+            p_color_attachments: &color_ref,
+            p_resolve_attachments: ptr::null(),
+            p_depth_stencil_attachment: ptr::null(),
+            preserve_attachment_count: 0,
+            p_preserve_attachments: ptr::null(),
+        };
+        let ci = VkRenderPassCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            attachment_count: 1,
+            p_attachments: &attachment,
+            subpass_count: 1,
+            p_subpasses: &subpass,
+            dependency_count: 0,
+            p_dependencies: ptr::null(),
+        };
+        let mut raw_rp: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (self.vk_create_render_pass)(raw_dev, &ci, ptr::null(), &mut raw_rp) };
+        if rc != VK_SUCCESS || raw_rp.is_null() {
+            bail!("vkCreateRenderPass failed (VkResult={rc})");
+        }
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.render_passes.insert(h, (dev_handle, raw_rp));
+        Ok(h)
+    }
+
+    pub fn destroy_render_pass(&mut self, dev_handle: u64, rp_handle: u64) {
+        let Some(&(owner_dev, _)) = self.render_passes.get(&rp_handle) else {
+            return;
+        };
+        if owner_dev != dev_handle {
+            return;
+        }
+        if let (Some((_, raw_rp)), Some(&raw_dev)) =
+            (self.render_passes.remove(&rp_handle), self.devices.get(&dev_handle))
+        {
+            unsafe { (self.vk_destroy_render_pass)(raw_dev, raw_rp, ptr::null()) };
+        }
+    }
+
+    pub fn create_descriptor_set_layout(&mut self, dev_handle: u64) -> Result<u64> {
+        let Some(&raw_dev) = self.devices.get(&dev_handle) else {
+            bail!("unknown VkDevice handle {dev_handle:#x}");
+        };
+        let ci = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: 0,
+            p_bindings: ptr::null(),
+        };
+        let mut raw_dsl: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            (self.vk_create_descriptor_set_layout)(raw_dev, &ci, ptr::null(), &mut raw_dsl)
+        };
+        if rc != VK_SUCCESS || raw_dsl.is_null() {
+            bail!("vkCreateDescriptorSetLayout failed (VkResult={rc})");
+        }
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.descriptor_set_layouts.insert(h, (dev_handle, raw_dsl));
+        Ok(h)
+    }
+
+    pub fn destroy_descriptor_set_layout(&mut self, dev_handle: u64, dsl_handle: u64) {
+        let Some(&(owner_dev, _)) = self.descriptor_set_layouts.get(&dsl_handle) else {
+            return;
+        };
+        if owner_dev != dev_handle {
+            return;
+        }
+        if let (Some((_, raw_dsl)), Some(&raw_dev)) = (
+            self.descriptor_set_layouts.remove(&dsl_handle),
+            self.devices.get(&dev_handle),
+        ) {
+            unsafe { (self.vk_destroy_descriptor_set_layout)(raw_dev, raw_dsl, ptr::null()) };
+        }
+    }
+
+    pub fn create_pipeline_layout(
+        &mut self,
+        dev_handle: u64,
+        dsl_handles: &[u64],
+    ) -> Result<u64> {
+        let Some(&raw_dev) = self.devices.get(&dev_handle) else {
+            bail!("unknown VkDevice handle {dev_handle:#x}");
+        };
+        let mut raw_dsls = Vec::with_capacity(dsl_handles.len());
+        for &dh in dsl_handles {
+            let Some(&(owner_dev, raw_dsl)) = self.descriptor_set_layouts.get(&dh) else {
+                bail!("unknown VkDescriptorSetLayout handle {dh:#x}");
+            };
+            if owner_dev != dev_handle {
+                bail!("VkDescriptorSetLayout {dh:#x} does not belong to VkDevice {dev_handle:#x}");
+            }
+            raw_dsls.push(raw_dsl);
+        }
+        let ci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: raw_dsls.len() as u32,
+            p_set_layouts: if raw_dsls.is_empty() {
+                ptr::null()
+            } else {
+                raw_dsls.as_ptr()
+            },
+            push_constant_range_count: 0,
+            p_push_constant_ranges: ptr::null(),
+        };
+        let mut raw_pl: *mut c_void = ptr::null_mut();
+        let rc =
+            unsafe { (self.vk_create_pipeline_layout)(raw_dev, &ci, ptr::null(), &mut raw_pl) };
+        if rc != VK_SUCCESS || raw_pl.is_null() {
+            bail!("vkCreatePipelineLayout failed (VkResult={rc})");
+        }
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.pipeline_layouts.insert(h, (dev_handle, raw_pl));
+        Ok(h)
+    }
+
+    pub fn destroy_pipeline_layout(&mut self, dev_handle: u64, pl_handle: u64) {
+        let Some(&(owner_dev, _)) = self.pipeline_layouts.get(&pl_handle) else {
+            return;
+        };
+        if owner_dev != dev_handle {
+            return;
+        }
+        if let (Some((_, raw_pl)), Some(&raw_dev)) = (
+            self.pipeline_layouts.remove(&pl_handle),
+            self.devices.get(&dev_handle),
+        ) {
+            unsafe { (self.vk_destroy_pipeline_layout)(raw_dev, raw_pl, ptr::null()) };
+        }
+    }
+
+    pub fn cmd_draw(
+        &self,
+        cb_handle: u64,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) -> Result<()> {
+        let Some(&(_, _, raw_cb)) = self.cmd_buffers.get(&cb_handle) else {
+            bail!("unknown VkCommandBuffer handle {cb_handle:#x}");
+        };
+        unsafe {
+            (self.vk_cmd_draw)(
+                raw_cb,
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            )
+        };
+        Ok(())
+    }
+
+    pub fn cmd_draw_indexed(
+        &self,
+        cb_handle: u64,
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        vertex_offset: i32,
+        first_instance: u32,
+    ) -> Result<()> {
+        let Some(&(_, _, raw_cb)) = self.cmd_buffers.get(&cb_handle) else {
+            bail!("unknown VkCommandBuffer handle {cb_handle:#x}");
+        };
+        unsafe {
+            (self.vk_cmd_draw_indexed)(
+                raw_cb,
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            )
+        };
+        Ok(())
+    }
+
+    pub fn cmd_dispatch(&self, cb_handle: u64, gx: u32, gy: u32, gz: u32) -> Result<()> {
+        let Some(&(_, _, raw_cb)) = self.cmd_buffers.get(&cb_handle) else {
+            bail!("unknown VkCommandBuffer handle {cb_handle:#x}");
+        };
+        unsafe { (self.vk_cmd_dispatch)(raw_cb, gx, gy, gz) };
+        Ok(())
+    }
 }
 
 impl Drop for VulkanHostBridge {
@@ -980,6 +1697,43 @@ impl Drop for VulkanHostBridge {
         for (dev_handle, raw_fence) in fences {
             if let Some(&raw_dev) = self.devices.get(&dev_handle) {
                 unsafe { (self.vk_destroy_fence)(raw_dev, raw_fence, ptr::null()) };
+            }
+        }
+        let pls: Vec<(u64, *mut c_void)> = self.pipeline_layouts.drain().map(|(_, v)| v).collect();
+        for (dev_handle, raw_pl) in pls {
+            if let Some(&raw_dev) = self.devices.get(&dev_handle) {
+                unsafe { (self.vk_destroy_pipeline_layout)(raw_dev, raw_pl, ptr::null()) };
+            }
+        }
+        let dsls: Vec<(u64, *mut c_void)> =
+            self.descriptor_set_layouts.drain().map(|(_, v)| v).collect();
+        for (dev_handle, raw_dsl) in dsls {
+            if let Some(&raw_dev) = self.devices.get(&dev_handle) {
+                unsafe { (self.vk_destroy_descriptor_set_layout)(raw_dev, raw_dsl, ptr::null()) };
+            }
+        }
+        let rps: Vec<(u64, *mut c_void)> = self.render_passes.drain().map(|(_, v)| v).collect();
+        for (dev_handle, raw_rp) in rps {
+            if let Some(&raw_dev) = self.devices.get(&dev_handle) {
+                unsafe { (self.vk_destroy_render_pass)(raw_dev, raw_rp, ptr::null()) };
+            }
+        }
+        let samps: Vec<(u64, *mut c_void)> = self.samplers.drain().map(|(_, v)| v).collect();
+        for (dev_handle, raw_samp) in samps {
+            if let Some(&raw_dev) = self.devices.get(&dev_handle) {
+                unsafe { (self.vk_destroy_sampler)(raw_dev, raw_samp, ptr::null()) };
+            }
+        }
+        let ivs: Vec<(u64, *mut c_void)> = self.image_views.drain().map(|(_, v)| v).collect();
+        for (dev_handle, raw_iv) in ivs {
+            if let Some(&raw_dev) = self.devices.get(&dev_handle) {
+                unsafe { (self.vk_destroy_image_view)(raw_dev, raw_iv, ptr::null()) };
+            }
+        }
+        let imgs: Vec<(u64, *mut c_void)> = self.images.drain().map(|(_, v)| v).collect();
+        for (dev_handle, raw_img) in imgs {
+            if let Some(&raw_dev) = self.devices.get(&dev_handle) {
+                unsafe { (self.vk_destroy_image)(raw_dev, raw_img, ptr::null()) };
             }
         }
         let buffers: Vec<(u64, *mut c_void)> = self.buffers.drain().map(|(_, v)| v).collect();

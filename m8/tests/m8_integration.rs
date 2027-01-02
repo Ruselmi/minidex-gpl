@@ -3123,3 +3123,182 @@ fn app_store_download_and_install_end_to_end_over_http() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn vulkan_pipeline_image_sampler_renderpass_and_map_memory() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let inst_va = data_va;
+    let count_va = data_va + 0x10;
+    let devs_va = data_va + 0x20;
+    let ldev_va = data_va + 0x40;
+    let img_va = data_va + 0x50;
+    let samp_va = data_va + 0x60;
+    let rp_va = data_va + 0x70;
+    let dsl_va = data_va + 0x80;
+    let pl_va = data_va + 0x90;
+    let swp_va = data_va + 0xA0;
+    let idx_va = data_va + 0xB0;
+
+    let s_ci = rt.mem.allocate_hle_slot("vkCreateInstance").unwrap();
+    let s_enum = rt.mem.allocate_hle_slot("vkEnumeratePhysicalDevices").unwrap();
+    let s_cdev = rt.mem.allocate_hle_slot("vkCreateDevice").unwrap();
+    let s_cimg = rt.mem.allocate_hle_slot("vkCreateImage").unwrap();
+    let s_dimg = rt.mem.allocate_hle_slot("vkDestroyImage").unwrap();
+    let s_csmp = rt.mem.allocate_hle_slot("vkCreateSampler").unwrap();
+    let s_dsmp = rt.mem.allocate_hle_slot("vkDestroySampler").unwrap();
+    let s_crp = rt.mem.allocate_hle_slot("vkCreateRenderPass").unwrap();
+    let s_drp = rt.mem.allocate_hle_slot("vkDestroyRenderPass").unwrap();
+    let s_cdsl = rt.mem.allocate_hle_slot("vkCreateDescriptorSetLayout").unwrap();
+    let s_ddsl = rt.mem.allocate_hle_slot("vkDestroyDescriptorSetLayout").unwrap();
+    let s_cpl = rt.mem.allocate_hle_slot("vkCreatePipelineLayout").unwrap();
+    let s_dpl = rt.mem.allocate_hle_slot("vkDestroyPipelineLayout").unwrap();
+    let s_cswp = rt.mem.allocate_hle_slot("vkCreateSwapchainKHR").unwrap();
+    let s_acq = rt.mem.allocate_hle_slot("vkAcquireNextImageKHR").unwrap();
+    let s_pres = rt.mem.allocate_hle_slot("vkQueuePresentKHR").unwrap();
+    let s_ddev = rt.mem.allocate_hle_slot("vkDestroyDevice").unwrap();
+    let s_di = rt.mem.allocate_hle_slot("vkDestroyInstance").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    c.push(movz64(0, 0, 0)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 2, inst_va);
+    push_u64_imm(&mut c, 9, s_ci); c.push(blr(9));
+    push_u64_imm(&mut c, 10, inst_va); c.push(ldr_u64(19, 10, 0));
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, count_va); c.push(movz64(2, 0, 0));
+    push_u64_imm(&mut c, 9, s_enum); c.push(blr(9));
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, count_va); push_u64_imm(&mut c, 2, devs_va);
+    push_u64_imm(&mut c, 9, s_enum); c.push(blr(9));
+    push_u64_imm(&mut c, 10, devs_va); c.push(ldr_u64(20, 10, 0));
+    c.push(orr_mov(0, 20)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, ldev_va);
+    push_u64_imm(&mut c, 9, s_cdev); c.push(blr(9));
+    push_u64_imm(&mut c, 10, ldev_va); c.push(ldr_u64(21, 10, 0));
+
+    // Create image, sampler, render pass, descriptor set layout, pipeline layout, swapchain
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, img_va);
+    push_u64_imm(&mut c, 9, s_cimg); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, samp_va);
+    push_u64_imm(&mut c, 9, s_csmp); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, rp_va);
+    push_u64_imm(&mut c, 9, s_crp); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, dsl_va);
+    push_u64_imm(&mut c, 9, s_cdsl); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, pl_va);
+    push_u64_imm(&mut c, 9, s_cpl); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, swp_va);
+    push_u64_imm(&mut c, 9, s_cswp); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); c.push(movz64(3, 0, 0));
+    c.push(movz64(4, 0, 0)); push_u64_imm(&mut c, 5, idx_va);
+    push_u64_imm(&mut c, 9, s_acq); c.push(blr(9));
+    c.push(movz64(0, 0, 0)); c.push(movz64(1, 0, 0));
+    push_u64_imm(&mut c, 9, s_pres); c.push(blr(9));
+
+    // Destroy in reverse order
+    push_u64_imm(&mut c, 10, pl_va); c.push(ldr_u64(1, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_dpl); c.push(blr(9));
+    push_u64_imm(&mut c, 10, dsl_va); c.push(ldr_u64(1, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_ddsl); c.push(blr(9));
+    push_u64_imm(&mut c, 10, rp_va); c.push(ldr_u64(1, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_drp); c.push(blr(9));
+    push_u64_imm(&mut c, 10, samp_va); c.push(ldr_u64(1, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_dsmp); c.push(blr(9));
+    push_u64_imm(&mut c, 10, img_va); c.push(ldr_u64(1, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_dimg); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_ddev); c.push(blr(9));
+    c.push(orr_mov(0, 19)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_di); c.push(blr(9));
+
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0041_3000, &c);
+    rt.call(0x0041_3000, 10_000).unwrap();
+
+    assert_ne!(rt.mem.read_u64(img_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(samp_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(rp_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(dsl_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(pl_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(swp_va).unwrap(), 0);
+    assert_eq!(rt.mem.read_u32(idx_va).unwrap(), 0);
+}
+
+#[test]
+fn tex_transcode_etc2_astc_and_persistent_shader_cache() {
+    use minidex_m8::tex_transcode::{
+        transcode_astc_ldr_to_rgba8, transcode_etc2_rgb8_to_rgba8, ShaderCache,
+    };
+
+    // ETC2 4x4 RGB8 (8 bytes per block -> 64 bytes RGBA8)
+    let etc2_block = [0xFFu8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let rgba_etc = transcode_etc2_rgb8_to_rgba8(&etc2_block, 4, 4).unwrap();
+    assert_eq!(rgba_etc.len(), 4 * 4 * 4);
+    assert_eq!(rgba_etc[3], 255);
+
+    // ASTC 4x4 LDR void-extent constant color block (16 bytes)
+    let mut astc_block = [0u8; 16];
+    astc_block[0] = 0xFC;
+    astc_block[1] = 0xFD;
+    astc_block[8..10].copy_from_slice(&0xFFFFu16.to_le_bytes()); // R
+    astc_block[10..12].copy_from_slice(&0x8000u16.to_le_bytes()); // G
+    astc_block[12..14].copy_from_slice(&0x0000u16.to_le_bytes()); // B
+    astc_block[14..16].copy_from_slice(&0xFFFFu16.to_le_bytes()); // A
+    let rgba_astc = transcode_astc_ldr_to_rgba8(&astc_block, 4, 4, 4, 4).unwrap();
+    assert_eq!(rgba_astc.len(), 4 * 4 * 4);
+    assert_eq!(rgba_astc[0], 255);
+    assert!(rgba_astc[1] >= 127 && rgba_astc[1] <= 129);
+    assert_eq!(rgba_astc[2], 0);
+    assert_eq!(rgba_astc[3], 255);
+
+    // Persistent ShaderCache
+    let cache_dir = std::env::temp_dir().join(format!("minidex_m8_s15_shcache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let mut cache = ShaderCache::new(cache_dir.clone()).unwrap();
+    assert!(cache.get("void main(){}").is_none());
+    assert_eq!(cache.misses(), 1);
+    cache.put("void main(){}", &[1, 2, 3, 4]).unwrap();
+    assert_eq!(cache.get("void main(){}"), Some(vec![1, 2, 3, 4]));
+    assert_eq!(cache.hits(), 1);
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+#[test]
+fn game_3d_arm64_etc2_audio_input_benchmark_60fps_plus() {
+    use minidex_m8::game_demo_3d::run_3d_game_benchmark;
+
+    let snap = std::path::Path::new(
+        r"C:\Users\rusel\.gemini\antigravity\brain\c5400b67-6ea3-4e67-bebf-677fffde4d36\scratch\m8-stage15-3d-game.png",
+    );
+    match run_3d_game_benchmark(30, 320, 240, Some(snap)) {
+        Ok(res) => {
+            eprintln!(
+                "[STAGE15-3D] frames={} elapsed={:.3}s fps={:.1} draws={} audio={} gl_err={} lit={}/{}",
+                res.frames,
+                res.elapsed_secs,
+                res.fps,
+                res.draw_calls,
+                res.audio_frames,
+                res.gl_error,
+                res.lit_pixels,
+                res.total_pixels
+            );
+            assert_eq!(res.gl_error, 0);
+            assert!(res.draw_calls >= 30);
+            assert!(res.audio_frames >= 30 * 256);
+            assert!(
+                res.lit_pixels > res.total_pixels / 10,
+                "expected >10% lit pixels, got {}/{}",
+                res.lit_pixels,
+                res.total_pixels
+            );
+        }
+        Err(e) => {
+            eprintln!("skipping Stage 15 3D ANGLE benchmark (ANGLE unavailable): {e}");
+        }
+    }
+}

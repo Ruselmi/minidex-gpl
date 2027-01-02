@@ -11,6 +11,7 @@ pub mod arm64_jit;
 pub mod audio_host;
 pub mod elf64;
 pub mod frame_pacer;
+pub mod game_demo_3d;
 pub mod game_runtime;
 pub mod gpu_hw;
 pub mod hle_thunks;
@@ -24,6 +25,7 @@ pub mod native_activity;
 pub mod net_http;
 pub mod sqlite_store;
 pub mod syscall_bionic;
+pub mod tex_transcode;
 pub mod ui_canvas;
 pub mod vulkan_hw;
 

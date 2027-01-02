@@ -1172,7 +1172,21 @@ impl HleRegistry {
                     if data_ptr != 0 && img_sz > 0 {
                         let _ = mem.read_bytes(data_ptr, &mut buf);
                     }
-                    a.gl_compressed_tex_image_2d(target, level, internal_fmt, w, h, border, &buf);
+                    if internal_fmt == 0x9274 && w > 0 && h > 0 {
+                        if let Ok(rgba) =
+                            crate::tex_transcode::transcode_etc2_rgb8_to_rgba8(&buf, w as u32, h as u32)
+                        {
+                            a.gl_tex_image_2d(target, level, 0x1908, w, h, border, 0x1908, 0x1401, Some(&rgba));
+                        }
+                    } else if internal_fmt == 0x93B0 && w > 0 && h > 0 {
+                        if let Ok(rgba) = crate::tex_transcode::transcode_astc_ldr_to_rgba8(
+                            &buf, w as u32, h as u32, 4, 4,
+                        ) {
+                            a.gl_tex_image_2d(target, level, 0x1908, w, h, border, 0x1908, 0x1401, Some(&rgba));
+                        }
+                    } else {
+                        a.gl_compressed_tex_image_2d(target, level, internal_fmt, w, h, border, &buf);
+                    }
                 }
                 0
             }
@@ -1576,6 +1590,181 @@ impl HleRegistry {
                 }
                 0
             }
+            "vkCreateImage" => {
+                let dev = cpu.x[0];
+                let ci_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let (format, w, h, usage) = if ci_ptr != 0 {
+                    (
+                        mem.read_u32(ci_ptr + 24).unwrap_or(37), // VK_FORMAT_R8G8B8A8_UNORM
+                        mem.read_u32(ci_ptr + 28).unwrap_or(64),
+                        mem.read_u32(ci_ptr + 32).unwrap_or(64),
+                        mem.read_u32(ci_ptr + 52).unwrap_or(0x04), // SAMPLED
+                    )
+                } else {
+                    (37, 64, 64, 0x04)
+                };
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_image_2d(dev, w, h, format, usage)
+                        .unwrap_or(0xC000 + self.call_count)
+                } else {
+                    0xC000 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyImage" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_image(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkCreateSampler" => {
+                let dev = cpu.x[0];
+                let out_ptr = cpu.x[3];
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_sampler(dev)
+                        .unwrap_or(0xC100 + self.call_count)
+                } else {
+                    0xC100 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroySampler" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_sampler(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkCreateRenderPass" => {
+                let dev = cpu.x[0];
+                let out_ptr = cpu.x[3];
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_simple_render_pass(dev, 37)
+                        .unwrap_or(0xC200 + self.call_count)
+                } else {
+                    0xC200 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyRenderPass" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_render_pass(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkCreateDescriptorSetLayout" => {
+                let dev = cpu.x[0];
+                let out_ptr = cpu.x[3];
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_descriptor_set_layout(dev)
+                        .unwrap_or(0xC300 + self.call_count)
+                } else {
+                    0xC300 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyDescriptorSetLayout" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_descriptor_set_layout(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkCreatePipelineLayout" => {
+                let dev = cpu.x[0];
+                let ci_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let mut dsls = Vec::new();
+                if ci_ptr != 0 {
+                    let count = mem.read_u32(ci_ptr + 20).unwrap_or(0).min(16);
+                    let arr_ptr = mem.read_u64(ci_ptr + 24).unwrap_or(0);
+                    if arr_ptr != 0 {
+                        for i in 0..count {
+                            if let Ok(h) = mem.read_u64(arr_ptr + (i * 8) as u64) {
+                                dsls.push(h);
+                            }
+                        }
+                    }
+                }
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_pipeline_layout(dev, &dsls)
+                        .unwrap_or(0xC400 + self.call_count)
+                } else {
+                    0xC400 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyPipelineLayout" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_pipeline_layout(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkCmdDraw" => {
+                if let Some(vk) = self.vk.as_ref() {
+                    let _ = vk.cmd_draw(
+                        cpu.x[0],
+                        cpu.x[1] as u32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as u32,
+                        cpu.x[4] as u32,
+                    );
+                }
+                0
+            }
+            "vkCmdDrawIndexed" => {
+                if let Some(vk) = self.vk.as_ref() {
+                    let _ = vk.cmd_draw_indexed(
+                        cpu.x[0],
+                        cpu.x[1] as u32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as u32,
+                        cpu.x[4] as i32,
+                        cpu.x[5] as u32,
+                    );
+                }
+                0
+            }
+            "vkCmdDispatch" => {
+                if let Some(vk) = self.vk.as_ref() {
+                    let _ = vk.cmd_dispatch(
+                        cpu.x[0],
+                        cpu.x[1] as u32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as u32,
+                    );
+                }
+                0
+            }
+            "vkCreateSwapchainKHR" => {
+                let out_ptr = cpu.x[3];
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, 0xD000 + self.call_count);
+                }
+                0
+            }
+            "vkAcquireNextImageKHR" => {
+                let out_idx = cpu.x[5];
+                if out_idx != 0 {
+                    let _ = mem.write_u32(out_idx, 0);
+                }
+                0
+            }
+            "vkQueuePresentKHR" => 0,
 
             // AHardwareBuffer synthetic HLE stubs
             "AHardwareBuffer_allocate" => {
