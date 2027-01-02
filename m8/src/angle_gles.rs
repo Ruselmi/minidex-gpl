@@ -61,6 +61,7 @@ pub const GL_UNSIGNED_BYTE: c_uint = 0x1401;
 pub const GL_COMPILE_STATUS: c_uint = 0x8B81;
 pub const GL_LINK_STATUS: c_uint = 0x8B82;
 pub const GL_INFO_LOG_LENGTH: c_uint = 0x8B84;
+pub const GL_MAX_TEXTURE_SIZE: c_uint = 0x0D33;
 
 type EglGetDisplayFn = unsafe extern "C" fn(EGLNativeDisplayType) -> EGLDisplay;
 type EglInitializeFn = unsafe extern "C" fn(EGLDisplay, *mut EGLint, *mut EGLint) -> EGLBoolean;
@@ -83,6 +84,7 @@ type EglTerminateFn = unsafe extern "C" fn(EGLDisplay) -> EGLBoolean;
 type EglGetErrorFn = unsafe extern "C" fn() -> EGLint;
 
 type GlGetStringFn = unsafe extern "C" fn(c_uint) -> *const u8;
+type GlGetIntegervFn = unsafe extern "C" fn(c_uint, *mut c_int);
 type GlGetErrorFn = unsafe extern "C" fn() -> c_uint;
 type GlViewportFn = unsafe extern "C" fn(c_int, c_int, c_int, c_int);
 type GlClearColorFn = unsafe extern "C" fn(f32, f32, f32, f32);
@@ -90,6 +92,8 @@ type GlClearFn = unsafe extern "C" fn(c_uint);
 type GlEnableFn = unsafe extern "C" fn(c_uint);
 type GlDisableFn = unsafe extern "C" fn(c_uint);
 type GlBlendFuncFn = unsafe extern "C" fn(c_uint, c_uint);
+type GlBlendFuncSeparateFn = unsafe extern "C" fn(c_uint, c_uint, c_uint, c_uint);
+type GlColorMaskFn = unsafe extern "C" fn(u8, u8, u8, u8);
 type GlCreateShaderFn = unsafe extern "C" fn(c_uint) -> c_uint;
 type GlShaderSourceFn =
     unsafe extern "C" fn(c_uint, c_int, *const *const c_char, *const c_int);
@@ -134,6 +138,10 @@ type GlDeleteProgramFn = unsafe extern "C" fn(c_uint);
 type GlGenBuffersFn = unsafe extern "C" fn(c_int, *mut c_uint);
 type GlBindBufferFn = unsafe extern "C" fn(c_uint, c_uint);
 type GlBufferDataFn = unsafe extern "C" fn(c_uint, isize, *const c_void, c_uint);
+type GlBufferSubDataFn = unsafe extern "C" fn(c_uint, isize, isize, *const c_void);
+type GlGenVertexArraysFn = unsafe extern "C" fn(c_int, *mut c_uint);
+type GlBindVertexArrayFn = unsafe extern "C" fn(c_uint);
+type GlDeleteVertexArraysFn = unsafe extern "C" fn(c_int, *const c_uint);
 type GlEnableVertexAttribArrayFn = unsafe extern "C" fn(c_uint);
 type GlVertexAttribPointerFn =
     unsafe extern "C" fn(c_uint, c_int, c_uint, u8, c_int, *const c_void);
@@ -187,6 +195,8 @@ pub struct AngleGles {
     egl_destroy_context: EglDestroyContextFn,
     egl_terminate: EglTerminateFn,
 
+    gl_get_string: GlGetStringFn,
+    gl_get_integerv: GlGetIntegervFn,
     gl_get_error: GlGetErrorFn,
     gl_viewport: GlViewportFn,
     gl_clear_color: GlClearColorFn,
@@ -194,6 +204,8 @@ pub struct AngleGles {
     gl_enable: GlEnableFn,
     gl_disable: GlDisableFn,
     gl_blend_func: GlBlendFuncFn,
+    gl_blend_func_separate: GlBlendFuncSeparateFn,
+    gl_color_mask: GlColorMaskFn,
     gl_create_shader: GlCreateShaderFn,
     gl_shader_source: GlShaderSourceFn,
     gl_compile_shader: GlCompileShaderFn,
@@ -237,6 +249,10 @@ pub struct AngleGles {
     gl_gen_buffers: GlGenBuffersFn,
     gl_bind_buffer: GlBindBufferFn,
     gl_buffer_data: GlBufferDataFn,
+    gl_buffer_sub_data: GlBufferSubDataFn,
+    gl_gen_vertex_arrays: Option<GlGenVertexArraysFn>,
+    gl_bind_vertex_array: Option<GlBindVertexArrayFn>,
+    gl_delete_vertex_arrays: Option<GlDeleteVertexArraysFn>,
     gl_enable_vertex_attrib_array: GlEnableVertexAttribArrayFn,
     gl_vertex_attrib_pointer: GlVertexAttribPointerFn,
     gl_gen_textures: GlGenTexturesFn,
@@ -417,6 +433,7 @@ impl AngleGles {
             }
 
             let gl_get_string: GlGetStringFn = load_sym(&gles_lib, b"glGetString\0")?;
+            let gl_get_integerv: GlGetIntegervFn = load_sym(&gles_lib, b"glGetIntegerv\0")?;
             let gl_get_error: GlGetErrorFn = load_sym(&gles_lib, b"glGetError\0")?;
             let gl_viewport: GlViewportFn = load_sym(&gles_lib, b"glViewport\0")?;
             let gl_clear_color: GlClearColorFn = load_sym(&gles_lib, b"glClearColor\0")?;
@@ -424,6 +441,9 @@ impl AngleGles {
             let gl_enable: GlEnableFn = load_sym(&gles_lib, b"glEnable\0")?;
             let gl_disable: GlDisableFn = load_sym(&gles_lib, b"glDisable\0")?;
             let gl_blend_func: GlBlendFuncFn = load_sym(&gles_lib, b"glBlendFunc\0")?;
+            let gl_blend_func_separate: GlBlendFuncSeparateFn =
+                load_sym(&gles_lib, b"glBlendFuncSeparate\0")?;
+            let gl_color_mask: GlColorMaskFn = load_sym(&gles_lib, b"glColorMask\0")?;
             let gl_create_shader: GlCreateShaderFn = load_sym(&gles_lib, b"glCreateShader\0")?;
             let gl_shader_source: GlShaderSourceFn = load_sym(&gles_lib, b"glShaderSource\0")?;
             let gl_compile_shader: GlCompileShaderFn = load_sym(&gles_lib, b"glCompileShader\0")?;
@@ -471,6 +491,14 @@ impl AngleGles {
             let gl_gen_buffers: GlGenBuffersFn = load_sym(&gles_lib, b"glGenBuffers\0")?;
             let gl_bind_buffer: GlBindBufferFn = load_sym(&gles_lib, b"glBindBuffer\0")?;
             let gl_buffer_data: GlBufferDataFn = load_sym(&gles_lib, b"glBufferData\0")?;
+            let gl_buffer_sub_data: GlBufferSubDataFn =
+                load_sym(&gles_lib, b"glBufferSubData\0")?;
+            let gl_gen_vertex_arrays: Option<GlGenVertexArraysFn> =
+                load_sym(&gles_lib, b"glGenVertexArrays\0").ok();
+            let gl_bind_vertex_array: Option<GlBindVertexArrayFn> =
+                load_sym(&gles_lib, b"glBindVertexArray\0").ok();
+            let gl_delete_vertex_arrays: Option<GlDeleteVertexArraysFn> =
+                load_sym(&gles_lib, b"glDeleteVertexArrays\0").ok();
             let gl_enable_vertex_attrib_array: GlEnableVertexAttribArrayFn =
                 load_sym(&gles_lib, b"glEnableVertexAttribArray\0")?;
             let gl_vertex_attrib_pointer: GlVertexAttribPointerFn =
@@ -510,6 +538,8 @@ impl AngleGles {
                 egl_destroy_surface,
                 egl_destroy_context,
                 egl_terminate,
+                gl_get_string,
+                gl_get_integerv,
                 gl_get_error,
                 gl_viewport,
                 gl_clear_color,
@@ -517,6 +547,8 @@ impl AngleGles {
                 gl_enable,
                 gl_disable,
                 gl_blend_func,
+                gl_blend_func_separate,
+                gl_color_mask,
                 gl_create_shader,
                 gl_shader_source,
                 gl_compile_shader,
@@ -560,6 +592,10 @@ impl AngleGles {
                 gl_gen_buffers,
                 gl_bind_buffer,
                 gl_buffer_data,
+                gl_buffer_sub_data,
+                gl_gen_vertex_arrays,
+                gl_bind_vertex_array,
+                gl_delete_vertex_arrays,
                 gl_enable_vertex_attrib_array,
                 gl_vertex_attrib_pointer,
                 gl_gen_textures,
@@ -579,6 +615,31 @@ impl AngleGles {
 
     pub fn gl_get_error(&self) -> u32 {
         unsafe { (self.gl_get_error)() }
+    }
+    pub fn gl_get_string_value(&self, name: u32) -> &str {
+        unsafe {
+            let p = (self.gl_get_string)(name);
+            if p.is_null() {
+                ""
+            } else {
+                CStr::from_ptr(p as *const c_char).to_str().unwrap_or("")
+            }
+        }
+    }
+    pub fn gl_get_integerv(&self, pname: u32) -> i32 {
+        let mut val: c_int = 0;
+        unsafe { (self.gl_get_integerv)(pname, &mut val) };
+        val
+    }
+    pub fn gl_get_shaderiv(&self, shader: u32, pname: u32) -> i32 {
+        let mut val: c_int = 0;
+        unsafe { (self.gl_get_shaderiv)(shader, pname, &mut val) };
+        val
+    }
+    pub fn gl_get_programiv(&self, program: u32, pname: u32) -> i32 {
+        let mut val: c_int = 0;
+        unsafe { (self.gl_get_programiv)(program, pname, &mut val) };
+        val
     }
     pub fn gl_viewport(&mut self, x: i32, y: i32, w: i32, h: i32) {
         unsafe { (self.gl_viewport)(x, y, w, h) };
@@ -602,6 +663,12 @@ impl AngleGles {
     }
     pub fn gl_blend_func(&mut self, sfactor: u32, dfactor: u32) {
         unsafe { (self.gl_blend_func)(sfactor, dfactor) };
+    }
+    pub fn gl_blend_func_separate(&mut self, src_rgb: u32, dst_rgb: u32, src_a: u32, dst_a: u32) {
+        unsafe { (self.gl_blend_func_separate)(src_rgb, dst_rgb, src_a, dst_a) };
+    }
+    pub fn gl_color_mask(&mut self, r: bool, g: bool, b: bool, a: bool) {
+        unsafe { (self.gl_color_mask)(r as u8, g as u8, b as u8, a as u8) };
     }
     pub fn gl_create_shader(&mut self, shader_type: u32) -> u32 {
         unsafe { (self.gl_create_shader)(shader_type) }
@@ -779,6 +846,35 @@ impl AngleGles {
     pub fn gl_buffer_data(&mut self, target: u32, data: &[u8], usage: u32) {
         let ptr = if data.is_empty() { ptr::null() } else { data.as_ptr() as *const c_void };
         unsafe { (self.gl_buffer_data)(target, data.len() as isize, ptr, usage) };
+    }
+    pub fn gl_buffer_sub_data(&mut self, target: u32, offset: isize, data: &[u8]) {
+        if !data.is_empty() {
+            unsafe {
+                (self.gl_buffer_sub_data)(
+                    target,
+                    offset,
+                    data.len() as isize,
+                    data.as_ptr() as *const c_void,
+                )
+            };
+        }
+    }
+    pub fn gl_gen_vertex_arrays(&mut self, count: usize) -> Vec<u32> {
+        let mut ids = vec![0u32; count];
+        if let Some(f) = self.gl_gen_vertex_arrays {
+            unsafe { f(count as c_int, ids.as_mut_ptr()) };
+        }
+        ids
+    }
+    pub fn gl_bind_vertex_array(&mut self, array: u32) {
+        if let Some(f) = self.gl_bind_vertex_array {
+            unsafe { f(array) };
+        }
+    }
+    pub fn gl_delete_vertex_arrays(&mut self, arrays: &[u32]) {
+        if let Some(f) = self.gl_delete_vertex_arrays {
+            unsafe { f(arrays.len() as c_int, arrays.as_ptr()) };
+        }
     }
     pub fn gl_enable_vertex_attrib_array(&mut self, index: u32) {
         unsafe { (self.gl_enable_vertex_attrib_array)(index) };

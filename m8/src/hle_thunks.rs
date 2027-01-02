@@ -26,6 +26,8 @@ pub struct HleRegistry {
     pub pthread: PthreadState,
     pub audio: AudioState,
     pub input: InputQueueState,
+    pub pending_join: Option<(u64, u64)>,
+    gl_string_cache: HashMap<u32, u64>,
     open_assets: HashMap<u64, OpenAsset>,
     next_asset_handle: u64,
 }
@@ -41,6 +43,8 @@ impl HleRegistry {
             pthread: PthreadState::new(),
             audio: AudioState::new(),
             input: InputQueueState::new(),
+            pending_join: None,
+            gl_string_cache: HashMap::new(),
             open_assets: HashMap::new(),
             next_asset_handle: 1,
         }
@@ -128,6 +132,53 @@ impl HleRegistry {
 
             // libGLESv2.so / libGLESv3.so
             "glGetError" => angle.map(|a| a.gl_get_error() as u64).unwrap_or(0),
+            "glGetString" => {
+                let name = cpu.x[0] as u32;
+                if let Some(&cached) = self.gl_string_cache.get(&name) {
+                    cached
+                } else if let Some(a) = angle {
+                    let s = a.gl_get_string_value(name);
+                    if s.is_empty() {
+                        0
+                    } else {
+                        let va = mem.malloc_simple((s.len() + 1) as u64);
+                        if va != 0 {
+                            let _ = mem.write_cstr(va, s);
+                            self.gl_string_cache.insert(name, va);
+                        }
+                        va
+                    }
+                } else {
+                    0
+                }
+            }
+            "glGetIntegerv" => {
+                if let Some(a) = angle {
+                    let val = a.gl_get_integerv(cpu.x[0] as u32);
+                    if cpu.x[1] != 0 {
+                        let _ = mem.write_u32(cpu.x[1], val as u32);
+                    }
+                }
+                0
+            }
+            "glGetShaderiv" => {
+                if let Some(a) = angle {
+                    let val = a.gl_get_shaderiv(cpu.x[0] as u32, cpu.x[1] as u32);
+                    if cpu.x[2] != 0 {
+                        let _ = mem.write_u32(cpu.x[2], val as u32);
+                    }
+                }
+                0
+            }
+            "glGetProgramiv" => {
+                if let Some(a) = angle {
+                    let val = a.gl_get_programiv(cpu.x[0] as u32, cpu.x[1] as u32);
+                    if cpu.x[2] != 0 {
+                        let _ = mem.write_u32(cpu.x[2], val as u32);
+                    }
+                }
+                0
+            }
             "glViewport" => {
                 let (x, y, w, h) = (cpu.x[0] as i32, cpu.x[1] as i32, cpu.x[2] as i32, cpu.x[3] as i32);
                 if let Some(a) = angle {
@@ -174,6 +225,54 @@ impl HleRegistry {
             "glBlendFunc" => {
                 if let Some(a) = angle {
                     a.gl_blend_func(cpu.x[0] as u32, cpu.x[1] as u32);
+                }
+                0
+            }
+            "glBlendFuncSeparate" => {
+                if let Some(a) = angle {
+                    a.gl_blend_func_separate(
+                        cpu.x[0] as u32,
+                        cpu.x[1] as u32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as u32,
+                    );
+                }
+                0
+            }
+            "glColorMask" => {
+                if let Some(a) = angle {
+                    a.gl_color_mask(
+                        cpu.x[0] != 0,
+                        cpu.x[1] != 0,
+                        cpu.x[2] != 0,
+                        cpu.x[3] != 0,
+                    );
+                }
+                0
+            }
+            "glGenVertexArrays" => {
+                if let Some(a) = angle {
+                    let n = (cpu.x[0] as usize).min(64);
+                    let out_ptr = cpu.x[1];
+                    let ids = a.gl_gen_vertex_arrays(n);
+                    for (i, id) in ids.iter().enumerate() {
+                        let _ = mem.write_u32(out_ptr + (i * 4) as u64, *id);
+                    }
+                }
+                0
+            }
+            "glBindVertexArray" => {
+                if let Some(a) = angle {
+                    a.gl_bind_vertex_array(cpu.x[0] as u32);
+                }
+                0
+            }
+            "glDeleteVertexArrays" => {
+                if let Some(a) = angle {
+                    let n = (cpu.x[0] as usize).min(64);
+                    let ptr = cpu.x[1];
+                    let ids: Vec<u32> = (0..n).filter_map(|i| mem.read_u32(ptr + (i * 4) as u64).ok()).collect();
+                    a.gl_delete_vertex_arrays(&ids);
                 }
                 0
             }
@@ -464,7 +563,29 @@ impl HleRegistry {
                 0
             }
 
-            // pthread TLS & mutex HLE
+            // pthread TLS, mutex, cond & cooperative thread creation/join HLE
+            "pthread_create" => {
+                let out_tid = cpu.x[0];
+                let entry_va = cpu.x[2];
+                let arg = cpu.x[3];
+                let tid = self.pthread.spawn_thread(entry_va, arg);
+                if out_tid != 0 {
+                    let _ = mem.write_u64(out_tid, tid);
+                }
+                0
+            }
+            "pthread_join" => {
+                let tid = cpu.x[0];
+                let retval_out = cpu.x[1];
+                if let Some(rv) = self.pthread.get_retval(tid) {
+                    if retval_out != 0 {
+                        let _ = mem.write_u64(retval_out, rv);
+                    }
+                } else {
+                    self.pending_join = Some((tid, retval_out));
+                }
+                0
+            }
             "pthread_key_create" => {
                 let key = self.pthread.key_create();
                 if cpu.x[0] != 0 {
@@ -478,7 +599,12 @@ impl HleRegistry {
             "pthread_mutex_lock" => self.pthread.mutex_lock(cpu.x[0]) as u64,
             "pthread_mutex_unlock" => self.pthread.mutex_unlock(cpu.x[0]) as u64,
             "pthread_mutex_destroy" => self.pthread.mutex_destroy(cpu.x[0]) as u64,
-            "sched_yield" => 0,
+            "pthread_cond_init" => self.pthread.cond_init(cpu.x[0]) as u64,
+            "pthread_cond_signal" => self.pthread.cond_signal(cpu.x[0]) as u64,
+            "pthread_cond_broadcast" => self.pthread.cond_broadcast(cpu.x[0]) as u64,
+            "pthread_cond_wait" => self.pthread.cond_wait(cpu.x[0], cpu.x[1]) as u64,
+            "pthread_cond_destroy" => self.pthread.cond_destroy(cpu.x[0]) as u64,
+            "sched_yield" | "usleep" | "nanosleep" => 0,
 
             // AAudio / OpenSL ES HLE
             "AAudio_createStreamBuilder" => {
@@ -581,6 +707,21 @@ impl HleRegistry {
                         let _ = mem.read_bytes(data_ptr, &mut buf);
                     }
                     a.gl_buffer_data(target, &buf, usage);
+                }
+                0
+            }
+            "glBufferSubData" => {
+                if let Some(a) = angle {
+                    let target = cpu.x[0] as u32;
+                    let offset = cpu.x[1] as isize;
+                    let size = (cpu.x[2] as usize).min(64 * 1024 * 1024);
+                    let data_ptr = cpu.x[3];
+                    if data_ptr != 0 && size > 0 {
+                        let mut buf = vec![0u8; size];
+                        if mem.read_bytes(data_ptr, &mut buf).is_ok() {
+                            a.gl_buffer_sub_data(target, offset, &buf);
+                        }
+                    }
                 }
                 0
             }

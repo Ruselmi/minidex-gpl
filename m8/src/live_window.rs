@@ -367,13 +367,40 @@ impl ApplicationHandler for LiveApp {
                 let nx = (position.x as f32 / w) * 2.0 - 1.0;
                 let ny = -((position.y as f32 / h) * 2.0 - 1.0);
                 self.mouse_ndc = (nx.clamp(-1.0, 1.0), ny.clamp(-1.0, 1.0));
+                if let Some(rt) = self.rt.as_mut() {
+                    // AMOTION_EVENT_ACTION_MOVE = 2
+                    rt.hle.input.push_motion(2, position.x as f32, position.y as f32, 0);
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if button == MouseButton::Left {
                     self.mouse_down = state == ElementState::Pressed;
+                    if let Some(rt) = self.rt.as_mut() {
+                        // AMOTION_EVENT_ACTION_DOWN = 0, UP = 1
+                        let action = if self.mouse_down { 0 } else { 1 };
+                        let px = (self.mouse_ndc.0 + 1.0) * 0.5 * self.cfg.width as f32;
+                        let py = (1.0 - self.mouse_ndc.1) * 0.5 * self.cfg.height as f32;
+                        rt.hle.input.push_motion(action, px, py, 0);
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                if let Some(rt) = self.rt.as_mut() {
+                    // AKEY_EVENT_ACTION_DOWN = 0, UP = 1
+                    let action = if event.state == ElementState::Pressed { 0 } else { 1 };
+                    let keycode = match &event.logical_key {
+                        Key::Named(NamedKey::Escape) => 111,
+                        Key::Named(NamedKey::Enter) => 66,
+                        Key::Named(NamedKey::Space) => 62,
+                        Key::Named(NamedKey::ArrowUp) => 19,
+                        Key::Named(NamedKey::ArrowDown) => 20,
+                        Key::Named(NamedKey::ArrowLeft) => 21,
+                        Key::Named(NamedKey::ArrowRight) => 22,
+                        Key::Character(s) => s.chars().next().map(|c| c as i32).unwrap_or(0),
+                        _ => 0,
+                    };
+                    rt.hle.input.push_key(action, keycode);
+                }
                 if event.state == ElementState::Pressed {
                     if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
                         event_loop.exit();

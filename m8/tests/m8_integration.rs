@@ -1076,3 +1076,280 @@ fn game_runtime_pthread_tls_audio_and_input_queue() {
     assert!(stream.started);
     assert_eq!(stream.frames_written, 256);
 }
+
+fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0f32;
+            for k in 0..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            out[col * 4 + row] = sum;
+        }
+    }
+    out
+}
+
+#[test]
+fn angle_gles3_3d_indexed_cube_vao_depth_and_glget() {
+    let Ok(mut rt) = M8Runtime::new_with_angle(512, 512) else {
+        eprintln!("skipping ANGLE 3D cube test: libEGL/libGLESv2 unavailable");
+        return;
+    };
+
+    let (vs, fs, prog, u_mvp_loc) = {
+        let a = rt.angle_gles.as_mut().unwrap();
+        let vs = a.gl_create_shader(0x8B31);
+        a.gl_shader_source(
+            vs,
+            "attribute vec3 aPos;\n\
+             attribute vec3 aColor;\n\
+             uniform mat4 uMvp;\n\
+             varying vec3 vColor;\n\
+             void main() {\n\
+                 vColor = aColor;\n\
+                 gl_Position = uMvp * vec4(aPos, 1.0);\n\
+             }",
+        );
+        a.gl_compile_shader(vs).unwrap();
+
+        let fs = a.gl_create_shader(0x8B30);
+        a.gl_shader_source(
+            fs,
+            "precision mediump float;\n\
+             varying vec3 vColor;\n\
+             void main() {\n\
+                 gl_FragColor = vec4(vColor, 1.0);\n\
+             }",
+        );
+        a.gl_compile_shader(fs).unwrap();
+
+        let prog = a.gl_create_program();
+        a.gl_attach_shader(prog, vs);
+        a.gl_attach_shader(prog, fs);
+        a.gl_link_program(prog).unwrap();
+        a.gl_use_program(prog);
+        a.gl_clear_color(0.03, 0.05, 0.10, 1.0);
+        let u_mvp_loc = a.gl_get_uniform_location(prog, "uMvp");
+        (vs, fs, prog, u_mvp_loc)
+    };
+    assert!(u_mvp_loc >= 0);
+
+    // Build column-major MVP: perspective * translate(0, 0, -4) * rotY(0.6) * rotX(0.45)
+    let fovy = 45.0f32.to_radians();
+    let f = 1.0 / (fovy * 0.5).tan();
+    let (near, far) = (0.1f32, 100.0f32);
+    let proj: [f32; 16] = [
+        f, 0.0, 0.0, 0.0,
+        0.0, f, 0.0, 0.0,
+        0.0, 0.0, (far + near) / (near - far), -1.0,
+        0.0, 0.0, (2.0 * far * near) / (near - far), 0.0,
+    ];
+    let trans: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, -3.6, 1.0,
+    ];
+    let (sy, cy) = 0.6f32.sin_cos();
+    let rot_y: [f32; 16] = [
+        cy, 0.0, -sy, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        sy, 0.0, cy, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let (sx, cx) = 0.45f32.sin_cos();
+    let rot_x: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, cx, sx, 0.0,
+        0.0, -sx, cx, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ];
+    let mvp = mat4_mul(&proj, &mat4_mul(&trans, &mat4_mul(&rot_y, &rot_x)));
+
+    // 8 vertices (pos xyz, color rgb)
+    let verts: [f32; 48] = [
+        -1.0, -1.0,  1.0,  1.0, 0.25, 0.25,
+         1.0, -1.0,  1.0,  0.20, 0.95, 0.35,
+         1.0,  1.0,  1.0,  0.20, 0.55, 1.00,
+        -1.0,  1.0,  1.0,  1.00, 0.85, 0.15,
+        -1.0, -1.0, -1.0,  0.95, 0.25, 0.95,
+         1.0, -1.0, -1.0,  0.20, 0.95, 0.95,
+         1.0,  1.0, -1.0,  1.00, 0.55, 0.15,
+        -1.0,  1.0, -1.0,  0.85, 0.90, 1.00,
+    ];
+    // 12 triangles (CCW outward winding)
+    let indices: [u16; 36] = [
+        0, 1, 2, 0, 2, 3, // front
+        1, 5, 6, 1, 6, 2, // right
+        5, 4, 7, 5, 7, 6, // back
+        4, 0, 3, 4, 3, 7, // left
+        3, 2, 6, 3, 6, 7, // top
+        4, 5, 1, 4, 1, 0, // bottom
+    ];
+
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x4000, PROT_READ | PROT_WRITE).unwrap();
+    let max_tex_va = data_va;
+    let vs_ok_va = data_va + 0x10;
+    let fs_ok_va = data_va + 0x20;
+    let prog_ok_va = data_va + 0x30;
+    let vao_id_va = data_va + 0x40;
+    let vbo_id_va = data_va + 0x50;
+    let ebo_id_va = data_va + 0x60;
+    let mvp_va = data_va + 0x100;
+    let verts_va = data_va + 0x200;
+    let idx_va = data_va + 0x500;
+
+    for (i, f) in mvp.iter().enumerate() {
+        rt.mem.write_u32(mvp_va + (i * 4) as u64, f.to_bits()).unwrap();
+    }
+    let vbytes: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    rt.mem.write_bytes(verts_va, &vbytes).unwrap();
+    let ibytes: Vec<u8> = indices.iter().flat_map(|v| v.to_le_bytes()).collect();
+    rt.mem.write_bytes(idx_va, &ibytes).unwrap();
+
+    let s_getstr = rt.mem.allocate_hle_slot("glGetString").unwrap();
+    let s_geti = rt.mem.allocate_hle_slot("glGetIntegerv").unwrap();
+    let s_getsiv = rt.mem.allocate_hle_slot("glGetShaderiv").unwrap();
+    let s_getpiv = rt.mem.allocate_hle_slot("glGetProgramiv").unwrap();
+    let s_genvao = rt.mem.allocate_hle_slot("glGenVertexArrays").unwrap();
+    let s_bindvao = rt.mem.allocate_hle_slot("glBindVertexArray").unwrap();
+    let s_genbuf = rt.mem.allocate_hle_slot("glGenBuffers").unwrap();
+    let s_bindbuf = rt.mem.allocate_hle_slot("glBindBuffer").unwrap();
+    let s_bufdata = rt.mem.allocate_hle_slot("glBufferData").unwrap();
+    let s_enattr = rt.mem.allocate_hle_slot("glEnableVertexAttribArray").unwrap();
+    let s_attrptr = rt.mem.allocate_hle_slot("glVertexAttribPointer").unwrap();
+    let s_en = rt.mem.allocate_hle_slot("glEnable").unwrap();
+    let s_mat = rt.mem.allocate_hle_slot("glUniformMatrix4fv").unwrap();
+    let s_clr = rt.mem.allocate_hle_slot("glClear").unwrap();
+    let s_drwe = rt.mem.allocate_hle_slot("glDrawElements").unwrap();
+
+    let pos_loc = rt.angle_gles.as_ref().unwrap().gl_get_attrib_location(prog, "aPos") as u16;
+    let col_loc = rt.angle_gles.as_ref().unwrap().gl_get_attrib_location(prog, "aColor") as u16;
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // X19 = glGetString(GL_VERSION = 0x1F02)
+    c.push(movz64(0, 0x1F02, 0)); push_u64_imm(&mut c, 9, s_getstr); c.push(blr(9));
+    c.push(orr_mov(19, 0));
+    // glGetIntegerv(GL_MAX_TEXTURE_SIZE = 0x0D33, max_tex_va)
+    c.push(movz64(0, 0x0D33, 0)); push_u64_imm(&mut c, 1, max_tex_va); push_u64_imm(&mut c, 9, s_geti); c.push(blr(9));
+    // glGetShaderiv(vs, GL_COMPILE_STATUS=0x8B81, vs_ok_va)
+    c.push(movz64(0, vs as u16, 0)); c.push(movz64(1, 0x8B81, 0)); push_u64_imm(&mut c, 2, vs_ok_va); push_u64_imm(&mut c, 9, s_getsiv); c.push(blr(9));
+    // glGetShaderiv(fs, GL_COMPILE_STATUS=0x8B81, fs_ok_va)
+    c.push(movz64(0, fs as u16, 0)); c.push(movz64(1, 0x8B81, 0)); push_u64_imm(&mut c, 2, fs_ok_va); push_u64_imm(&mut c, 9, s_getsiv); c.push(blr(9));
+    // glGetProgramiv(prog, GL_LINK_STATUS=0x8B82, prog_ok_va)
+    c.push(movz64(0, prog as u16, 0)); c.push(movz64(1, 0x8B82, 0)); push_u64_imm(&mut c, 2, prog_ok_va); push_u64_imm(&mut c, 9, s_getpiv); c.push(blr(9));
+
+    // VAO
+    c.push(movz64(0, 1, 0)); push_u64_imm(&mut c, 1, vao_id_va); push_u64_imm(&mut c, 9, s_genvao); c.push(blr(9));
+    push_u64_imm(&mut c, 10, vao_id_va); c.push(0xB940_0140); push_u64_imm(&mut c, 9, s_bindvao); c.push(blr(9));
+
+    // VBO
+    c.push(movz64(0, 1, 0)); push_u64_imm(&mut c, 1, vbo_id_va); push_u64_imm(&mut c, 9, s_genbuf); c.push(blr(9));
+    c.push(movz64(0, 0x8892, 0)); push_u64_imm(&mut c, 10, vbo_id_va); c.push(0xB940_0141); push_u64_imm(&mut c, 9, s_bindbuf); c.push(blr(9));
+    c.push(movz64(0, 0x8892, 0)); c.push(movz64(1, vbytes.len() as u16, 0)); push_u64_imm(&mut c, 2, verts_va); c.push(movz64(3, 0x88E4, 0)); push_u64_imm(&mut c, 9, s_bufdata); c.push(blr(9));
+
+    // Attributes: pos (3 floats, stride 24, off 0), color (3 floats, stride 24, off 12)
+    c.push(movz64(0, pos_loc, 0)); push_u64_imm(&mut c, 9, s_enattr); c.push(blr(9));
+    c.push(movz64(0, pos_loc, 0)); c.push(movz64(1, 3, 0)); c.push(movz64(2, 0x1406, 0)); c.push(movz64(3, 0, 0)); c.push(movz64(4, 24, 0)); c.push(movz64(5, 0, 0)); push_u64_imm(&mut c, 9, s_attrptr); c.push(blr(9));
+    c.push(movz64(0, col_loc, 0)); push_u64_imm(&mut c, 9, s_enattr); c.push(blr(9));
+    c.push(movz64(0, col_loc, 0)); c.push(movz64(1, 3, 0)); c.push(movz64(2, 0x1406, 0)); c.push(movz64(3, 0, 0)); c.push(movz64(4, 24, 0)); c.push(movz64(5, 12, 0)); push_u64_imm(&mut c, 9, s_attrptr); c.push(blr(9));
+
+    // EBO
+    c.push(movz64(0, 1, 0)); push_u64_imm(&mut c, 1, ebo_id_va); push_u64_imm(&mut c, 9, s_genbuf); c.push(blr(9));
+    c.push(movz64(0, 0x8893, 0)); push_u64_imm(&mut c, 10, ebo_id_va); c.push(0xB940_0141); push_u64_imm(&mut c, 9, s_bindbuf); c.push(blr(9));
+    c.push(movz64(0, 0x8893, 0)); c.push(movz64(1, ibytes.len() as u16, 0)); push_u64_imm(&mut c, 2, idx_va); c.push(movz64(3, 0x88E4, 0)); push_u64_imm(&mut c, 9, s_bufdata); c.push(blr(9));
+
+    // GL_DEPTH_TEST + GL_CULL_FACE
+    c.push(movz64(0, 0x0B71, 0)); push_u64_imm(&mut c, 9, s_en); c.push(blr(9));
+    c.push(movz64(0, 0x0B44, 0)); push_u64_imm(&mut c, 9, s_en); c.push(blr(9));
+
+    // glUniformMatrix4fv(u_mvp_loc, 1, 0, mvp_va)
+    c.push(movz64(0, u_mvp_loc as u16, 0)); c.push(movz64(1, 1, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, mvp_va); push_u64_imm(&mut c, 9, s_mat); c.push(blr(9));
+
+    // glClear(COLOR | DEPTH = 0x4100) + glDrawElements(TRIANGLES=4, 36, UNSIGNED_SHORT=0x1403, 0)
+    c.push(movz64(0, 0x4100, 0)); push_u64_imm(&mut c, 9, s_clr); c.push(blr(9));
+    c.push(movz64(0, 4, 0)); c.push(movz64(1, 36, 0)); c.push(movz64(2, 0x1403, 0)); c.push(movz64(3, 0, 0)); push_u64_imm(&mut c, 9, s_drwe); c.push(blr(9));
+
+    c.push(orr_mov(0, 19)); // return glGetString(GL_VERSION) VA
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_0000, &c);
+    rt.call(0x0040_0000, 20_000).unwrap();
+
+    let ver_str = rt.mem.read_cstr(rt.cpu.x[0], 256).unwrap();
+    assert!(ver_str.contains("OpenGL ES"), "unexpected GL_VERSION: {ver_str}");
+    assert!(rt.mem.read_u32(max_tex_va).unwrap() >= 2048);
+    assert_eq!(rt.mem.read_u32(vs_ok_va).unwrap(), 1);
+    assert_eq!(rt.mem.read_u32(fs_ok_va).unwrap(), 1);
+    assert_eq!(rt.mem.read_u32(prog_ok_va).unwrap(), 1);
+
+    let a = rt.angle_gles.as_ref().unwrap();
+    assert_eq!(a.gl_get_error(), 0);
+    let out_png = std::path::Path::new(
+        r"C:\Users\rusel\.gemini\antigravity\brain\c5400b67-6ea3-4e67-bebf-677fffde4d36\scratch\m8-stage6-3d-cube.png",
+    );
+    let (lit, total) = a.save_png(out_png).unwrap();
+    assert!(lit > total / 10, "expected >10% lit pixels for 3D cube, got {lit}/{total}");
+}
+
+#[test]
+fn pthread_create_and_join_executes_arm64_worker() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    let tid_va = data_va;
+    let retval_va = data_va + 0x10;
+
+    // Worker at 0x0040_4200: X0 = X0 + X0; RET
+    let worker_va = 0x0040_4200u64;
+    let worker_code = [add_reg(0, 0, 0), 0xD65F_03C0u32];
+    emit_code(&mut rt, worker_va, &worker_code);
+
+    let s_create = rt.mem.allocate_hle_slot("pthread_create").unwrap();
+    let s_join = rt.mem.allocate_hle_slot("pthread_join").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // pthread_create(&tid, 0, worker_va, 21)
+    push_u64_imm(&mut c, 0, tid_va);
+    c.push(movz64(1, 0, 0));
+    push_u64_imm(&mut c, 2, worker_va);
+    c.push(movz64(3, 21, 0));
+    push_u64_imm(&mut c, 9, s_create);
+    c.push(blr(9));
+
+    // pthread_join(tid, &retval)
+    push_u64_imm(&mut c, 10, tid_va);
+    c.push(ldr_u64(0, 10, 0));
+    push_u64_imm(&mut c, 1, retval_va);
+    push_u64_imm(&mut c, 9, s_join);
+    c.push(blr(9));
+
+    // return *(u64*)retval
+    push_u64_imm(&mut c, 10, retval_va);
+    c.push(ldr_u64(0, 10, 0));
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_4000, &c);
+    rt.call(0x0040_4000, 10_000).unwrap();
+    assert_eq!(rt.cpu.x[0], 42);
+    assert_eq!(rt.hle.pthread.threads_created, 1);
+}

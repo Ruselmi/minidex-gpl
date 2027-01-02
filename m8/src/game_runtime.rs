@@ -6,11 +6,22 @@
 
 use std::collections::{HashMap, VecDeque};
 
+#[derive(Debug, Clone)]
+pub struct GuestThread {
+    pub id: u64,
+    pub entry_va: u64,
+    pub arg: u64,
+    pub finished: bool,
+    pub retval: u64,
+}
+
 #[derive(Default)]
 pub struct PthreadState {
     pub keys: HashMap<u32, u64>,
     pub mutexes: HashMap<u64, bool>,
+    pub threads: HashMap<u64, GuestThread>,
     next_key: u32,
+    next_thread_id: u64,
     pub threads_created: u64,
 }
 
@@ -19,9 +30,73 @@ impl PthreadState {
         Self {
             keys: HashMap::new(),
             mutexes: HashMap::new(),
+            threads: HashMap::new(),
             next_key: 1,
+            next_thread_id: 2,
             threads_created: 0,
         }
+    }
+
+    pub fn spawn_thread(&mut self, entry_va: u64, arg: u64) -> u64 {
+        let id = self.next_thread_id.max(2);
+        self.next_thread_id = id + 1;
+        self.threads_created += 1;
+        self.threads.insert(
+            id,
+            GuestThread {
+                id,
+                entry_va,
+                arg,
+                finished: false,
+                retval: 0,
+            },
+        );
+        id
+    }
+
+    pub fn take_runnable(&mut self, id: u64) -> Option<(u64, u64)> {
+        let t = self.threads.get(&id)?;
+        if t.finished {
+            None
+        } else {
+            Some((t.entry_va, t.arg))
+        }
+    }
+
+    pub fn finish_thread(&mut self, id: u64, retval: u64) {
+        if let Some(t) = self.threads.get_mut(&id) {
+            t.finished = true;
+            t.retval = retval;
+        }
+    }
+
+    pub fn get_retval(&self, id: u64) -> Option<u64> {
+        let t = self.threads.get(&id)?;
+        if t.finished {
+            Some(t.retval)
+        } else {
+            None
+        }
+    }
+
+    pub fn cond_init(&mut self, _va: u64) -> i32 {
+        0
+    }
+
+    pub fn cond_signal(&mut self, _va: u64) -> i32 {
+        0
+    }
+
+    pub fn cond_broadcast(&mut self, _va: u64) -> i32 {
+        0
+    }
+
+    pub fn cond_wait(&mut self, _cond: u64, _mutex: u64) -> i32 {
+        0
+    }
+
+    pub fn cond_destroy(&mut self, _va: u64) -> i32 {
+        0
     }
 
     pub fn key_create(&mut self) -> u32 {

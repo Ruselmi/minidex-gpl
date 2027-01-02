@@ -851,6 +851,38 @@ impl Arm64Backend for CraneliftArm64Jit {
                     .map(|s| s.to_string())
                     .ok_or_else(|| anyhow::anyhow!("unknown HLE trampoline at {pc:#x}"))?;
                 hle.dispatch(&sym, cpu, mem, gpu.as_deref_mut(), angle.as_deref_mut());
+                if let Some((tid, retval_out)) = hle.pending_join.take() {
+                    if let Some((entry_va, arg)) = hle.pthread.take_runnable(tid) {
+                        let saved_cpu = cpu.clone();
+                        let child_stack_size = 0x10000u64;
+                        let child_stack_base = mem.mmap(
+                            0,
+                            child_stack_size,
+                            crate::memory::PROT_READ | crate::memory::PROT_WRITE,
+                        )?;
+                        let mut worker_cpu = Arm64CpuState::default();
+                        worker_cpu.pc = entry_va;
+                        worker_cpu.sp = (child_stack_base + child_stack_size) & !0xFu64;
+                        worker_cpu.x[0] = arg;
+                        worker_cpu.x[30] = EXIT_SENTINEL_VA;
+                        self.run(
+                            &mut worker_cpu,
+                            mem,
+                            syscalls,
+                            hle,
+                            gpu.as_deref_mut(),
+                            angle.as_deref_mut(),
+                            50_000,
+                        )?;
+                        let retval = worker_cpu.x[0];
+                        hle.pthread.finish_thread(tid, retval);
+                        *cpu = saved_cpu;
+                        if retval_out != 0 {
+                            let _ = mem.write_u64(retval_out, retval);
+                        }
+                        cpu.x[0] = 0;
+                    }
+                }
                 cpu.pc = cpu.x[30]; // return to caller LR
                 blocks_executed += 1;
                 continue;
