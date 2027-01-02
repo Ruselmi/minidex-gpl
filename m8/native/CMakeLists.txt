@@ -11,7 +11,7 @@ if(NOT dynarmic_FOUND AND M8_FETCH_DYNARMIC)
   include(FetchContent)
   FetchContent_Declare(
     dynarmic
-    GIT_REPOSITORY https://github.com/MerryMage/dynarmic.git
+    GIT_REPOSITORY https://github.com/merryhime/dynarmic.git
     GIT_TAG        master
     GIT_SHALLOW    TRUE
   )
