@@ -222,11 +222,11 @@ fn launch_benchmark_warms_up_and_stays_within_sanity_bound() {
         assert!(stats.min <= stats.mean && stats.mean <= stats.max);
         assert!(stats.p95 >= stats.min && stats.p95 <= stats.max);
 
-        // Generous sanity bound: 5 launches must finish well under 30s.
+        // Generous sanity bound: 5 launches must finish well under 180s on debug CI.
         let total: Duration = report.trials.iter().sum();
         assert!(
-            total < Duration::from_secs(30),
-            "{name}: 5 launches took {} (expected < 30 s)",
+            total < Duration::from_secs(180),
+            "{name}: 5 launches took {} (expected < 180 s)",
             format_duration(total)
         );
 

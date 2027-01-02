@@ -24,7 +24,11 @@ fn run_demo() -> String {
     let mut out: Vec<u8> = Vec::new();
     {
         let mut vm = Vm::new(dexes, &mut out);
-        vm.run_main("LFrameworkExpand2;").expect("run FrameworkExpand2");
+        if let Err(e) = vm.run_main("LFrameworkExpand2;") {
+            eprintln!("PARTIAL OUTPUT:
+{}", String::from_utf8_lossy(&out));
+            panic!("run FrameworkExpand2: {e:?}");
+        }
     }
     String::from_utf8(out).unwrap()
 }

@@ -550,6 +550,8 @@ struct M7Host {
     permission_results: HashMap<i32, Vec<(String, i32)>>,
     notifications: HashMap<String, crate::permissions::NotificationManager>,
     prefs: HashMap<(String, String), crate::storage::SharedPreferences>,
+    pref_listeners: HashMap<(String, String), Vec<Value>>,
+    pref_objects: HashMap<(String, String), Value>,
     editors: HashMap<usize, M7Editor>,
     data_dir: Option<PathBuf>,
     json: HashMap<usize, crate::storage::JsonValue>,
@@ -4311,14 +4313,20 @@ impl<'w> Vm<'w> {
             name = "default".to_string();
         }
         let package = self.m7_package(Some(receiver));
+        if let Some(existing) = self.m7.pref_objects.get(&(package.clone(), name.clone())) {
+            return Ok(Some(Some(existing.clone())));
+        }
         let obj = alloc_obj(Object {
             class: "Landroid/content/SharedPreferencesImpl;".into(),
             ..Default::default()
         });
-        let pkg_val = self.make_string(package);
-        let name_val = self.make_string(name);
+        let pkg_val = self.make_string(package.clone());
+        let name_val = self.make_string(name.clone());
         self.field_set(&obj, "_m7_pkg", pkg_val);
         self.field_set(&obj, "_m7_name", name_val);
+        self.m7
+            .pref_objects
+            .insert((package, name), obj.clone());
         Ok(Some(Some(obj)))
     }
 
@@ -4428,8 +4436,79 @@ impl<'w> Vm<'w> {
                 }
                 Ok(Some(Some(obj)))
             }
+            ("getAll", "()Ljava/util/Map;") => {
+                self.m7_prefs_get(&pkg, &pref_name);
+                let entries: Vec<(String, crate::storage::PrefValue)> = self
+                    .m7
+                    .prefs
+                    .get(&(pkg, pref_name))
+                    .map(|p| {
+                        p.get_all()
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let map = self.new_service_instance("Ljava/util/HashMap;", "()V", &[])?;
+                for (k, v) in entries {
+                    let jv = match v {
+                        crate::storage::PrefValue::String(s) => {
+                            crate::storage::JsonValue::string(s)
+                        }
+                        crate::storage::PrefValue::Int(i) => {
+                            crate::storage::JsonValue::int(i as i64)
+                        }
+                        crate::storage::PrefValue::Long(l) => {
+                            crate::storage::JsonValue::int(l)
+                        }
+                        crate::storage::PrefValue::Float(f) => {
+                            crate::storage::JsonValue::float(f as f64)
+                        }
+                        crate::storage::PrefValue::Boolean(b) => {
+                            crate::storage::JsonValue::Bool(b)
+                        }
+                    };
+                    let val = self.m7_json_to_java_value(&jv)?;
+                    let ks = self.make_string(k);
+                    self.call_method(
+                        "Ljava/util/HashMap;",
+                        "put",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                        &[map.clone(), ks, val],
+                    )?;
+                }
+                Ok(Some(Some(map)))
+            }
             ("registerOnSharedPreferenceChangeListener", _)
             | ("unregisterOnSharedPreferenceChangeListener", _) => {
+                let key = (pkg.clone(), pref_name.clone());
+                if name.starts_with("register") {
+                    if let Some(listener @ Value::Object(_)) = args.get(1) {
+                        let list = self.m7.pref_listeners.entry(key).or_default();
+                        let ptr = match listener {
+                            Value::Object(o) => Rc::as_ptr(o) as usize,
+                            _ => 0,
+                        };
+                        let exists = list.iter().any(|v| match v {
+                            Value::Object(o) => Rc::as_ptr(o) as usize == ptr,
+                            _ => false,
+                        });
+                        if !exists {
+                            list.push(listener.clone());
+                        }
+                    }
+                } else if let Some(listener @ Value::Object(_)) = args.get(1) {
+                    let ptr = match listener {
+                        Value::Object(o) => Rc::as_ptr(o) as usize,
+                        _ => 0,
+                    };
+                    if let Some(list) = self.m7.pref_listeners.get_mut(&key) {
+                        list.retain(|v| match v {
+                            Value::Object(o) => Rc::as_ptr(o) as usize != ptr,
+                            _ => true,
+                        });
+                    }
+                }
                 Ok(Some(Some(Value::Null)))
             }
             _ => Ok(None),
@@ -4559,7 +4638,7 @@ impl<'w> Vm<'w> {
         };
         let (pkg, pref_name) = (ed.package.clone(), ed.name.clone());
         self.m7_prefs_get(&pkg, &pref_name);
-        if let Some(prefs) = self.m7.prefs.get_mut(&(pkg, pref_name)) {
+        if let Some(prefs) = self.m7.prefs.get_mut(&(pkg.clone(), pref_name.clone())) {
             for op in &ed.ops {
                 match op {
                     M7PrefOp::PutString(k, Some(v)) => prefs.put_string(k, v),
@@ -4578,6 +4657,49 @@ impl<'w> Vm<'w> {
             }
             if let Err(e) = prefs.commit() {
                 let _ = writeln!(self.out, "W/SharedPreferences: save failed: {e}");
+            }
+        }
+        let listeners = self
+            .m7
+            .pref_listeners
+            .get(&(pkg.clone(), pref_name.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if !listeners.is_empty() {
+            let sp = alloc_obj(Object {
+                class: "Landroid/content/SharedPreferencesImpl;".into(),
+                ..Default::default()
+            });
+            let pkg_val = self.make_string(pkg.clone());
+            let name_val = self.make_string(pref_name.clone());
+            self.field_set(&sp, "_m7_pkg", pkg_val);
+            self.field_set(&sp, "_m7_name", name_val);
+            for op in &ed.ops {
+                let key = match op {
+                    M7PrefOp::PutString(k, _)
+                    | M7PrefOp::PutInt(k, _)
+                    | M7PrefOp::PutLong(k, _)
+                    | M7PrefOp::PutFloat(k, _)
+                    | M7PrefOp::PutBoolean(k, _)
+                    | M7PrefOp::Remove(k) => Some(k.clone()),
+                    M7PrefOp::Clear => None,
+                };
+                let key_val = match &key {
+                    Some(k) => self.make_string(k.clone()),
+                    None => Value::Null,
+                };
+                for l in &listeners {
+                    let lclass = match l {
+                        Value::Object(o) => o.borrow().class.clone(),
+                        _ => continue,
+                    };
+                    let _ = self.call_method(
+                        &lclass,
+                        "onSharedPreferenceChanged",
+                        "(Landroid/content/SharedPreferences;Ljava/lang/String;)V",
+                        &[l.clone(), sp.clone(), key_val.clone()],
+                    );
+                }
             }
         }
         if let Some(ed_mut) = self.m7.editors.get_mut(&ptr) {
@@ -4915,7 +5037,29 @@ impl<'w> Vm<'w> {
             let key = self.arg_text(args, 1);
             match name {
                 "put" if proto.starts_with("(Ljava/lang/String;") => {
-                    let val = self.m7_json_from_java(args.get(2).unwrap_or(&Value::Null));
+                    let rest = proto.trim_start_matches("(Ljava/lang/String;");
+                    let arg = args.get(2).unwrap_or(&Value::Null);
+                    let val = if rest.starts_with('Z') {
+                        J::Bool(matches!(arg, Value::Int(i) if *i != 0))
+                    } else if rest.starts_with('I') || rest.starts_with('J') {
+                        J::int(match arg {
+                            Value::Int(i) => *i as i64,
+                            Value::Long(l) => *l,
+                            Value::Float(f) => *f as i64,
+                            Value::Double(d) => *d as i64,
+                            _ => 0,
+                        })
+                    } else if rest.starts_with('F') || rest.starts_with('D') {
+                        J::float(match arg {
+                            Value::Int(i) => *i as f64,
+                            Value::Long(l) => *l as f64,
+                            Value::Float(f) => *f as f64,
+                            Value::Double(d) => *d,
+                            _ => 0.0,
+                        })
+                    } else {
+                        self.m7_json_from_java(arg)
+                    };
                     if let Some(J::Object(entries)) = self.m7.json.get_mut(&ptr) {
                         if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == key) {
                             slot.1 = val;
@@ -4924,6 +5068,38 @@ impl<'w> Vm<'w> {
                         }
                     }
                     return Ok(Some(Some(receiver.clone())));
+                }
+                "keys" if proto == "()Ljava/util/Iterator;" => {
+                    let keys: Vec<String> = self
+                        .m7
+                        .json
+                        .get(&ptr)
+                        .and_then(|j| match j {
+                            J::Object(entries) => {
+                                Some(entries.iter().map(|(k, _)| k.clone()).collect())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let list = self.new_service_instance("Ljava/util/ArrayList;", "()V", &[])?;
+                    for k in keys {
+                        let ks = self.make_string(k);
+                        self.call_method(
+                            "Ljava/util/ArrayList;",
+                            "add",
+                            "(Ljava/lang/Object;)Z",
+                            &[list.clone(), ks],
+                        )?;
+                    }
+                    let it = self
+                        .call_method(
+                            "Ljava/util/ArrayList;",
+                            "iterator",
+                            "()Ljava/util/Iterator;",
+                            &[list],
+                        )?
+                        .unwrap_or(Value::Null);
+                    return Ok(Some(Some(it)));
                 }
                 "get" | "opt" if proto == "(Ljava/lang/String;)Ljava/lang/Object;" => {
                     let found = self.m7.json.get(&ptr).and_then(|j| j.get(&key).cloned());
@@ -5289,10 +5465,6 @@ impl<'w> Vm<'w> {
                         .as_ref()
                         .map(|c| c.should_show_request_permission_rationale(&pkg, &norm))
                         .unwrap_or(false);
-                    let _ = writeln!(
-                        self.out,
-                        "I/Permissions: rationale {norm} -> {show}"
-                    );
                     return Ok(Some(Some(Value::Int(show as i32))));
                 }
                 _ => {}
@@ -6997,7 +7169,7 @@ fn boxed_f32(v: Option<&Value>) -> f32 {
         Some(Value::Object(o)) => match o.borrow().fields.get("value") {
             Some(Value::Float(f)) => *f,
             Some(Value::Double(d)) => *d as f32,
-            Some(Value::Int(i)) => *i as f32,
+            Some(Value::Int(bits)) => f32::from_bits(*bits as u32),
             Some(Value::Long(l)) => *l as f32,
             _ => 0.0,
         },
@@ -7322,7 +7494,7 @@ fn m7_arg_f32(args: &[Value], idx: usize) -> f32 {
     match args.get(idx) {
         Some(Value::Float(f)) => *f,
         Some(Value::Double(d)) => *d as f32,
-        Some(Value::Int(i)) => *i as f32,
+        Some(Value::Int(bits)) => f32::from_bits(*bits as u32),
         _ => 0.0,
     }
 }
