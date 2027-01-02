@@ -45,3 +45,8 @@ pub mod image_codec;
 pub mod ime_input;
 pub mod services_host;
 pub mod webview_host;
+
+pub mod view_root;
+pub mod activity_stack;
+pub mod binder_full;
+pub mod services_lifecycle;
