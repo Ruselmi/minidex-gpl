@@ -87,6 +87,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build m8/native/build -j
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (Test-Path "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static\lib\fmt.lib") {
+            Copy-Item "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static\lib\fmt.lib" "m8\native\build\fmt.lib" -Force
+          } elseif (Test-Path "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static\debug\lib\fmtd.lib") {
+            Copy-Item "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static\debug\lib\fmtd.lib" "m8\native\build\fmt.lib" -Force
+          }
       - name: Build and check minidex-m8 with dynarmic-ffi (Windows)
         shell: pwsh
         env:
