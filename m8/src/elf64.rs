@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Minimal ELF64 AArch64 shared-object loader with dynamic relocations and HLE import binding.
 
-use crate::memory::{GuestMemory, PROT_EXEC, PROT_READ, PROT_WRITE};
+use crate::memory::{GuestMemory, PAGE_SIZE, PROT_EXEC, PROT_READ, PROT_WRITE};
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 
@@ -12,6 +12,7 @@ pub const EM_AARCH64: u16 = 183;
 
 pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;
+pub const PT_TLS: u32 = 7;
 pub const PF_X: u32 = 1;
 pub const PF_W: u32 = 2;
 pub const PF_R: u32 = 4;
@@ -35,8 +36,77 @@ pub const R_AARCH64_ABS64: u32 = 257;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
 pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
 pub const R_AARCH64_RELATIVE: u32 = 1027;
+pub const R_AARCH64_TLS_DTPMOD64: u32 = 1028;
+pub const R_AARCH64_TLS_DTPREL64: u32 = 1029;
+pub const R_AARCH64_TLS_TPREL64: u32 = 1030;
+pub const R_AARCH64_TLSDESC: u32 = 1031;
 
 pub const SHN_UNDEF: u16 = 0;
+const STT_TLS: u8 = 6;
+
+/// Size of the thread control block preceding the first static TLS block.
+/// The thread pointer (`TPIDR_EL0`) points at the start of the TCB, so static
+/// TLS blocks live at positive offsets from TP (AArch64 TLS variant I).
+pub const TLS_TCB_SIZE: u64 = 16;
+
+/// Placement and initial image of a module's `PT_TLS` segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Elf64TlsSegment {
+    /// Dynamic linker module id (the first module loaded is id 1).
+    pub module_id: u64,
+    /// Offset from the thread pointer to the start of this module's TLS block.
+    pub tp_offset: i64,
+    /// Total size of the TLS block (`.tdata` + `.tbss`).
+    pub memsz: u64,
+    /// Alignment of the TLS block (always a power of two >= 1).
+    pub align: u64,
+    /// Initialized bytes from the `PT_TLS` segment; the remainder is zeroed.
+    pub init_image: Vec<u8>,
+}
+
+/// Allocates static TLS slots (module ids and TP-relative offsets) for
+/// modules loaded into a shared address space.
+#[derive(Debug, Clone)]
+pub struct TlsAllocator {
+    next_module_id: u64,
+    next_offset: u64,
+}
+
+impl Default for TlsAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TlsAllocator {
+    pub fn new() -> Self {
+        Self {
+            next_module_id: 1,
+            next_offset: TLS_TCB_SIZE,
+        }
+    }
+
+    /// Reserve a static TLS block of `memsz` bytes aligned to `align`.
+    /// Returns `(module_id, tp_offset)`.
+    pub fn allocate(&mut self, memsz: u64, align: u64) -> (u64, i64) {
+        let align = align.max(1).next_power_of_two();
+        let offset = (self.next_offset + align - 1) & !(align - 1);
+        let module_id = self.next_module_id;
+        self.next_module_id += 1;
+        self.next_offset = offset.saturating_add(memsz);
+        (module_id, offset as i64)
+    }
+
+    /// Module id that the next [`allocate`](Self::allocate) call will return.
+    pub fn next_module_id(&self) -> u64 {
+        self.next_module_id
+    }
+
+    /// Offset from the thread pointer that the next allocation starts after.
+    pub fn next_tp_offset(&self) -> u64 {
+        self.next_offset
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Elf64Image {
@@ -47,6 +117,7 @@ pub struct Elf64Image {
     pub imports: HashMap<u64, String>,
     pub reloc_count: usize,
     pub init_fns: Vec<u64>,
+    pub tls: Option<Elf64TlsSegment>,
 }
 
 fn read_u16(b: &[u8], off: usize) -> Result<u16> {
@@ -82,6 +153,29 @@ impl Elf64Image {
         base_va: u64,
         global_exports: &HashMap<String, u64>,
     ) -> Result<Self> {
+        let mut tls_alloc = TlsAllocator::new();
+        Self::load_with_exports_and_tls(bytes, mem, base_va, global_exports, &mut tls_alloc)
+    }
+
+    /// Load an ELF64 shared object with a private TLS allocator.
+    pub fn load_with_tls(
+        bytes: &[u8],
+        mem: &mut GuestMemory,
+        base_va: u64,
+        tls_alloc: &mut TlsAllocator,
+    ) -> Result<Self> {
+        Self::load_with_exports_and_tls(bytes, mem, base_va, &HashMap::new(), tls_alloc)
+    }
+
+    /// Load an ELF64 little-endian AArch64 shared object, allocating its `PT_TLS`
+    /// block from `tls_alloc` and applying `R_AARCH64_TLS_*` dynamic relocations.
+    pub fn load_with_exports_and_tls(
+        bytes: &[u8],
+        mem: &mut GuestMemory,
+        base_va: u64,
+        global_exports: &HashMap<String, u64>,
+        tls_alloc: &mut TlsAllocator,
+    ) -> Result<Self> {
         if bytes.len() < 64 {
             bail!("ELF too small: {} bytes", bytes.len());
         }
@@ -110,6 +204,7 @@ impl Elf64Image {
 
         let mut dyn_va: Option<u64> = None;
         let mut dyn_sz: usize = 0;
+        let mut tls_phdr: Option<(usize, usize, u64, u64)> = None;
 
         // 1. Map all PT_LOAD segments.
         for i in 0..e_phnum {
@@ -120,8 +215,12 @@ impl Elf64Image {
             let p_vaddr = read_u64(bytes, ph + 16)?;
             let p_filesz = read_u64(bytes, ph + 32)? as usize;
             let p_memsz = read_u64(bytes, ph + 40)?;
+            let p_align = read_u64(bytes, ph + 48)?;
 
             match p_type {
+                PT_TLS => {
+                    tls_phdr = Some((p_offset, p_filesz, p_memsz, p_align));
+                }
                 PT_LOAD => {
                     let seg_va = base_va.wrapping_add(p_vaddr);
                     let mut prot = 0u32;
@@ -199,6 +298,32 @@ impl Elf64Image {
             }
         }
 
+        // Allocate the static TLS slot for this module from PT_TLS.
+        let tls = if let Some((p_offset, p_filesz, p_memsz, p_align)) = tls_phdr {
+            if p_filesz as u64 > p_memsz {
+                bail!("PT_TLS p_filesz ({p_filesz}) exceeds p_memsz ({p_memsz})");
+            }
+            let init_image = if p_filesz > 0 {
+                bytes
+                    .get(p_offset..p_offset + p_filesz)
+                    .ok_or_else(|| anyhow::anyhow!("PT_TLS out of bounds"))?
+                    .to_vec()
+            } else {
+                Vec::new()
+            };
+            let align = p_align.max(1).next_power_of_two();
+            let (module_id, tp_offset) = tls_alloc.allocate(p_memsz, align);
+            Some(Elf64TlsSegment {
+                module_id,
+                tp_offset,
+                memsz: p_memsz,
+                align,
+                init_image,
+            })
+        } else {
+            None
+        };
+
         // Fallback: if STRTAB/SYMTAB in minimal ELF already include base_va offset, keep safe.
         let mut needed = Vec::new();
         if let Some(st) = strtab_va {
@@ -223,31 +348,37 @@ impl Elf64Image {
             let (Some(symtab), Some(strtab)) = (symtab_va, strtab_va) else {
                 bail!("ELF relocation references symbol {sym_idx} but lacks .dynsym/.dynstr");
             };
-            let entry = symtab + (sym_idx * syment) as u64;
-            let st_name = mem.read_u32(entry)?;
-            let st_shndx = {
-                let mut b = [0u8; 2];
-                mem.read_bytes(entry + 6, &mut b)?;
-                u16::from_le_bytes(b)
-            };
-            let st_value = mem.read_u64(entry + 8)?;
-            let name = mem.read_cstr(strtab + st_name as u64, strsz.max(256))?;
+            let sym = read_dynsym(mem, symtab, strtab, syment, strsz, sym_idx)?;
 
-            if st_shndx == SHN_UNDEF || st_value == 0 {
-                if let Some(&ext_va) = global_exports.get(&name) {
+            if sym.shndx == SHN_UNDEF || sym.value == 0 {
+                if let Some(&ext_va) = global_exports.get(&sym.name) {
                     return Ok(ext_va);
                 }
-                let slot = mem.allocate_hle_slot(&name)?;
-                imports.insert(slot, name);
+                let slot = mem.allocate_hle_slot(&sym.name)?;
+                imports.insert(slot, sym.name);
                 Ok(slot)
             } else {
-                let addr = base_va.wrapping_add(st_value);
-                if !name.is_empty() {
-                    exports.insert(name, addr);
+                let addr = base_va.wrapping_add(sym.value);
+                // STT_TLS st_value is an offset into the TLS block, not a VA.
+                if !sym.name.is_empty() && sym.sym_type != STT_TLS {
+                    exports.insert(sym.name, addr);
                 }
                 Ok(addr)
             }
         };
+
+        // TLS symbols carry an offset within the module's TLS block, not a VA.
+        let tls_sym_offset = |sym_idx: usize, mem: &GuestMemory| -> Result<(String, u64)> {
+            let (Some(symtab), Some(strtab)) = (symtab_va, strtab_va) else {
+                bail!("TLS relocation references symbol {sym_idx} but lacks .dynsym/.dynstr");
+            };
+            let sym = read_dynsym(mem, symtab, strtab, syment, strsz, sym_idx)?;
+            if sym.shndx == SHN_UNDEF {
+                bail!("TLS relocation references undefined symbol '{}'", sym.name);
+            }
+            Ok((sym.name, sym.value))
+        };
+        let mut tlsdesc_resolver: Option<u64> = None;
 
         // 3. Apply RELA and JMPREL relocations.
         let mut reloc_tables = Vec::new();
@@ -281,6 +412,48 @@ impl Elf64Image {
                         mem.write_u64(target_va, val)?;
                         reloc_count += 1;
                     }
+                    R_AARCH64_TLS_DTPMOD64 => {
+                        let seg = tls.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("{r_type} relocation requires a PT_TLS segment")
+                        })?;
+                        mem.write_u64(target_va, seg.module_id)?;
+                        reloc_count += 1;
+                    }
+                    R_AARCH64_TLS_DTPREL64 => {
+                        if tls.is_none() {
+                            bail!("{r_type} relocation requires a PT_TLS segment");
+                        }
+                        let (_name, sym_off) = tls_sym_offset(r_sym, mem)?;
+                        let val = (sym_off as i64).wrapping_add(r_addend) as u64;
+                        mem.write_u64(target_va, val)?;
+                        reloc_count += 1;
+                    }
+                    R_AARCH64_TLS_TPREL64 => {
+                        let seg = tls.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("{r_type} relocation requires a PT_TLS segment")
+                        })?;
+                        let (_name, sym_off) = tls_sym_offset(r_sym, mem)?;
+                        let val = seg
+                            .tp_offset
+                            .wrapping_add(sym_off as i64)
+                            .wrapping_add(r_addend) as u64;
+                        mem.write_u64(target_va, val)?;
+                        reloc_count += 1;
+                    }
+                    R_AARCH64_TLSDESC => {
+                        let seg = tls.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("{r_type} relocation requires a PT_TLS segment")
+                        })?;
+                        let (_name, sym_off) = tls_sym_offset(r_sym, mem)?;
+                        let resolver_va = write_tlsdesc_resolver(mem, &mut tlsdesc_resolver)?;
+                        let arg = seg
+                            .tp_offset
+                            .wrapping_add(sym_off as i64)
+                            .wrapping_add(r_addend) as u64;
+                        mem.write_u64(target_va, resolver_va)?;
+                        mem.write_u64(target_va + 8, arg)?;
+                        reloc_count += 1;
+                    }
                     _ => {}
                 }
             }
@@ -294,13 +467,17 @@ impl Elf64Image {
                 for idx in 1..nsyms {
                     let entry = symtab + (idx * syment) as u64;
                     let Ok(st_name) = mem.read_u32(entry) else { break };
+                    let mut info = [0u8; 1];
+                    if mem.read_bytes(entry + 4, &mut info).is_err() {
+                        break;
+                    }
                     let mut sh = [0u8; 2];
                     if mem.read_bytes(entry + 6, &mut sh).is_err() {
                         break;
                     }
                     let st_shndx = u16::from_le_bytes(sh);
                     let Ok(st_value) = mem.read_u64(entry + 8) else { break };
-                    if st_shndx != SHN_UNDEF && st_value != 0 {
+                    if st_shndx != SHN_UNDEF && st_value != 0 && (info[0] & 0xF) != STT_TLS {
                         if let Ok(name) = mem.read_cstr(strtab + st_name as u64, strsz.max(256)) {
                             if !name.is_empty() {
                                 exports.insert(name, base_va.wrapping_add(st_value));
@@ -337,8 +514,58 @@ impl Elf64Image {
             imports,
             reloc_count,
             init_fns,
+            tls,
         })
     }
+}
+
+struct DynSym {
+    name: String,
+    shndx: u16,
+    value: u64,
+    sym_type: u8,
+}
+
+fn read_dynsym(
+    mem: &GuestMemory,
+    symtab: u64,
+    strtab: u64,
+    syment: usize,
+    strsz: usize,
+    sym_idx: usize,
+) -> Result<DynSym> {
+    let entry = symtab + (sym_idx * syment) as u64;
+    let st_name = mem.read_u32(entry)?;
+    let mut info = [0u8; 1];
+    mem.read_bytes(entry + 4, &mut info)?;
+    let mut sh = [0u8; 2];
+    mem.read_bytes(entry + 6, &mut sh)?;
+    let st_value = mem.read_u64(entry + 8)?;
+    let name = mem.read_cstr(strtab + st_name as u64, strsz.max(256))?;
+    Ok(DynSym {
+        name,
+        shndx: u16::from_le_bytes(sh),
+        value: st_value,
+        sym_type: info[0] & 0xF,
+    })
+}
+
+/// Emit the AArch64 TLSDESC resolver stub:
+/// `mrs x1, tpidr_el0; ldr x0, [x0, #8]; add x0, x0, x1; ret`.
+/// The descriptor's second word holds the static TP-relative offset.
+fn write_tlsdesc_resolver(mem: &mut GuestMemory, cached: &mut Option<u64>) -> Result<u64> {
+    if let Some(va) = *cached {
+        return Ok(va);
+    }
+    let va = mem.mmap(0, PAGE_SIZE, PROT_READ | PROT_EXEC)?;
+    let insns = [0xD53B_D041u32, 0xF940_0400, 0x8B01_0000, 0xD65F_03C0];
+    let mut code = Vec::with_capacity(insns.len() * 4);
+    for insn in insns {
+        code.extend_from_slice(&insn.to_le_bytes());
+    }
+    mem.write_bytes(va, &code)?;
+    *cached = Some(va);
+    Ok(va)
 }
 
 fn read_i64_from_mem(mem: &GuestMemory, va: u64) -> Result<i64> {
