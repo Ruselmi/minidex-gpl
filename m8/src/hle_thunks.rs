@@ -6,6 +6,7 @@
 use crate::angle_gles::AngleGles;
 use crate::arm64_jit::Arm64CpuState;
 use crate::gpu_hw::HardwareGpu;
+use crate::jni_bridge::JniGuestState;
 use crate::memory::GuestMemory;
 use std::collections::HashMap;
 
@@ -20,6 +21,7 @@ pub struct HleRegistry {
     pub call_count: u64,
     pub vk_instances: u64,
     pub assets: HashMap<String, Vec<u8>>,
+    pub jni: JniGuestState,
     open_assets: HashMap<u64, OpenAsset>,
     next_asset_handle: u64,
 }
@@ -31,6 +33,7 @@ impl HleRegistry {
             call_count: 0,
             vk_instances: 0,
             assets: HashMap::new(),
+            jni: JniGuestState::new(),
             open_assets: HashMap::new(),
             next_asset_handle: 1,
         }
@@ -62,6 +65,12 @@ impl HleRegistry {
         angle: Option<&mut AngleGles>,
     ) {
         self.call_count += 1;
+        if symbol.starts_with("jni::") {
+            if let Some(res) = self.jni.dispatch(symbol, cpu, mem) {
+                cpu.x[0] = res;
+                return;
+            }
+        }
         let ret: u64 = match symbol {
             // liblog.so
             "__android_log_write" | "__android_log_print" => {

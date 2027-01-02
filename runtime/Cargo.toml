@@ -4,8 +4,13 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
+[features]
+default = []
+m8-native = ["dep:minidex-m8"]
+
 [dependencies]
 zip = { version = "2", default-features = false, features = ["deflate"] }
+minidex-m8 = { path = "../m8", optional = true }
 
 [lib]
 name = "minidex_runtime"

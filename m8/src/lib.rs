@@ -8,6 +8,7 @@ pub mod elf64;
 pub mod frame_pacer;
 pub mod gpu_hw;
 pub mod hle_thunks;
+pub mod jni_bridge;
 pub mod live_window;
 pub mod memory;
 pub mod syscall_bionic;
@@ -15,14 +16,18 @@ pub mod syscall_bionic;
 use crate::angle_gles::AngleGles;
 use crate::apk_native::ApkNativeBundle;
 use crate::arm64_jit::{Arm64Backend, Arm64CpuState, CraneliftArm64Jit, RunStats};
+use crate::elf64::Elf64Image;
 use crate::gpu_hw::{AngleProbe, HardwareGpu};
 use crate::hle_thunks::HleRegistry;
+use crate::jni_bridge::{JAVA_VM_VA, JNI_ENV_VA};
 use crate::memory::{GuestMemory, EXIT_SENTINEL_VA, PROT_READ, PROT_WRITE};
 use crate::syscall_bionic::BionicSyscalls;
 use anyhow::Result;
 
 pub const DEFAULT_STACK_BASE: u64 = 0x0000_0000_7000_0000;
 pub const DEFAULT_STACK_SIZE: u64 = 0x0010_0000; // 1 MiB
+const NEXT_SO_BASE_START: u64 = 0x1000_0000;
+const SO_BASE_STRIDE: u64 = 0x0100_0000; // 16 MiB per shared library
 
 pub struct M8Runtime {
     pub cpu: Arm64CpuState,
@@ -33,6 +38,8 @@ pub struct M8Runtime {
     pub gpu: Option<HardwareGpu>,
     pub angle_gles: Option<AngleGles>,
     pub angle: AngleProbe,
+    pub loaded_libs: Vec<(String, Elf64Image)>,
+    next_so_base: u64,
 }
 
 impl M8Runtime {
@@ -60,6 +67,8 @@ impl M8Runtime {
             gpu,
             angle_gles: None,
             angle,
+            loaded_libs: Vec::new(),
+            next_so_base: NEXT_SO_BASE_START,
         })
     }
 
@@ -71,6 +80,73 @@ impl M8Runtime {
 
     pub fn load_apk_bundle(&mut self, bundle: &ApkNativeBundle) {
         self.hle.load_assets(&bundle.assets);
+    }
+
+    pub fn install_jni(&mut self) -> Result<()> {
+        self.hle.jni.install(&mut self.mem)
+    }
+
+    /// Load an AArch64 ELF64 `.so` into sequential 16 MiB slots and invoke
+    /// `JNI_OnLoad(JAVA_VM_VA, NULL)` automatically when exported.
+    pub fn load_arm64_so(&mut self, name: &str, bytes: &[u8]) -> Result<Elf64Image> {
+        self.install_jni()?;
+        if let Some((_, existing)) = self.loaded_libs.iter().find(|(n, _)| n == name) {
+            return Ok(existing.clone());
+        }
+        let base_va = self.next_so_base;
+        self.next_so_base = self.next_so_base.saturating_add(SO_BASE_STRIDE);
+        let img = Elf64Image::load(bytes, &mut self.mem, base_va)?;
+
+        if let Some(&onload_va) = img.exports.get("JNI_OnLoad") {
+            self.hle.jni.onload_calls += 1;
+            self.cpu.x[0] = JAVA_VM_VA;
+            self.cpu.x[1] = 0;
+            self.call(onload_va, 100_000)?;
+        }
+
+        self.loaded_libs.push((name.to_string(), img.clone()));
+        Ok(img)
+    }
+
+    pub fn lookup_jni_native(
+        &self,
+        class_desc: &str,
+        method: &str,
+        proto: &str,
+        candidates: &[String],
+    ) -> Option<u64> {
+        if let Some(va) = self.hle.jni.lookup_registered(class_desc, method, proto) {
+            return Some(va);
+        }
+        for (_, img) in &self.loaded_libs {
+            for cand in candidates {
+                if let Some(&va) = img.exports.get(cand) {
+                    return Some(va);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn call_jni_native(
+        &mut self,
+        fn_va: u64,
+        thiz_handle: u64,
+        int_args: &[u64],
+        float_args: &[f32],
+    ) -> Result<u64> {
+        self.install_jni()?;
+        self.hle.jni.native_calls += 1;
+        self.cpu.x[0] = JNI_ENV_VA;
+        self.cpu.x[1] = thiz_handle;
+        for (i, &val) in int_args.iter().take(6).enumerate() {
+            self.cpu.x[2 + i] = val;
+        }
+        for (i, &f) in float_args.iter().take(8).enumerate() {
+            self.cpu.v[i] = f.to_bits() as u128;
+        }
+        self.call(fn_va, 100_000)?;
+        Ok(self.cpu.x[0])
     }
 
     pub fn call(&mut self, entry_va: u64, max_blocks: u64) -> Result<RunStats> {

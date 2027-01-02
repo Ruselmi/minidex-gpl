@@ -602,3 +602,192 @@ fn angle_gles3_165fps_offscreen_benchmark() {
     assert_eq!(a.draw_calls, 60);
     eprintln!("[BENCH] 60 frames ANGLE+Cranelift JIT in {:.1}ms ({:.1} FPS)", dt * 1000.0, fps);
 }
+
+fn build_jni_calc_elf64() -> Vec<u8> {
+    // Minimal ELF64 AArch64 shared object exporting `JNI_OnLoad`
+    // Layout inside 0x1000 segment (loaded at base_va = 0x1000_0000):
+    // 0x0000: ELF64 header (64B)
+    // 0x0040: PT_LOAD (56B)
+    // 0x0078: PT_DYNAMIC (56B)
+    // 0x0200: JNI_OnLoad(vm, reserved)
+    // 0x0300: native_add(env, cls, a, b) -> a + b
+    // 0x0340: native_greet(env, cls) -> NewStringUTF(env, "hello-from-arm64-jni")
+    // 0x0400: .dynstr
+    // 0x0500: .dynsym (null + JNI_OnLoad)
+    // 0x0700: .dynamic
+    // 0x0800: JNINativeMethod[2] (2 * 24 = 48B)
+    // 0x0900: strings
+    let mut buf = vec![0u8; 0x1000];
+    let base_va = 0x1000_0000u64;
+
+    buf[0..4].copy_from_slice(&ELF_MAGIC);
+    buf[4] = ELFCLASS64;
+    buf[5] = ELFDATA2LSB;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    buf[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&0x0200u64.to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    let write_ph = |b: &mut [u8], off: usize, p_type: u32, p_flags: u32, p_off: u64, p_va: u64, p_sz: u64| {
+        b[off..off + 4].copy_from_slice(&p_type.to_le_bytes());
+        b[off + 4..off + 8].copy_from_slice(&p_flags.to_le_bytes());
+        b[off + 8..off + 16].copy_from_slice(&p_off.to_le_bytes());
+        b[off + 16..off + 24].copy_from_slice(&p_va.to_le_bytes());
+        b[off + 24..off + 32].copy_from_slice(&p_va.to_le_bytes());
+        b[off + 32..off + 40].copy_from_slice(&p_sz.to_le_bytes());
+        b[off + 40..off + 48].copy_from_slice(&p_sz.to_le_bytes());
+        b[off + 48..off + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    };
+    write_ph(&mut buf, 0x40, PT_LOAD, PF_R | PF_W | PF_X, 0, 0, 0x1000);
+    write_ph(&mut buf, 0x78, PT_DYNAMIC, PF_R | PF_W, 0x0700, 0x0700, 0x0100);
+
+    // .dynstr at 0x0400 -> "\0JNI_OnLoad\0"
+    let dynstr = b"\0JNI_OnLoad\0";
+    buf[0x0400..0x0400 + dynstr.len()].copy_from_slice(dynstr);
+
+    // .dynsym at 0x0500 (note: strtab at 0x0400, so put dynsym at 0x0380 so strtab > symtab!)
+    let mut dynsym = Vec::new();
+    // sym 0: null
+    dynsym.extend_from_slice(&[0u8; 24]);
+    // sym 1: JNI_OnLoad @ 0x0200
+    push_u32(&mut dynsym, 1); // st_name
+    dynsym.push(0x12); // STB_GLOBAL | STT_FUNC
+    dynsym.push(0);
+    push_u16(&mut dynsym, 1); // defined section index
+    push_u64(&mut dynsym, 0x0200); // st_value
+    push_u64(&mut dynsym, 64); // st_size
+    buf[0x0380..0x0380 + dynsym.len()].copy_from_slice(&dynsym);
+
+    // .dynamic at 0x0700
+    let mut dyn_tbl = Vec::new();
+    for (tag, val) in [
+        (DT_STRTAB, 0x0400u64),
+        (DT_STRSZ, dynstr.len() as u64),
+        (DT_SYMTAB, 0x0380u64),
+        (DT_SYMENT, 24u64),
+        (DT_NULL, 0u64),
+    ] {
+        push_u64(&mut dyn_tbl, tag as u64);
+        push_u64(&mut dyn_tbl, val);
+    }
+    buf[0x0700..0x0700 + dyn_tbl.len()].copy_from_slice(&dyn_tbl);
+
+    // Strings at 0x0900
+    let s_cls = 0x0900u64;
+    let s_add = 0x0920u64;
+    let s_add_sig = 0x0930u64;
+    let s_greet = 0x0940u64;
+    let s_greet_sig = 0x0950u64;
+    let s_hello = 0x0980u64;
+    buf[0x0900..0x0900 + 17].copy_from_slice(b"com/example/Calc\0");
+    buf[0x0920..0x0920 + 4].copy_from_slice(b"add\0");
+    buf[0x0930..0x0930 + 6].copy_from_slice(b"(II)I\0");
+    buf[0x0940..0x0940 + 6].copy_from_slice(b"greet\0");
+    buf[0x0950..0x0950 + 21].copy_from_slice(b"()Ljava/lang/String;\0");
+    buf[0x0980..0x0980 + 21].copy_from_slice(b"hello-from-arm64-jni\0");
+
+    // JNINativeMethod[2] at 0x0800
+    let mut methods = Vec::new();
+    push_u64(&mut methods, base_va + s_add);
+    push_u64(&mut methods, base_va + s_add_sig);
+    push_u64(&mut methods, base_va + 0x0300);
+    push_u64(&mut methods, base_va + s_greet);
+    push_u64(&mut methods, base_va + s_greet_sig);
+    push_u64(&mut methods, base_va + 0x0340);
+    buf[0x0800..0x0800 + methods.len()].copy_from_slice(&methods);
+
+    let push_addr = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+    };
+
+    // JNI_OnLoad(X0=vm, X1=reserved)
+    let mut c = vec![stp_pre(29, 30, -2)];
+    c.push(0xD100_43FF); // SUB SP, SP, #16 (slot for env out ptr)
+    c.push(orr_mov(19, 0)); // X19 = vm
+    // (*vm)->GetEnv(vm, &env, 0x10006)  (index 6 -> offset 48)
+    c.push(ldr_u64(9, 19, 0)); // vtbl
+    c.push(ldr_u64(9, 9, 6 * 8)); // GetEnv
+    c.push(0x9100_03E1); // ADD X1, SP, #0
+    c.push(movz64(2, 0x0006, 0));
+    c.push(movk64(2, 0x0001, 1));
+    c.push(blr(9));
+    // X20 = env = *(SP)
+    c.push(ldr_u64(20, 31, 0));
+    // X21 = (*env)->FindClass(env, "com/example/Calc") (index 6)
+    c.push(orr_mov(0, 20));
+    push_addr(&mut c, 1, base_va + s_cls);
+    c.push(ldr_u64(9, 20, 0));
+    c.push(ldr_u64(9, 9, 6 * 8));
+    c.push(blr(9));
+    c.push(orr_mov(21, 0));
+    // (*env)->RegisterNatives(env, cls, methods, 2) (index 215)
+    c.push(orr_mov(0, 20));
+    c.push(orr_mov(1, 21));
+    push_addr(&mut c, 2, base_va + 0x0800);
+    c.push(movz64(3, 2, 0));
+    c.push(ldr_u64(9, 20, 0));
+    c.push(ldr_u64(9, 9, 215 * 8));
+    c.push(blr(9));
+    // return JNI_VERSION_1_6 (0x10006)
+    c.push(movz64(0, 0x0006, 0));
+    c.push(movk64(0, 0x0001, 1));
+    c.push(0x9100_43FF); // ADD SP, SP, #16
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+    for (i, w) in c.iter().enumerate() {
+        buf[0x0200 + i * 4..0x0200 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    // native_add(X0=env, X1=cls, X2=a, X3=b) -> X0 = a + b
+    let add_code = [add_reg(0, 2, 3), 0xD65F_03C0u32];
+    for (i, w) in add_code.iter().enumerate() {
+        buf[0x0300 + i * 4..0x0300 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    // native_greet(X0=env, X1=cls) -> (*env)->NewStringUTF(env, "hello-from-arm64-jni") (index 167)
+    let mut g = vec![stp_pre(29, 30, -2)];
+    g.push(orr_mov(19, 0));
+    push_addr(&mut g, 1, base_va + s_hello);
+    g.push(ldr_u64(9, 19, 0));
+    g.push(ldr_u64(9, 9, 167 * 8));
+    g.push(blr(9));
+    g.push(ldp_post(29, 30, 2));
+    g.push(0xD65F_03C0);
+    for (i, w) in g.iter().enumerate() {
+        buf[0x0340 + i * 4..0x0340 + (i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    buf
+}
+
+#[test]
+fn jni_guest_bridge_onload_register_natives_and_strings() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let elf = build_jni_calc_elf64();
+    let img = rt.load_arm64_so("libcalc.so", &elf).unwrap();
+    assert!(img.exports.contains_key("JNI_OnLoad"));
+    assert_eq!(rt.hle.jni.onload_calls, 1);
+    assert_eq!(rt.cpu.x[0], 0x0001_0006);
+
+    let add_va = rt
+        .lookup_jni_native("Lcom/example/Calc;", "add", "(II)I", &[])
+        .expect("add should be registered by JNI_OnLoad");
+    let greet_va = rt
+        .lookup_jni_native("Lcom/example/Calc;", "greet", "()Ljava/lang/String;", &[])
+        .expect("greet should be registered by JNI_OnLoad");
+
+    let sum = rt.call_jni_native(add_va, 0, &[19, 23], &[]).unwrap();
+    assert_eq!(sum, 42);
+
+    let h_str = rt.call_jni_native(greet_va, 0, &[], &[]).unwrap();
+    assert_eq!(
+        rt.hle.jni.get_object(h_str),
+        Some(&minidex_m8::jni_bridge::JniObject::String("hello-from-arm64-jni".to_string()))
+    );
+}
