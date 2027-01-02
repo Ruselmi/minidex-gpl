@@ -84,6 +84,7 @@ private:
 struct M8DynarmicHandle {
     M8Callbacks callbacks;
     Dynarmic::ExclusiveMonitor monitor;
+    std::uint64_t tpidr_el0 = 0;
     std::unique_ptr<Dynarmic::A64::Jit> jit;
 
     explicit M8DynarmicHandle(const M8MemoryCallbacks& cb)
@@ -91,6 +92,7 @@ struct M8DynarmicHandle {
         Dynarmic::A64::UserConfig cfg;
         cfg.callbacks = &callbacks;
         cfg.global_monitor = &monitor;
+        cfg.tpidr_el0 = &tpidr_el0;
         jit = std::make_unique<Dynarmic::A64::Jit>(cfg);
         callbacks.SetJit(jit.get());
     }
@@ -111,11 +113,21 @@ extern "C" uint64_t m8_dynarmic_run(
     uint64_t /*max_cycles*/) {
     if (!handle || !cpu) return 0;
     for (size_t i = 0; i < 31; ++i) handle->jit->SetRegister(i, cpu->x[i]);
+    for (size_t i = 0; i < 8; ++i) {
+        handle->jit->SetVector(i, {cpu->v[i * 2], cpu->v[i * 2 + 1]});
+    }
+    handle->tpidr_el0 = cpu->tpidr_el0;
     handle->jit->SetSP(cpu->sp);
     handle->jit->SetPC(cpu->pc);
     handle->jit->SetPstate(cpu->nzcv);
     handle->jit->Run();
     for (size_t i = 0; i < 31; ++i) cpu->x[i] = handle->jit->GetRegister(i);
+    for (size_t i = 0; i < 8; ++i) {
+        auto vec = handle->jit->GetVector(i);
+        cpu->v[i * 2] = vec[0];
+        cpu->v[i * 2 + 1] = vec[1];
+    }
+    cpu->tpidr_el0 = handle->tpidr_el0;
     cpu->sp = handle->jit->GetSP();
     cpu->pc = handle->jit->GetPC();
     cpu->nzcv = handle->jit->GetPstate();

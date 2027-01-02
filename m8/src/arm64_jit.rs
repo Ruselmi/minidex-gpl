@@ -10,7 +10,7 @@ use crate::hle_thunks::HleRegistry;
 use crate::memory::{GuestMemory, EXIT_SENTINEL_VA};
 use crate::syscall_bionic::BionicSyscalls;
 use anyhow::{bail, Result};
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -59,6 +59,7 @@ const OFF_SP: i32 = 31 * 8;
 const OFF_PC: i32 = OFF_SP + 8;
 const OFF_NZCV: i32 = OFF_PC + 8;
 const OFF_HALTED: i32 = OFF_NZCV + 4;
+const OFF_TPIDR_EL0: i32 = std::mem::offset_of!(Arm64CpuState, tpidr_el0) as i32;
 const OFF_V: i32 = std::mem::offset_of!(Arm64CpuState, v) as i32;
 
 pub fn active_backend_name() -> &'static str {
@@ -314,6 +315,47 @@ impl CraneliftArm64Jit {
                     break;
                 }
 
+                // TBZ / TBNZ (0x3600_0000 / 0x3700_0000 / 0xB600_0000 / 0xB700_0000)
+                if (insn & 0x7E00_0000) == 0x3600_0000 {
+                    let b5 = (insn >> 31) & 1;
+                    let is_nz = ((insn >> 24) & 1) != 0;
+                    let b40 = (insn >> 19) & 0x1F;
+                    let bit = (b5 << 5) | b40;
+                    let imm14 = sign_extend(((insn >> 5) & 0x3FFF) as i64, 14) << 2;
+                    let rt = (insn & 31) as usize;
+                    let taken_pc = (cur_pc as i64).wrapping_add(imm14) as u64;
+                    let val = load_reg(&mut b, cpu_ptr, rt, b5 != 0);
+                    let shifted = b.ins().ushr_imm(val, bit as i64);
+                    let bit_val = b.ins().band_imm(shifted, 1);
+                    let cc = if is_nz { IntCC::NotEqual } else { IntCC::Equal };
+                    let pred = b.ins().icmp_imm(cc, bit_val, 0);
+                    let t_val = b.ins().iconst(types::I64, taken_pc as i64);
+                    let f_val = b.ins().iconst(types::I64, next_pc as i64);
+                    let chosen = b.ins().select(pred, t_val, f_val);
+                    b.ins().store(MemFlags::trusted(), chosen, cpu_ptr, OFF_PC);
+                    b.ins().return_(&[chosen]);
+                    terminated = true;
+                    break;
+                }
+
+                // MRS Xt, TPIDR_EL0 (0xD53B_D040 | rt)
+                if (insn & 0xFFFF_FFE0) == 0xD53B_D040 {
+                    let rt = (insn & 31) as usize;
+                    let val = b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_TPIDR_EL0);
+                    store_reg(&mut b, cpu_ptr, rt, val, true);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // MSR TPIDR_EL0, Xt (0xD51B_D040 | rt)
+                if (insn & 0xFFFF_FFE0) == 0xD51B_D040 {
+                    let rt = (insn & 31) as usize;
+                    let val = load_reg(&mut b, cpu_ptr, rt, true);
+                    b.ins().store(MemFlags::trusted(), val, cpu_ptr, OFF_TPIDR_EL0);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
                 // CBZ / CBNZ (32/64)
                 if (insn & 0x7E00_0000) == 0x3400_0000 {
                     let is_64 = (insn >> 31) != 0;
@@ -488,9 +530,10 @@ impl CraneliftArm64Jit {
                 }
 
                 // LDR/STR (unsigned offset: byte=0, half=1, word=2, xword=3)
-                if (insn & 0x3B00_0000) == 0x3900_0000 {
+                // opc: 0=STR, 1=LDR(unsigned), 2=LDR(signed->X), 3=LDR(signed->W)
+                if (insn & 0x3F00_0000) == 0x3900_0000 {
                     let size = (insn >> 30) & 3;
-                    let is_load = ((insn >> 22) & 1) != 0;
+                    let opc = (insn >> 22) & 3;
                     let imm12 = ((insn >> 10) & 0xFFF) as i64;
                     let rn = ((insn >> 5) & 31) as usize;
                     let rt = (insn & 31) as usize;
@@ -502,28 +545,126 @@ impl CraneliftArm64Jit {
                     };
                     let off = b.ins().iconst(types::I64, imm12 * scale);
                     let addr = b.ins().iadd(base, off);
-                    if is_load {
-                        let f = match size {
-                            0 => r8_ref,
-                            1 => r16_ref,
-                            2 => r32_ref,
-                            _ => r64_ref,
-                        };
-                        let call = b.ins().call(f, &[mem_ptr, addr]);
-                        let val = b.inst_results(call)[0];
-                        store_reg(&mut b, cpu_ptr, rt, val, size == 3);
-                    } else {
-                        let val = load_reg(&mut b, cpu_ptr, rt, size == 3);
-                        let f = match size {
-                            0 => w8_ref,
-                            1 => w16_ref,
-                            2 => w32_ref,
-                            _ => w64_ref,
-                        };
-                        b.ins().call(f, &[mem_ptr, addr, val]);
-                    }
+                    emit_ldr_str_opc(
+                        &mut b, cpu_ptr, mem_ptr, addr, size, opc, rt,
+                        r8_ref, r16_ref, r32_ref, r64_ref,
+                        w8_ref, w16_ref, w32_ref, w64_ref,
+                    );
                     cur_pc = next_pc;
                     continue;
+                }
+
+                // LDUR/STUR (unscaled 9-bit) and single LDR/STR pre-index / post-index
+                if (insn & 0x3F20_0000) == 0x3800_0000 {
+                    let idx_mode = (insn >> 10) & 3; // 0=unscaled, 1=post, 3=pre
+                    if idx_mode == 0 || idx_mode == 1 || idx_mode == 3 {
+                        let size = (insn >> 30) & 3;
+                        let opc = (insn >> 22) & 3;
+                        let imm9 = sign_extend(((insn >> 12) & 0x1FF) as i64, 9);
+                        let rn = ((insn >> 5) & 31) as usize;
+                        let rt = (insn & 31) as usize;
+                        let base = if rn == 31 {
+                            b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                        } else {
+                            load_reg(&mut b, cpu_ptr, rn, true)
+                        };
+                        let off = b.ins().iconst(types::I64, imm9);
+                        let wb_addr = b.ins().iadd(base, off);
+                        let addr = if idx_mode == 1 { base } else { wb_addr };
+                        emit_ldr_str_opc(
+                            &mut b, cpu_ptr, mem_ptr, addr, size, opc, rt,
+                            r8_ref, r16_ref, r32_ref, r64_ref,
+                            w8_ref, w16_ref, w32_ref, w64_ref,
+                        );
+                        if idx_mode == 1 || idx_mode == 3 {
+                            if rn == 31 {
+                                b.ins().store(MemFlags::trusted(), wb_addr, cpu_ptr, OFF_SP);
+                            } else {
+                                store_reg(&mut b, cpu_ptr, rn, wb_addr, true);
+                            }
+                        }
+                        cur_pc = next_pc;
+                        continue;
+                    }
+                }
+
+                // LDR/STR (register offset)
+                if (insn & 0x3F20_0C00) == 0x3820_0800 {
+                    let size = (insn >> 30) & 3;
+                    let opc = (insn >> 22) & 3;
+                    let rm = ((insn >> 16) & 31) as usize;
+                    let option = (insn >> 13) & 7;
+                    let s_bit = ((insn >> 12) & 1) != 0;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rt = (insn & 31) as usize;
+                    let base = if rn == 31 {
+                        b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                    } else {
+                        load_reg(&mut b, cpu_ptr, rn, true)
+                    };
+                    let raw_m = load_reg(&mut b, cpu_ptr, rm, true);
+                    let ext_m = match option {
+                        2 => b.ins().band_imm(raw_m, 0xFFFF_FFFF), // UXTW
+                        6 => {
+                            let m32 = b.ins().ireduce(types::I32, raw_m);
+                            b.ins().sextend(types::I64, m32) // SXTW
+                        }
+                        _ => raw_m, // LSL / SXTX
+                    };
+                    let idx = if s_bit && size != 0 {
+                        b.ins().ishl_imm(ext_m, size as i64)
+                    } else {
+                        ext_m
+                    };
+                    let addr = b.ins().iadd(base, idx);
+                    emit_ldr_str_opc(
+                        &mut b, cpu_ptr, mem_ptr, addr, size, opc, rt,
+                        r8_ref, r16_ref, r32_ref, r64_ref,
+                        w8_ref, w16_ref, w32_ref, w64_ref,
+                    );
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // LDR/STR SIMD/FP unsigned offset (S=32-bit size=2, D=64-bit size=3)
+                if (insn & 0x3F00_0000) == 0x3D00_0000 {
+                    let size = (insn >> 30) & 3;
+                    let opc = (insn >> 22) & 3;
+                    if (size == 2 || size == 3) && (opc == 0 || opc == 1) {
+                        let imm12 = ((insn >> 10) & 0xFFF) as i64;
+                        let rn = ((insn >> 5) & 31) as usize;
+                        let rt = (insn & 7) as usize;
+                        let scale = 1i64 << size;
+                        let base = if rn == 31 {
+                            b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                        } else {
+                            load_reg(&mut b, cpu_ptr, rn, true)
+                        };
+                        let off = b.ins().iconst(types::I64, imm12 * scale);
+                        let addr = b.ins().iadd(base, off);
+                        let v_off = OFF_V + (rt as i32) * 16;
+                        if opc == 1 {
+                            if size == 2 {
+                                let call = b.ins().call(r32_ref, &[mem_ptr, addr]);
+                                let v64 = b.inst_results(call)[0];
+                                let v32 = b.ins().ireduce(types::I32, v64);
+                                b.ins().store(MemFlags::trusted(), v32, cpu_ptr, v_off);
+                            } else {
+                                let call = b.ins().call(r64_ref, &[mem_ptr, addr]);
+                                let v64 = b.inst_results(call)[0];
+                                b.ins().store(MemFlags::trusted(), v64, cpu_ptr, v_off);
+                            }
+                        } else if size == 2 {
+                            let v32 = b.ins().load(types::I32, MemFlags::trusted(), cpu_ptr, v_off);
+                            let v64 = b.ins().uextend(types::I64, v32);
+                            b.ins().call(w32_ref, &[mem_ptr, addr, v64]);
+                        } else {
+                            let v64 = b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, v_off);
+                            b.ins().call(w64_ref, &[mem_ptr, addr, v64]);
+                        }
+                        cur_pc = next_pc;
+                        continue;
+                    }
                 }
 
                 // LDR literal (32-bit 0x1800_0000, 64-bit 0x5800_0000)
@@ -715,6 +856,101 @@ impl CraneliftArm64Jit {
                     let val32 = b.ins().load(types::I32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
                     let val64 = b.ins().uextend(types::I64, val32);
                     store_reg(&mut b, cpu_ptr, rd, val64, false);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // FP32 FNEG Sd, Sn (0x1E21_4000)
+                if (insn & 0xFFFF_FC00) == 0x1E21_4000 {
+                    let rn = ((insn >> 5) & 7) as usize;
+                    let rd = (insn & 7) as usize;
+                    let a = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
+                    let res = b.ins().fneg(a);
+                    b.ins().store(MemFlags::trusted(), res, cpu_ptr, OFF_V + (rd as i32) * 16);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // FP32 SCVTF Sd, Wn/Xn (0x1E22_0000 / 0x9E22_0000)
+                if (insn & 0x7FFF_FC00) == 0x1E22_0000 {
+                    let is_64 = (insn >> 31) != 0;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rd = (insn & 7) as usize;
+                    let iv = load_reg(&mut b, cpu_ptr, rn, is_64);
+                    let src_int = if is_64 {
+                        iv
+                    } else {
+                        b.ins().ireduce(types::I32, iv)
+                    };
+                    let res = b.ins().fcvt_from_sint(types::F32, src_int);
+                    b.ins().store(MemFlags::trusted(), res, cpu_ptr, OFF_V + (rd as i32) * 16);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // FP32 FCVTZS Wd/Xd, Sn (0x1E38_0000 / 0x9E38_0000)
+                if (insn & 0x7FFF_FC00) == 0x1E38_0000 {
+                    let is_64 = (insn >> 31) != 0;
+                    let rn = ((insn >> 5) & 7) as usize;
+                    let rd = (insn & 31) as usize;
+                    let fv = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
+                    let iv = if is_64 {
+                        b.ins().fcvt_to_sint_sat(types::I64, fv)
+                    } else {
+                        let i32v = b.ins().fcvt_to_sint_sat(types::I32, fv);
+                        b.ins().uextend(types::I64, i32v)
+                    };
+                    store_reg(&mut b, cpu_ptr, rd, iv, is_64);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // FP32 FCMP Sn, Sm (0x1E20_2000) or FCMP Sn, #0.0 (0x1E20_2008)
+                if (insn & 0xFFE0_FC1F) == 0x1E20_2000 || (insn & 0xFFFF_FC1F) == 0x1E20_2008 {
+                    let is_zero = (insn & 0x0000_0008) != 0;
+                    let rn = ((insn >> 5) & 7) as usize;
+                    let rm = ((insn >> 16) & 7) as usize;
+                    let a = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
+                    let rhs = if is_zero {
+                        b.ins().f32const(0.0)
+                    } else {
+                        b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rm as i32) * 16)
+                    };
+                    let eq = b.ins().fcmp(FloatCC::Equal, a, rhs);
+                    let lt = b.ins().fcmp(FloatCC::LessThan, a, rhs);
+                    let gt = b.ins().fcmp(FloatCC::GreaterThan, a, rhs);
+                    let un = b.ins().fcmp(FloatCC::Unordered, a, rhs);
+                    // ARM64 FCMP NZCV:
+                    //   LT -> 0x8 (N=1)
+                    //   EQ -> 0x6 (Z=1, C=1)
+                    //   GT -> 0x2 (C=1)
+                    //   UN -> 0x3 (C=1, V=1)
+                    let mut flags = b.ins().iconst(types::I32, 0);
+                    let f_lt = b.ins().iconst(types::I32, 0x8000_0000u32 as i32 as i64);
+                    let f_eq = b.ins().iconst(types::I32, 0x6000_0000i64);
+                    let f_gt = b.ins().iconst(types::I32, 0x2000_0000i64);
+                    let f_un = b.ins().iconst(types::I32, 0x3000_0000i64);
+                    flags = b.ins().select(un, f_un, flags);
+                    flags = b.ins().select(gt, f_gt, flags);
+                    flags = b.ins().select(eq, f_eq, flags);
+                    flags = b.ins().select(lt, f_lt, flags);
+                    b.ins().store(MemFlags::trusted(), flags, cpu_ptr, OFF_NZCV);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // FP32 FMADD Sd, Sn, Sm, Sa (0x1F00_0000)
+                if (insn & 0xFFE0_8000) == 0x1F00_0000 {
+                    let rm = ((insn >> 16) & 7) as usize;
+                    let ra = ((insn >> 10) & 7) as usize;
+                    let rn = ((insn >> 5) & 7) as usize;
+                    let rd = (insn & 7) as usize;
+                    let a = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
+                    let m = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rm as i32) * 16);
+                    let addend = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (ra as i32) * 16);
+                    let prod = b.ins().fmul(a, m);
+                    let res = b.ins().fadd(prod, addend);
+                    b.ins().store(MemFlags::trusted(), res, cpu_ptr, OFF_V + (rd as i32) * 16);
                     cur_pc = next_pc;
                     continue;
                 }
@@ -1037,6 +1273,76 @@ fn emit_nz_only_flags(
     b.ins().store(MemFlags::trusted(), nzcv, cpu_ptr, OFF_NZCV);
 }
 
+fn emit_ldr_str_opc(
+    b: &mut FunctionBuilder,
+    cpu_ptr: cranelift_codegen::ir::Value,
+    mem_ptr: cranelift_codegen::ir::Value,
+    addr: cranelift_codegen::ir::Value,
+    size: u32,
+    opc: u32,
+    rt: usize,
+    r8_ref: cranelift_codegen::ir::FuncRef,
+    r16_ref: cranelift_codegen::ir::FuncRef,
+    r32_ref: cranelift_codegen::ir::FuncRef,
+    r64_ref: cranelift_codegen::ir::FuncRef,
+    w8_ref: cranelift_codegen::ir::FuncRef,
+    w16_ref: cranelift_codegen::ir::FuncRef,
+    w32_ref: cranelift_codegen::ir::FuncRef,
+    w64_ref: cranelift_codegen::ir::FuncRef,
+) {
+    match opc {
+        0 => {
+            // STR
+            let val = load_reg(b, cpu_ptr, rt, size == 3);
+            let f = match size {
+                0 => w8_ref,
+                1 => w16_ref,
+                2 => w32_ref,
+                _ => w64_ref,
+            };
+            b.ins().call(f, &[mem_ptr, addr, val]);
+        }
+        1 => {
+            // LDR unsigned
+            let f = match size {
+                0 => r8_ref,
+                1 => r16_ref,
+                2 => r32_ref,
+                _ => r64_ref,
+            };
+            let call = b.ins().call(f, &[mem_ptr, addr]);
+            let val = b.inst_results(call)[0];
+            store_reg(b, cpu_ptr, rt, val, size == 3);
+        }
+        2 | 3 => {
+            // Signed load: opc==2 -> 64-bit dest (LDRSB/LDRSH/LDRSW X), opc==3 -> 32-bit dest (LDRSB/LDRSH W)
+            let f = match size {
+                0 => r8_ref,
+                1 => r16_ref,
+                _ => r32_ref,
+            };
+            let call = b.ins().call(f, &[mem_ptr, addr]);
+            let raw = b.inst_results(call)[0];
+            let s_val = match size {
+                0 => {
+                    let v8 = b.ins().ireduce(types::I8, raw);
+                    b.ins().sextend(types::I64, v8)
+                }
+                1 => {
+                    let v16 = b.ins().ireduce(types::I16, raw);
+                    b.ins().sextend(types::I64, v16)
+                }
+                _ => {
+                    let v32 = b.ins().ireduce(types::I32, raw);
+                    b.ins().sextend(types::I64, v32)
+                }
+            };
+            store_reg(b, cpu_ptr, rt, s_val, opc == 2);
+        }
+        _ => {}
+    }
+}
+
 fn eval_cond(
     b: &mut FunctionBuilder,
     nzcv: cranelift_codegen::ir::Value,
@@ -1050,6 +1356,10 @@ fn eval_cond(
     let v_s = b.ins().ushr_imm(nzcv, 28);
     let v = b.ins().band_imm(v_s, 1);
     let one = b.ins().iconst(types::I32, 1);
+    let n_eq_1 = b.ins().icmp(IntCC::Equal, n, one);
+    let n_eq_0 = b.ins().icmp_imm(IntCC::Equal, n, 0);
+    let v_eq_1 = b.ins().icmp(IntCC::Equal, v, one);
+    let v_eq_0 = b.ins().icmp_imm(IntCC::Equal, v, 0);
     let z_eq_1 = b.ins().icmp(IntCC::Equal, z, one);
     let z_eq_0 = b.ins().icmp_imm(IntCC::Equal, z, 0);
     let c_eq_1 = b.ins().icmp(IntCC::Equal, c, one);
@@ -1062,16 +1372,16 @@ fn eval_cond(
         0x1 => z_eq_0, // NE
         0x2 => c_eq_1, // CS / HS
         0x3 => c_eq_0, // CC / LO
+        0x4 => n_eq_1, // MI
+        0x5 => n_eq_0, // PL
+        0x6 => v_eq_1, // VS
+        0x7 => v_eq_0, // VC
+        0x8 => b.ins().band(c_eq_1, z_eq_0), // HI
+        0x9 => b.ins().bor(c_eq_0, z_eq_1),  // LS
         0xA => n_eq_v, // GE
         0xB => n_ne_v, // LT
-        0xC => {
-            let gt = b.ins().band(z_eq_0, n_eq_v);
-            gt
-        } // GT
-        0xD => {
-            let le = b.ins().bor(z_eq_1, n_ne_v);
-            le
-        } // LE
+        0xC => b.ins().band(z_eq_0, n_eq_v), // GT
+        0xD => b.ins().bor(z_eq_1, n_ne_v),  // LE
         _ => b.ins().icmp_imm(IntCC::Equal, one, 1), // AL
     }
 }
@@ -1204,6 +1514,39 @@ pub mod dynarmic {
                         .map(|s| s.to_string())
                         .ok_or_else(|| anyhow::anyhow!("unknown HLE trampoline at {:#x}", cpu.pc))?;
                     hle.dispatch(&sym, cpu, mem, gpu.as_deref_mut(), angle.as_deref_mut());
+                    if let Some((tid, retval_out)) = hle.pending_join.take() {
+                        if let Some((entry_va, arg)) = hle.pthread.take_runnable(tid) {
+                            let saved_cpu = cpu.clone();
+                            let child_stack_size = 0x10000u64;
+                            let child_stack_base = mem.mmap(
+                                0,
+                                child_stack_size,
+                                crate::memory::PROT_READ | crate::memory::PROT_WRITE,
+                            )?;
+                            let mut worker_cpu = Arm64CpuState::default();
+                            worker_cpu.pc = entry_va;
+                            worker_cpu.sp = (child_stack_base + child_stack_size) & !0xFu64;
+                            worker_cpu.x[0] = arg;
+                            worker_cpu.x[30] = EXIT_SENTINEL_VA;
+                            self.run(
+                                &mut worker_cpu,
+                                mem,
+                                syscalls,
+                                hle,
+                                gpu.as_deref_mut(),
+                                angle.as_deref_mut(),
+                                50_000,
+                            )?;
+                            let retval = worker_cpu.x[0];
+                            hle.pthread.finish_thread(tid, retval);
+                            *cpu = saved_cpu;
+                            if retval_out != 0 {
+                                let _ = mem.write_u64(retval_out, retval);
+                            }
+                            cpu.x[0] = 0;
+                            self.ctx.mem = mem as *mut GuestMemory;
+                        }
+                    }
                     cpu.pc = cpu.x[30];
                     steps += 1;
                     continue;

@@ -33,7 +33,10 @@ const SO_BASE_STRIDE: u64 = 0x0100_0000; // 16 MiB per shared library
 pub struct M8Runtime {
     pub cpu: Arm64CpuState,
     pub mem: GuestMemory,
+    #[cfg(not(feature = "dynarmic-ffi"))]
     pub jit: CraneliftArm64Jit,
+    #[cfg(feature = "dynarmic-ffi")]
+    pub jit: crate::arm64_jit::dynarmic::DynarmicBackend,
     pub syscalls: BionicSyscalls,
     pub hle: HleRegistry,
     pub gpu: Option<HardwareGpu>,
@@ -52,7 +55,10 @@ impl M8Runtime {
         cpu.sp = DEFAULT_STACK_BASE + DEFAULT_STACK_SIZE - 16;
         cpu.x[30] = EXIT_SENTINEL_VA;
 
+        #[cfg(not(feature = "dynarmic-ffi"))]
         let jit = CraneliftArm64Jit::new()?;
+        #[cfg(feature = "dynarmic-ffi")]
+        let jit = crate::arm64_jit::dynarmic::DynarmicBackend::new()?;
         let gpu = match with_gpu {
             Some((w, h)) => Some(HardwareGpu::new(w, h)?),
             None => None,

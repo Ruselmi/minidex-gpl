@@ -1353,3 +1353,107 @@ fn pthread_create_and_join_executes_arm64_worker() {
     assert_eq!(rt.cpu.x[0], 42);
     assert_eq!(rt.hle.pthread.threads_created, 1);
 }
+
+#[test]
+fn cranelift_jit_stage5_ldur_signed_loads_tbz_and_tpidr() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    // Write negative values: -5 (i8), -1000 (i16), -123456 (i32)
+    rt.mem.write_u8(data_va + 0x10, (-5i8) as u8).unwrap();
+    rt.mem.write_bytes(data_va + 0x12, &(-1000i16).to_le_bytes()).unwrap();
+    rt.mem.write_u32(data_va + 0x14, (-123_456i32) as u32).unwrap();
+    // Array element at data_va + 0x40 + 2 * 8 = data_va + 0x50
+    rt.mem.write_u64(data_va + 0x50, 0x1234_5678_9ABC_DEF0).unwrap();
+
+    // X0 = data_va + 0x100 (frame pointer)
+    // X1 = data_va
+    // X2 = 2 (array index)
+    let code = vec![
+        // STUR X3, [X0, #-8]  (imm9 = -8 = 0x1F8)
+        0xF81F_8003,
+        // LDUR X4, [X0, #-8]
+        0xF85F_8004,
+        // LDRSB X5, [X1, #0x10] (size=0, opc=2, imm12=0x10)
+        0x3980_4025,
+        // LDRSH X6, [X1, #0x12] (size=1, opc=2, imm12=9)
+        0x7980_2426,
+        // LDRSW X7, [X1, #0x14] (size=2, opc=2, imm12=5)
+        0xB980_1427,
+        // Pre-index STR X4, [X0, #-16]! -> X0 becomes X0 - 16
+        0xF81F_0C04,
+        // Post-index LDR X8, [X0], #16 -> X8 = X4, X0 restored
+        0xF841_0408,
+        // Register-offset LDR X9, [X1, X2, LSL #3] (X1 + 2*8 = data_va + 0x10; add 0x40 base first)
+        0x9101_002A, // ADD X10, X1, #0x40
+        0xF862_7949, // LDR X9, [X10, X2, LSL #3] (size=3, opc=1, rm=2, option=3, S=1)
+        // MSR TPIDR_EL0, X9; MRS X11, TPIDR_EL0
+        0xD51B_D049,
+        0xD53B_D04B,
+        // CMP X2, #1 -> 2 > 1 -> B.HI (+2 insns)
+        0xF100_045F, // CMP X2, #1
+        0x5400_0048, // B.HI skip_fail (+2 insns)
+        movz64(12, 0xDEAD, 0),
+        // skip_fail: TBNZ X9, #4, ok_bit (0x...DEF0 has bit 4 = 1)
+        0x3720_0049, // TBNZ W9, #4, +2 insns
+        movz64(13, 0xBAD, 0),
+        // ok_bit: return 1 in X0
+        movz64(0, 1, 0),
+        0xD65F_03C0, // RET
+    ];
+    emit_code(&mut rt, 0x0040_5000, &code);
+    rt.cpu.x[0] = data_va + 0x100;
+    rt.cpu.x[1] = data_va;
+    rt.cpu.x[2] = 2;
+    rt.cpu.x[3] = 0xCAFE_BABE_1122_3344;
+    rt.call(0x0040_5000, 1000).unwrap();
+
+    assert_eq!(rt.cpu.x[0], 1);
+    assert_eq!(rt.cpu.x[4], 0xCAFE_BABE_1122_3344);
+    assert_eq!(rt.cpu.x[5] as i64, -5);
+    assert_eq!(rt.cpu.x[6] as i64, -1000);
+    assert_eq!(rt.cpu.x[7] as i64, -123_456);
+    assert_eq!(rt.cpu.x[8], 0xCAFE_BABE_1122_3344);
+    assert_eq!(rt.cpu.x[9], 0x1234_5678_9ABC_DEF0);
+    assert_eq!(rt.cpu.x[11], 0x1234_5678_9ABC_DEF0);
+    assert_eq!(rt.cpu.x[12], 0);
+    assert_eq!(rt.cpu.x[13], 0);
+}
+
+#[test]
+fn cranelift_jit_stage5_fp32_mem_fcmp_convert_and_fmadd() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+
+    // SCVTF S0, W0 (3.0); SCVTF S1, W1 (4.0); SCVTF S2, W2 (2.0)
+    // FMADD S3, S0, S1, S2 (3*4 + 2 = 14.0)
+    // STR S3, [X10, #0]; LDR S4, [X10, #0]
+    // FNEG S5, S4 (-14.0); FCMP S4, S5; B.GT ok; mov W0, #0
+    // ok: FCVTZS W0, S4 -> 14
+    let code = vec![
+        0x1E22_0000, // SCVTF S0, W0
+        0x1E22_0021, // SCVTF S1, W1
+        0x1E22_0042, // SCVTF S2, W2
+        0x1F01_0803, // FMADD S3, S0, S1, S2  (rd=3, rn=0, rm=1, ra=2)
+        0xBD00_0143, // STR S3, [X10, #0]
+        0xBD40_0144, // LDR S4, [X10, #0]
+        0x1E21_4085, // FNEG S5, S4
+        0x1E25_2080, // FCMP S4, S5
+        0x5400_006C, // B.GT +3 insns (skip mov 0 + ret)
+        movz64(0, 0, 0),
+        0xD65F_03C0, // RET (fail)
+        0x1E38_0080, // FCVTZS W0, S4
+        0xD65F_03C0, // RET (ok)
+    ];
+    emit_code(&mut rt, 0x0040_6000, &code);
+    rt.cpu.x[0] = 3;
+    rt.cpu.x[1] = 4;
+    rt.cpu.x[2] = 2;
+    rt.cpu.x[10] = data_va;
+    rt.call(0x0040_6000, 1000).unwrap();
+
+    assert_eq!(rt.cpu.x[0], 14);
+    assert_eq!(f32::from_bits(rt.cpu.v[4] as u32), 14.0f32);
+    assert_eq!(f32::from_bits(rt.cpu.v[5] as u32), -14.0f32);
+}
