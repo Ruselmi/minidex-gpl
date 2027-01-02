@@ -76,3 +76,34 @@ If Boost is unpacked somewhere instead of vcpkg, pass
   `minidex_m8_native.lib` plus the `lib*.a` aliases after the build completes.
 - The Linux job keeps its existing configure line (the explicit
   `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` is harmless and still accepted).
+
+## Bridge hardening and native self-test
+
+`m8/native/dynarmic_bridge.{h,cpp}` exposes a narrow C ABI:
+
+- `m8_dynarmic_abi_version()` / `m8_dynarmic_cpu_state_size()` let the Rust
+  side verify the `Arm64CpuState` layout (`size 416`, `align 16`) before creating
+  a handle. `M8Arm64CpuState` has compile-time size/offset/alignment assertions
+  in the header, and `DynarmicBackend::new()` refuses a mismatched bridge.
+- `m8_dynarmic_last_error()` returns a thread-local message for the last
+  failure; the bridge never throws across `extern "C"` (create/run/destroy wrap
+  allocations and Dynarmic calls in `try`/`catch` and report to stderr).
+- `m8_dynarmic_run()` validates null and misaligned pointers, enforces the
+  `max_cycles` tick budget (0 selects the 1M-tick default), serializes runs on
+  one handle with a mutex, and copies exactly 31 X registers and 8 V registers.
+  Destruction must not race with a run on the same handle.
+- `m8_dynarmic_create(nullptr)` returns `nullptr` with a clear error, and a
+  zeroed callback table is accepted (reads return 0, writes are dropped).
+
+`m8/native/dynarmic_selftest.cpp` is built as `m8_dynarmic_selftest` and
+registered with CTest (`option(M8_BUILD_DYNARMIC_SELFTEST ON)` by default). It
+covers the ABI queries, null/misaligned argument handling, CPU state copy
+round-trip, memory callbacks, tick budgeting, concurrent runs and all-NULL
+callbacks. Run it directly or via:
+
+```
+cmake --build m8/native/build --parallel
+ctest --test-dir m8/native/build --output-on-failure
+```
+
+The hybrid CI job runs CTest after building on both Linux and Windows MSVC.

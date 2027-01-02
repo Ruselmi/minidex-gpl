@@ -62,6 +62,7 @@ jobs:
         run: |
           cmake -S m8/native -B m8/native/build -G Ninja -DM8_FETCH_DYNARMIC=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build m8/native/build -j
+          ctest --test-dir m8/native/build --output-on-failure
       - name: Build C++ Dynarmic A64 bridge (Windows MSVC)
         if: runner.os == 'Windows'
         shell: cmd
@@ -74,6 +75,8 @@ jobs:
           cmake -S m8/native -B m8/native/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DM8_FETCH_DYNARMIC=ON -DCMAKE_TOOLCHAIN_FILE="%VCPKG_INSTALLATION_ROOT%/scripts/buildsystems/vcpkg.cmake"
           if errorlevel 1 exit /b 1
           cmake --build m8/native/build --parallel
+          if errorlevel 1 exit /b 1
+          ctest --test-dir m8/native/build --output-on-failure
       - name: Build and check minidex-m8 with dynarmic-ffi
         env:
           M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build/lib
@@ -83,4 +86,4 @@ jobs:
         env:
           M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build/lib
         working-directory: m8
-        run: cargo test --features dynarmic-ffi --test m8_integration -- --test-threads=1 cranelift_jit_arm64_fibonacci_and_stack cranelift_jit_arm64_ndk_isa_bytes_div_csel_ubfm cranelift_jit_arm64_fp32_math cranelift_jit_stage5_ldur_signed_loads_tbz_and_tpidr arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers pthread_create_and_join_executes_arm64_worker
+        run: cargo test --features dynarmic-ffi --test m8_integration -- --test-threads=1 dynarmic_bridge_abi_and_state_layout cranelift_jit_arm64_fibonacci_and_stack cranelift_jit_arm64_ndk_isa_bytes_div_csel_ubfm cranelift_jit_arm64_fp32_math cranelift_jit_stage5_ldur_signed_loads_tbz_and_tpidr arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers pthread_create_and_join_executes_arm64_worker

@@ -2637,7 +2637,9 @@ pub mod dynarmic {
     use crate::memory::{GuestMemory, EXIT_SENTINEL_VA};
     use crate::syscall_bionic::BionicSyscalls;
     use anyhow::Result;
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void, CStr};
+
+    const M8_DYNARMIC_ABI_VERSION: u32 = 1;
 
     #[repr(C)]
     pub struct M8DynarmicHandle(c_void);
@@ -2655,6 +2657,9 @@ pub mod dynarmic {
     }
 
     extern "C" {
+        pub fn m8_dynarmic_abi_version() -> u32;
+        pub fn m8_dynarmic_cpu_state_size() -> u32;
+        pub fn m8_dynarmic_last_error() -> *const c_char;
         pub fn m8_dynarmic_create(callbacks: *const M8MemoryCallbacks) -> *mut M8DynarmicHandle;
         pub fn m8_dynarmic_destroy(handle: *mut M8DynarmicHandle);
         pub fn m8_dynarmic_run(
@@ -2662,6 +2667,17 @@ pub mod dynarmic {
             cpu: *mut Arm64CpuState,
             max_cycles: u64,
         ) -> u64;
+    }
+
+    fn bridge_last_error() -> String {
+        unsafe {
+            let ptr = m8_dynarmic_last_error();
+            if ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        }
     }
 
     struct CallbackCtx {
@@ -2706,6 +2722,20 @@ pub mod dynarmic {
 
     impl DynarmicBackend {
         pub fn new() -> Result<Self> {
+            let native_abi = unsafe { m8_dynarmic_abi_version() };
+            anyhow::ensure!(
+                native_abi == M8_DYNARMIC_ABI_VERSION,
+                "dynarmic bridge ABI mismatch: native={}, rust={}",
+                native_abi,
+                M8_DYNARMIC_ABI_VERSION
+            );
+            let native_state_size = unsafe { m8_dynarmic_cpu_state_size() } as usize;
+            anyhow::ensure!(
+                native_state_size == std::mem::size_of::<Arm64CpuState>(),
+                "dynarmic bridge CPU state size mismatch: native={}, rust={}",
+                native_state_size,
+                std::mem::size_of::<Arm64CpuState>()
+            );
             let mut ctx = Box::new(CallbackCtx {
                 mem: std::ptr::null_mut(),
                 svc_pending: false,
@@ -2721,32 +2751,33 @@ pub mod dynarmic {
                 call_svc: cb_svc,
             };
             let handle = unsafe { m8_dynarmic_create(&cbs) };
-            anyhow::ensure!(!handle.is_null(), "m8_dynarmic_create returned null");
+            if handle.is_null() {
+                let detail = bridge_last_error();
+                anyhow::bail!(
+                    "m8_dynarmic_create returned null{}",
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    }
+                );
+            }
             Ok(Self { ctx, handle })
         }
-    }
 
-    impl Drop for DynarmicBackend {
-        fn drop(&mut self) {
-            unsafe { m8_dynarmic_destroy(self.handle) };
-        }
-    }
-
-    impl Arm64Backend for DynarmicBackend {
-        fn run(
+        fn run_loop(
             &mut self,
             cpu: &mut Arm64CpuState,
             mem: &mut GuestMemory,
             syscalls: &mut BionicSyscalls,
             hle: &mut HleRegistry,
-            mut gpu: Option<&mut HardwareGpu>,
-            mut angle: Option<&mut AngleGles>,
+            gpu: &mut Option<&mut HardwareGpu>,
+            angle: &mut Option<&mut AngleGles>,
             max_blocks: u64,
         ) -> Result<RunStats> {
             let mut steps = 0u64;
             let start_svc = syscalls.syscall_count;
             let start_hle = hle.call_count;
-            self.ctx.mem = mem as *mut GuestMemory;
 
             while cpu.halted == 0 && cpu.pc != EXIT_SENTINEL_VA && steps < max_blocks {
                 if GuestMemory::is_hle_trampoline(cpu.pc) {
@@ -2799,13 +2830,38 @@ pub mod dynarmic {
                     syscalls.handle(cpu, mem);
                 }
             }
-            self.ctx.mem = std::ptr::null_mut();
             Ok(RunStats {
                 blocks_executed: steps,
                 blocks_compiled: 0,
                 syscalls: syscalls.syscall_count - start_svc,
                 hle_calls: hle.call_count - start_hle,
             })
+        }
+    }
+
+    impl Drop for DynarmicBackend {
+        fn drop(&mut self) {
+            unsafe { m8_dynarmic_destroy(self.handle) };
+        }
+    }
+
+    impl Arm64Backend for DynarmicBackend {
+        fn run(
+            &mut self,
+            cpu: &mut Arm64CpuState,
+            mem: &mut GuestMemory,
+            syscalls: &mut BionicSyscalls,
+            hle: &mut HleRegistry,
+            mut gpu: Option<&mut HardwareGpu>,
+            mut angle: Option<&mut AngleGles>,
+            max_blocks: u64,
+        ) -> Result<RunStats> {
+            // Always clear the borrowed memory pointer before returning,
+            // including on error paths, so stale pointers never survive a run.
+            self.ctx.mem = mem as *mut GuestMemory;
+            let result = self.run_loop(cpu, mem, syscalls, hle, &mut gpu, &mut angle, max_blocks);
+            self.ctx.mem = std::ptr::null_mut();
+            result
         }
     }
 }

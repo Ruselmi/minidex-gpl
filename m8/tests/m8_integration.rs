@@ -46,6 +46,40 @@ fn emit_code(rt: &mut M8Runtime, va: u64, insns: &[u32]) {
     rt.mem.write_bytes(va, &bytes).unwrap();
 }
 
+#[cfg(feature = "dynarmic-ffi")]
+#[test]
+fn dynarmic_bridge_abi_and_state_layout() {
+    use minidex_m8::arm64_jit::dynarmic::{
+        m8_dynarmic_abi_version, m8_dynarmic_cpu_state_size, m8_dynarmic_create,
+        m8_dynarmic_last_error,
+    };
+    use minidex_m8::arm64_jit::Arm64CpuState;
+
+    let abi = unsafe { m8_dynarmic_abi_version() };
+    assert_eq!(abi, 1, "native bridge ABI version");
+    let native_size = unsafe { m8_dynarmic_cpu_state_size() } as usize;
+    assert_eq!(native_size, std::mem::size_of::<Arm64CpuState>());
+    assert_eq!(native_size, 416);
+    assert_eq!(std::mem::align_of::<Arm64CpuState>(), 16);
+    assert_eq!(std::mem::offset_of!(Arm64CpuState, sp), 248);
+    assert_eq!(std::mem::offset_of!(Arm64CpuState, pc), 256);
+    assert_eq!(std::mem::offset_of!(Arm64CpuState, nzcv), 264);
+    assert_eq!(std::mem::offset_of!(Arm64CpuState, halted), 268);
+    assert_eq!(std::mem::offset_of!(Arm64CpuState, tpidr_el0), 272);
+    assert_eq!(std::mem::offset_of!(Arm64CpuState, exit_code), 280);
+    assert_eq!(std::mem::offset_of!(Arm64CpuState, v), 288);
+
+    let err_ptr = unsafe { m8_dynarmic_last_error() };
+    assert!(!err_ptr.is_null());
+    let handle = unsafe { m8_dynarmic_create(std::ptr::null()) };
+    assert!(handle.is_null(), "null callbacks must return a null handle");
+    let err = unsafe { std::ffi::CStr::from_ptr(m8_dynarmic_last_error()) };
+    assert!(
+        !err.to_string_lossy().is_empty(),
+        "null callbacks must report a clear error"
+    );
+}
+
 #[test]
 fn cranelift_jit_arm64_fibonacci_and_stack() {
     let mut rt = M8Runtime::new(None).unwrap();

@@ -48,6 +48,22 @@ elseif(TARGET dynarmic)
   target_link_libraries(minidex_m8_native PRIVATE dynarmic)
 endif()
 
+option(M8_BUILD_DYNARMIC_SELFTEST "Build the standalone bridge self-test" ON)
+if(M8_BUILD_DYNARMIC_SELFTEST)
+  find_package(Threads REQUIRED)
+  enable_testing()
+  add_executable(m8_dynarmic_selftest dynarmic_selftest.cpp)
+  target_link_libraries(m8_dynarmic_selftest PRIVATE minidex_m8_native Threads::Threads)
+  if(TARGET dynarmic::dynarmic)
+    target_link_libraries(m8_dynarmic_selftest PRIVATE dynarmic::dynarmic)
+  elseif(TARGET dynarmic)
+    target_link_libraries(m8_dynarmic_selftest PRIVATE dynarmic)
+  endif()
+  set_target_properties(m8_dynarmic_selftest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME m8_dynarmic_selftest COMMAND m8_dynarmic_selftest)
+endif()
+
 if(MSVC)
   # m8/build.rs discovers static libraries by the Unix `lib<name>.a` naming
   # pattern and emits one rustc-link-lib per match. Mirror each MSVC `.lib` under
