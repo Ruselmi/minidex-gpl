@@ -56,7 +56,7 @@ jobs:
       - name: Install Boost headers (vcpkg) for dynarmic
         if: runner.os == 'Windows'
         shell: pwsh
-        run: vcpkg install boost-headers --triplet x64-windows
+        run: vcpkg install boost-variant --triplet x64-windows
       - name: Build C++ Dynarmic A64 bridge (Linux)
         if: runner.os == 'Linux'
         run: |

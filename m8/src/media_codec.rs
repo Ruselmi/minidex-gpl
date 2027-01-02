@@ -164,7 +164,11 @@ impl MediaCodecState {
         let mut rgba = vec![0u8; byte_len];
 
         // Seed deterministic RGBA pattern from keyframe flag, NAL count, and payload.
-        let r = if keyframes > 0 { 0xFF } else { (nals.wrapping_mul(37)) as u8 };
+        let r = if keyframes > 0 {
+            0xFF
+        } else {
+            (nals.wrapping_mul(37)) as u8
+        };
         let g = (pts_us.wrapping_shr(8) & 0xFF) as u8;
         let b = data.first().copied().unwrap_or(0x40);
         for px in rgba.chunks_exact_mut(4) {
@@ -203,10 +207,7 @@ struct SurfaceTextureEntry {
 }
 
 const IDENTITY_MATRIX_4X4: [f32; 16] = [
-    1.0, 0.0, 0.0, 0.0,
-    0.0, 1.0, 0.0, 0.0,
-    0.0, 0.0, 1.0, 0.0,
-    0.0, 0.0, 0.0, 1.0,
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
 #[derive(Debug, Default)]
@@ -240,14 +241,7 @@ impl SurfaceTextureState {
         id
     }
 
-    pub fn attach_frame(
-        &mut self,
-        id: u64,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
-        ts_ns: i64,
-    ) {
+    pub fn attach_frame(&mut self, id: u64, width: u32, height: u32, rgba: Vec<u8>, ts_ns: i64) {
         if let Some(entry) = self.textures.get_mut(&id) {
             entry.pending_frame = Some((width, height, rgba, ts_ns));
         }
@@ -331,7 +325,7 @@ fn build_isobmff(tracks: &[MuxTrack], mdat_payload: &[u8]) -> Vec<u8> {
     mvhd.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
     mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
     mvhd.extend_from_slice(&[0u8; 10]); // reserved
-    // Unity matrix (3x3 fixed point, 36 bytes)
+                                        // Unity matrix (3x3 fixed point, 36 bytes)
     for v in [
         0x0001_0000u32,
         0,
@@ -556,7 +550,12 @@ fn even_dim(v: u32) -> u32 {
     }
 }
 
-fn video_codec_for(mime: &str) -> Option<(crate::media_foundation::Codec, crate::ffmpeg_bridge::VideoCodec)> {
+fn video_codec_for(
+    mime: &str,
+) -> Option<(
+    crate::media_foundation::Codec,
+    crate::ffmpeg_bridge::VideoCodec,
+)> {
     let mf_codec = crate::media_foundation::Codec::from_mime_type(mime)?;
     let ff = match mf_codec {
         crate::media_foundation::Codec::H264 => crate::ffmpeg_bridge::VideoCodec::H264,
@@ -751,8 +750,7 @@ impl CodecBridge {
             };
             Some((BridgeSession::Encoder(session), resolved))
         } else {
-            let mut cfg = mf::DecoderConfig::new(codec)
-                .with_output_format(mf::PixelFormat::Rgba);
+            let mut cfg = mf::DecoderConfig::new(codec).with_output_format(mf::PixelFormat::Rgba);
             if w >= 2 && h >= 2 {
                 cfg = cfg.with_size(w, h);
             }
@@ -787,9 +785,15 @@ impl CodecBridge {
                     cfg.time_base_den = n;
                 }
             }
-            bridge.open_encoder(codec, &cfg).ok().map(BridgeSession::FfmpegEncoder)
+            bridge
+                .open_encoder(codec, &cfg)
+                .ok()
+                .map(BridgeSession::FfmpegEncoder)
         } else {
-            bridge.open_decoder(codec).ok().map(BridgeSession::FfmpegDecoder)
+            bridge
+                .open_decoder(codec)
+                .ok()
+                .map(BridgeSession::FfmpegDecoder)
         }
     }
 
@@ -820,7 +824,7 @@ impl CodecBridge {
                             crate::media_foundation::AccessUnit::new(codec, data.to_vec(), pts_us)
                                 .with_keyframe(keyframe);
                         match dec.feed(&unit).and_then(|_| dec.drain()) {
-                            Ok(frames) => frames
+                            Ok(frames) if !frames.is_empty() => frames
                                 .into_iter()
                                 .map(|f| CodecOutputSample {
                                     data: f.data,
@@ -828,6 +832,13 @@ impl CodecBridge {
                                     keyframe,
                                 })
                                 .collect(),
+                            Ok(_) => {
+                                self.last_error =
+                                    "decoder produced no frame; using synthetic fallback"
+                                        .to_string();
+                                self.fallback_events += 1;
+                                self.synthetic_samples(data, pts_us, keyframe)
+                            }
                             Err(err) => {
                                 self.last_error = err.to_string();
                                 self.fallback_events += 1;
@@ -842,7 +853,7 @@ impl CodecBridge {
                 let (w, h) = self.frame_dims();
                 match build_encoder_frame(data, w, h, pts_us) {
                     Ok(frame) => match enc.feed_frame(&frame).and_then(|_| enc.drain()) {
-                        Ok(units) => units
+                        Ok(units) if !units.is_empty() => units
                             .into_iter()
                             .map(|u| CodecOutputSample {
                                 data: u.data,
@@ -850,6 +861,12 @@ impl CodecBridge {
                                 keyframe: u.keyframe,
                             })
                             .collect(),
+                        Ok(_) => {
+                            self.last_error =
+                                "encoder produced no frame; using synthetic fallback".to_string();
+                            self.fallback_events += 1;
+                            self.synthetic_samples(data, pts_us, true)
+                        }
                         Err(err) => {
                             self.last_error = err.to_string();
                             self.fallback_events += 1;
@@ -865,7 +882,7 @@ impl CodecBridge {
             }
             Some(BridgeSession::FfmpegDecoder(decoder)) => {
                 match decoder.decode_to_rgba(data, Some(pts_us)) {
-                    Ok(frames) => frames
+                    Ok(frames) if !frames.is_empty() => frames
                         .into_iter()
                         .map(|f| CodecOutputSample {
                             data: f.data,
@@ -873,6 +890,12 @@ impl CodecBridge {
                             keyframe: false,
                         })
                         .collect(),
+                    Ok(_) => {
+                        self.last_error =
+                            "decoder produced no frame; using synthetic fallback".to_string();
+                        self.fallback_events += 1;
+                        self.synthetic_samples(data, pts_us, false)
+                    }
                     Err(err) => {
                         self.last_error = err.to_string();
                         self.fallback_events += 1;
@@ -884,7 +907,7 @@ impl CodecBridge {
                 let (w, h) = self.frame_dims();
                 match nv12_or_rgba_to_rgba(data, w, h) {
                     Some(rgba) => match encoder.encode_rgba(&rgba, pts_us) {
-                        Ok(packets) => packets
+                        Ok(packets) if !packets.is_empty() => packets
                             .into_iter()
                             .map(|p| CodecOutputSample {
                                 data: p.data,
@@ -892,6 +915,12 @@ impl CodecBridge {
                                 keyframe: p.keyframe,
                             })
                             .collect(),
+                        Ok(_) => {
+                            self.last_error =
+                                "encoder produced no frame; using synthetic fallback".to_string();
+                            self.fallback_events += 1;
+                            self.synthetic_samples(data, pts_us, true)
+                        }
                         Err(err) => {
                             self.last_error = err.to_string();
                             self.fallback_events += 1;

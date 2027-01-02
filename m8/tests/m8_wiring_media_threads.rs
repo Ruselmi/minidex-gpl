@@ -72,7 +72,9 @@ fn emit_shared(mem: &SharedGuestMemory, va: u64, insns: &[u32]) {
 
 fn fresh() -> (HleRegistry, GuestMemory, u64) {
     let mut mem = GuestMemory::new();
-    let base = mem.alloc_at(0x1000_0000, 0x40000, PROT_READ | PROT_WRITE).unwrap();
+    let base = mem
+        .alloc_at(0x1000_0000, 0x40000, PROT_READ | PROT_WRITE)
+        .unwrap();
     (HleRegistry::new(), mem, base + 0x1000)
 }
 
@@ -160,7 +162,12 @@ fn hle_mediacodec_queue_dequeue_returns_backend_frames() {
     let (mut hle, mut mem, s) = fresh();
 
     let mime = put_str(&mut mem, s, "video/avc");
-    let codec = call_args(&mut hle, &mut mem, "AMediaCodec_createDecoderByType", &[mime]);
+    let codec = call_args(
+        &mut hle,
+        &mut mem,
+        "AMediaCodec_createDecoderByType",
+        &[mime],
+    );
     assert_ne!(codec, 0);
     let fmt = call_args(&mut hle, &mut mem, "AMediaFormat_new", &[]);
     let k_w = put_str(&mut mem, s + 0x20, "width");
@@ -169,10 +176,18 @@ fn hle_mediacodec_queue_dequeue_returns_backend_frames() {
     call_args(&mut hle, &mut mem, "AMediaFormat_setInt32", &[fmt, k_w, 32]);
     call_args(&mut hle, &mut mem, "AMediaFormat_setInt32", &[fmt, k_h, 32]);
     assert_eq!(
-        call_args(&mut hle, &mut mem, "AMediaCodec_configure", &[codec, fmt, 0, 0, 0]),
+        call_args(
+            &mut hle,
+            &mut mem,
+            "AMediaCodec_configure",
+            &[codec, fmt, 0, 0, 0]
+        ),
         0
     );
-    assert_eq!(call_args(&mut hle, &mut mem, "AMediaCodec_start", &[codec]), 0);
+    assert_eq!(
+        call_args(&mut hle, &mut mem, "AMediaCodec_start", &[codec]),
+        0
+    );
 
     let size_slot = s + 0x80;
     let in_buf = call_args(
@@ -204,7 +219,10 @@ fn hle_mediacodec_queue_dequeue_returns_backend_frames() {
         "AMediaCodec_dequeueOutputBuffer",
         &[codec, info, 0],
     );
-    assert!(idx != u64::MAX && (idx as i64) >= 0, "expected a frame, got {idx}");
+    assert!(
+        idx != u64::MAX && (idx as i64) >= 0,
+        "expected a frame, got {idx}"
+    );
     let out_size = mem.read_u32(info + 4).unwrap() as usize;
     assert_eq!(out_size, 32 * 32 * 4);
     assert_eq!(mem.read_u64(info + 8).unwrap() as i64, 12_345);
@@ -269,8 +287,14 @@ fn hle_mediacodec_queue_dequeue_returns_backend_frames() {
         ),
         (-1i64) as u64
     );
-    assert_eq!(call_args(&mut hle, &mut mem, "AMediaCodec_stop", &[codec]), 0);
-    assert_eq!(call_args(&mut hle, &mut mem, "AMediaCodec_release", &[codec]), 0);
+    assert_eq!(
+        call_args(&mut hle, &mut mem, "AMediaCodec_stop", &[codec]),
+        0
+    );
+    assert_eq!(
+        call_args(&mut hle, &mut mem, "AMediaCodec_release", &[codec]),
+        0
+    );
 
     // Unsupported audio mime still returns synthetic frames through HLE.
     let audio_mime = put_str(&mut mem, s + 0xC0, "audio/mp4a-latm");
@@ -285,10 +309,18 @@ fn hle_mediacodec_queue_dequeue_returns_backend_frames() {
     call_args(&mut hle, &mut mem, "AMediaFormat_setInt32", &[afmt, k_w, 8]);
     call_args(&mut hle, &mut mem, "AMediaFormat_setInt32", &[afmt, k_h, 8]);
     assert_eq!(
-        call_args(&mut hle, &mut mem, "AMediaCodec_configure", &[audio, afmt, 0, 0, 0]),
+        call_args(
+            &mut hle,
+            &mut mem,
+            "AMediaCodec_configure",
+            &[audio, afmt, 0, 0, 0]
+        ),
         0
     );
-    assert_eq!(call_args(&mut hle, &mut mem, "AMediaCodec_start", &[audio]), 0);
+    assert_eq!(
+        call_args(&mut hle, &mut mem, "AMediaCodec_start", &[audio]),
+        0
+    );
     let ain = call_args(
         &mut hle,
         &mut mem,
@@ -325,14 +357,37 @@ fn hle_mediacodec_queue_dequeue_returns_backend_frames() {
     );
     assert_ne!(enc, 0);
     let efmt = call_args(&mut hle, &mut mem, "AMediaFormat_new", &[]);
-    call_args(&mut hle, &mut mem, "AMediaFormat_setInt32", &[efmt, k_w, 16]);
-    call_args(&mut hle, &mut mem, "AMediaFormat_setInt32", &[efmt, k_h, 16]);
-    call_args(&mut hle, &mut mem, "AMediaFormat_setInt32", &[efmt, k_bitrate, 400_000]);
+    call_args(
+        &mut hle,
+        &mut mem,
+        "AMediaFormat_setInt32",
+        &[efmt, k_w, 16],
+    );
+    call_args(
+        &mut hle,
+        &mut mem,
+        "AMediaFormat_setInt32",
+        &[efmt, k_h, 16],
+    );
+    call_args(
+        &mut hle,
+        &mut mem,
+        "AMediaFormat_setInt32",
+        &[efmt, k_bitrate, 400_000],
+    );
     assert_eq!(
-        call_args(&mut hle, &mut mem, "AMediaCodec_configure", &[enc, efmt, 0, 0, 0]),
+        call_args(
+            &mut hle,
+            &mut mem,
+            "AMediaCodec_configure",
+            &[enc, efmt, 0, 0, 0]
+        ),
         0
     );
-    assert_eq!(call_args(&mut hle, &mut mem, "AMediaCodec_start", &[enc]), 0);
+    assert_eq!(
+        call_args(&mut hle, &mut mem, "AMediaCodec_start", &[enc]),
+        0
+    );
     let ein = call_args(
         &mut hle,
         &mut mem,
@@ -357,7 +412,10 @@ fn hle_mediacodec_queue_dequeue_returns_backend_frames() {
         &[enc, info, 0],
     );
     assert!((eidx as i64) >= 0);
-    assert!(mem.read_u32(info + 4).unwrap() > 0, "encoded access unit size");
+    assert!(
+        mem.read_u32(info + 4).unwrap() > 0,
+        "encoded access unit size"
+    );
     assert_eq!(mem.read_u64(info + 8).unwrap() as i64, 4321);
 }
 
@@ -396,7 +454,11 @@ fn hle_pthread_create_spawns_real_os_thread_over_shared_memory() {
     assert!(hle.dispatch_threaded("pthread_join", &mut cpu));
     assert_eq!(cpu.x[0], 0);
     assert_eq!(mem.read_u64(retval_va).unwrap(), 42);
-    assert_eq!(mem.read_u64(result_va).unwrap(), 42, "worker wrote shared memory");
+    assert_eq!(
+        mem.read_u64(result_va).unwrap(),
+        42,
+        "worker wrote shared memory"
+    );
 
     let stats = rt.stats();
     assert_eq!(stats.threads_spawned, 1);
@@ -471,15 +533,21 @@ fn hle_pthread_cooperative_fallback_without_shared_memory() {
     assert_eq!(cpu.x[0], 0);
     assert_ne!(guest.read_u64(out).unwrap(), 0);
     assert_eq!(hle.pthread.threads_created, 1);
-    assert_eq!(rt.stats().threads_spawned, 0, "no OS thread without shared memory");
+    assert_eq!(
+        rt.stats().threads_spawned,
+        0,
+        "no OS thread without shared memory"
+    );
 
     // Mutex routing still reaches the runtime tables.
     let mut cpu = Arm64CpuState::default();
     cpu.x[0] = base + 0x100;
     hle.dispatch("pthread_mutex_init", &mut cpu, &mut guest, None, None);
+    cpu.x[0] = base + 0x100;
     hle.dispatch("pthread_mutex_lock", &mut cpu, &mut guest, None, None);
     assert_eq!(cpu.x[0], 0);
     assert!(rt.mutexes().is_locked(base + 0x100));
+    cpu.x[0] = base + 0x100;
     hle.dispatch("pthread_mutex_unlock", &mut cpu, &mut guest, None, None);
     assert!(!rt.mutexes().is_locked(base + 0x100));
 }
