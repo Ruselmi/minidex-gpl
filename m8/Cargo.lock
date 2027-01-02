@@ -1051,6 +1051,7 @@ dependencies = [
  "rustls-pemfile",
  "webpki-roots 0.26.11",
  "wgpu",
+ "windows",
  "winit",
  "zip",
 ]

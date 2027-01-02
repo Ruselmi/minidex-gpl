@@ -8,6 +8,7 @@ use crate::angle_gles::AngleGles;
 use crate::app_services::{ContentProviderRegistry, NotificationCenter, WorkManagerState};
 use crate::app_store::AppStoreManager;
 use crate::arm64_jit::Arm64CpuState;
+use crate::audio_capture::{AaudioCaptureRouter, CaptureBackendKind};
 use crate::audio_host::HostAudioOutput;
 use crate::game_runtime::{AudioState, InputEvent, InputQueueState, PthreadState, AINPUT_EVENT_TYPE_KEY, AINPUT_EVENT_TYPE_MOTION};
 use crate::gpu_hw::HardwareGpu;
@@ -353,6 +354,7 @@ pub struct HleRegistry {
     pub pthread: PthreadState,
     pub audio: AudioState,
     pub host_audio: HostAudioOutput,
+    pub aaudio_capture: AaudioCaptureRouter,
     pub input: InputQueueState,
     pub looper: LooperState,
     pub config: ConfigState,
@@ -421,6 +423,9 @@ impl HleRegistry {
             pthread: PthreadState::new(),
             audio: AudioState::new(),
             host_audio: HostAudioOutput::new(),
+            aaudio_capture: AaudioCaptureRouter::with_default_permissions(
+                CaptureBackendKind::Auto,
+            ),
             input: InputQueueState::new(),
             looper: LooperState::new(),
             config: ConfigState::new(),
@@ -1895,6 +1900,7 @@ impl HleRegistry {
 
             // AAudio / OpenSL ES HLE
             "AAudio_createStreamBuilder" => {
+                self.aaudio_capture.builder_reset();
                 let out_ptr = cpu.x[0];
                 if out_ptr != 0 {
                     let _ = mem.write_u64(out_ptr, 0xAA00_0001);
@@ -1902,16 +1908,66 @@ impl HleRegistry {
                 0
             }
             "AAudioStreamBuilder_openStream" => {
-                let stream_id = self.audio.create_stream(48_000, 2);
                 let out_ptr = cpu.x[1];
-                if out_ptr != 0 {
-                    let _ = mem.write_u64(out_ptr, stream_id);
+                if self.aaudio_capture.is_builder_input() {
+                    let stream_id = self.audio.create_stream(
+                        self.aaudio_capture.builder_sample_rate(),
+                        self.aaudio_capture.builder_channels() as u32,
+                    );
+                    let rc = self.aaudio_capture.open_input_stream(stream_id);
+                    if rc != 0 {
+                        self.audio.close_stream(stream_id);
+                        return rc as i64 as u64;
+                    }
+                    if out_ptr != 0 {
+                        let _ = mem.write_u64(out_ptr, stream_id);
+                    }
+                    0
+                } else {
+                    let stream_id = self.audio.create_stream(48_000, 2);
+                    if out_ptr != 0 {
+                        let _ = mem.write_u64(out_ptr, stream_id);
+                    }
+                    0
                 }
+            }
+            "AAudioStreamBuilder_setDirection" => {
+                self.aaudio_capture.builder_set_direction(cpu.x[1] as i32) as i64 as u64
+            }
+            "AAudioStreamBuilder_setSampleRate" => {
+                self.aaudio_capture.builder_set_sample_rate(cpu.x[1] as u32) as i64 as u64
+            }
+            "AAudioStreamBuilder_setChannelCount" => {
+                self.aaudio_capture.builder_set_channel_count(cpu.x[1] as u16) as i64 as u64
+            }
+            "AAudioStreamBuilder_setFormat" => {
+                self.aaudio_capture.builder_set_format(cpu.x[1] as i32) as i64 as u64
+            }
+            "AAudioStreamBuilder_setBufferCapacityInFrames"
+            | "AAudioStreamBuilder_setBufferSizeInFrames"
+            | "AAudioStreamBuilder_setFramesPerDataCallback" => {
+                self.aaudio_capture.builder_set_buffer_frames(cpu.x[1] as usize) as i64 as u64
+            }
+            "AAudioStreamBuilder_delete" => {
+                self.aaudio_capture.builder_reset();
                 0
             }
-            "AAudioStream_requestStart" => self.audio.start_stream(cpu.x[0]) as i64 as u64,
+            "AAudioStream_requestStart" => {
+                let id = cpu.x[0];
+                if self.aaudio_capture.is_input_stream(id) {
+                    let now_ms = self.clock_origin.elapsed().as_millis() as u64;
+                    let rc = self.aaudio_capture.start_input_stream(id, now_ms);
+                    if rc != 0 {
+                        return rc as i64 as u64;
+                    }
+                }
+                self.audio.start_stream(id) as i64 as u64
+            }
             "AAudioStream_write" => {
                 let stream_id = cpu.x[0];
+                if self.aaudio_capture.is_input_stream(stream_id) {
+                    return (-895i64) as u64; // AAUDIO_ERROR_INVALID_STATE
+                }
                 let buf_ptr = cpu.x[1];
                 let frames = cpu.x[2];
                 if buf_ptr != 0 && frames > 0 {
@@ -1929,7 +1985,13 @@ impl HleRegistry {
                 }
                 self.audio.write_frames(stream_id, frames) as u64
             }
-            "AAudioStream_close" => self.audio.close_stream(cpu.x[0]) as u64,
+            "AAudioStream_close" => {
+                let id = cpu.x[0];
+                if self.aaudio_capture.is_input_stream(id) {
+                    let _ = self.aaudio_capture.close_input_stream(id);
+                }
+                self.audio.close_stream(id) as u64
+            }
             "slCreateEngine" => {
                 let eng = self.audio.create_sl_engine();
                 if cpu.x[0] != 0 {
@@ -1940,15 +2002,8 @@ impl HleRegistry {
 
             // AAudio extended stream/builder surface
             "AAudioStreamBuilder_setDeviceId"
-            | "AAudioStreamBuilder_setSampleRate"
-            | "AAudioStreamBuilder_setChannelCount"
-            | "AAudioStreamBuilder_setFormat"
-            | "AAudioStreamBuilder_setBufferCapacityInFrames"
-            | "AAudioStreamBuilder_setBufferSizeInFrames"
-            | "AAudioStreamBuilder_setFramesPerDataCallback"
             | "AAudioStreamBuilder_setDataCallback"
             | "AAudioStreamBuilder_setErrorCallback"
-            | "AAudioStreamBuilder_setDirection"
             | "AAudioStreamBuilder_setSharingMode"
             | "AAudioStreamBuilder_setPerformanceMode"
             | "AAudioStreamBuilder_setUsage"
@@ -1961,12 +2016,34 @@ impl HleRegistry {
             | "AAudioStreamBuilder_setFormatConversionAllowed"
             | "AAudioStreamBuilder_setSampleRateConversionQuality"
             | "AAudioStreamBuilder_setSpatializationBehavior"
-            | "AAudioStreamBuilder_setIsContentSpatialized"
-            | "AAudioStreamBuilder_delete" => 0,
+            | "AAudioStreamBuilder_setIsContentSpatialized" => 0,
             "AAudioStream_read" => {
                 let id = cpu.x[0];
                 let buf = cpu.x[1];
                 let frames = cpu.x[2] as usize;
+                if self.aaudio_capture.is_input_stream(id) {
+                    let channels = self.aaudio_capture.input_channels(id).unwrap_or(2).max(1) as usize;
+                    let sample_count = frames
+                        .saturating_mul(channels)
+                        .min(8 * 1024 * 1024);
+                    let mut samples = vec![0i16; sample_count];
+                    let now_ms = self.clock_origin.elapsed().as_millis() as u64;
+                    let rc = self.aaudio_capture.read_input_stream(id, &mut samples, now_ms);
+                    if rc < 0 {
+                        return rc as i64 as u64;
+                    }
+                    let samples_returned = (rc as usize)
+                        .saturating_mul(channels)
+                        .min(sample_count);
+                    if buf != 0 && samples_returned > 0 {
+                        let mut raw = Vec::with_capacity(samples_returned * 2);
+                        for sample in &samples[..samples_returned] {
+                            raw.extend_from_slice(&sample.to_le_bytes());
+                        }
+                        let _ = mem.write_bytes(buf, &raw);
+                    }
+                    return rc as u64;
+                }
                 match self.audio.streams.get(&id) {
                     Some(s) => {
                         let byte_len = frames
@@ -1988,13 +2065,19 @@ impl HleRegistry {
                     (-899i64) as u64
                 }
             }
-            "AAudioStream_requestStop" => match self.audio.streams.get_mut(&cpu.x[0]) {
-                Some(s) => {
-                    s.started = false;
-                    0
+            "AAudioStream_requestStop" => {
+                let id = cpu.x[0];
+                if self.aaudio_capture.is_input_stream(id) {
+                    let _ = self.aaudio_capture.stop_input_stream(id);
                 }
-                None => (-899i64) as u64,
-            },
+                match self.audio.streams.get_mut(&id) {
+                    Some(s) => {
+                        s.started = false;
+                        0
+                    }
+                    None => (-899i64) as u64,
+                }
+            }
             "AAudioStream_waitForStateChange" => {
                 let id = cpu.x[0];
                 let next_ptr = cpu.x[2];
@@ -2022,7 +2105,9 @@ impl HleRegistry {
                 Some(s) => s.frames_written,
                 None => 0,
             },
-            "AAudioStream_getFramesRead" => 0,
+            "AAudioStream_getFramesRead" => {
+                self.aaudio_capture.frames_read(cpu.x[0]).unwrap_or(0)
+            }
             "AAudioStream_getSampleRate" => match self.audio.streams.get(&cpu.x[0]) {
                 Some(s) => s.sample_rate as u64,
                 None => 0,

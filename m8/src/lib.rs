@@ -7,6 +7,7 @@ pub mod apk_native;
 pub mod app_services;
 pub mod app_store;
 pub mod arm64_jit;
+pub mod audio_capture;
 pub mod audio_host;
 pub mod elf64;
 pub mod frame_pacer;
