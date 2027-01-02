@@ -12,15 +12,21 @@ use crate::audio_host::HostAudioOutput;
 use crate::game_runtime::{AudioState, InputEvent, InputQueueState, PthreadState, AINPUT_EVENT_TYPE_KEY, AINPUT_EVENT_TYPE_MOTION};
 use crate::gpu_hw::HardwareGpu;
 use crate::jni_bridge::JniGuestState;
-use crate::media_codec::{MediaCodecState, MediaMuxerState, SurfaceTextureState};
+use crate::media_codec::{
+    CodecBridge, MediaCodecState as MediaPipelineState, MediaMuxerState,
+    SurfaceTextureState,
+};
 use crate::memory::GuestMemory;
 use crate::native_activity::{ConfigState, LooperState, NativeActivityState};
 use crate::net_http::{HttpClientState, PushMessageQueue};
 use crate::sqlite_store::SqliteEngine;
+use crate::thread_runtime::{
+    FutexWaitResult, SharedGuestMemory as ThreadSharedGuestMemory, ThreadError, ThreadRuntime,
+};
 use crate::ui_canvas::ViewTree;
 use crate::vulkan_hw::VulkanHostBridge;
 use std::collections::HashMap;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct OpenAsset {
     data: Vec<u8>,
@@ -57,30 +63,279 @@ struct MediaFormatState {
     values: Vec<(String, FormatValue)>,
 }
 
+const HLE_CODEC_BUFFER_CAP: usize = 256 * 1024;
+
 struct MediaCodecState {
     mime: String,
+    is_encoder: bool,
     format: Option<u64>,
     started: bool,
     input_va: Vec<u64>,
     output_va: Vec<u64>,
+    output_cap: Vec<usize>,
     eos_pending: bool,
     eos_delivered: bool,
     input_dequeued: u64,
+    bridge: CodecBridge,
 }
 
 impl MediaCodecState {
-    fn new(mime: String) -> Self {
+    fn new(mime: String, is_encoder: bool) -> Self {
+        let bridge = CodecBridge::new(&mime, is_encoder);
         Self {
             mime,
+            is_encoder,
             format: None,
             started: false,
             input_va: Vec::new(),
             output_va: Vec::new(),
+            output_cap: Vec::new(),
             eos_pending: false,
             eos_delivered: false,
             input_dequeued: 0,
+            bridge,
         }
     }
+
+    fn slot_va(&mut self, is_input: bool, idx: usize, mem: &mut GuestMemory) -> u64 {
+        let slots = if is_input {
+            &mut self.input_va
+        } else {
+            &mut self.output_va
+        };
+        while slots.len() <= idx {
+            slots.push(0);
+        }
+        if slots[idx] == 0 {
+            slots[idx] = mem.malloc_simple(HLE_CODEC_BUFFER_CAP as u64);
+        }
+        slots[idx]
+    }
+
+    fn output_slot_va(&mut self, idx: usize, need: usize, mem: &mut GuestMemory) -> (u64, usize) {
+        while self.output_va.len() <= idx {
+            self.output_va.push(0);
+            self.output_cap.push(0);
+        }
+        let current_cap = self.output_cap[idx];
+        if self.output_va[idx] == 0 || current_cap < need {
+            let cap = need.max(HLE_CODEC_BUFFER_CAP);
+            self.output_va[idx] = mem.malloc_simple(cap as u64);
+            self.output_cap[idx] = cap;
+        }
+        (self.output_va[idx], self.output_cap[idx])
+    }
+}
+
+struct ThreadBridge {
+    runtime: ThreadRuntime,
+    authoritative_memory: bool,
+}
+
+fn read_timespec_guest(mem: &GuestMemory, va: u64) -> Option<Duration> {
+    if va == 0 {
+        return None;
+    }
+    let secs = mem.read_u64(va).ok()?;
+    let nsecs = mem.read_u64(va + 8).ok()?;
+    Some(
+        Duration::from_secs(secs)
+            .saturating_add(Duration::from_nanos(nsecs.min(999_999_999))),
+    )
+}
+
+fn thread_join_error_code(err: &ThreadError) -> u64 {
+    match err {
+        ThreadError::InvalidThread(_) | ThreadError::Detached(_) => 3,
+        _ => 22,
+    }
+}
+
+/// Try to serve a thread/synchronisation symbol through the real
+/// `ThreadRuntime`. `allow_spawn` gates `pthread_create`/`join`/`detach` so a
+/// registry that only borrowed the runtime for sync tables never spawns guest
+/// code against memory the runtime does not own.
+fn handle_runtime_symbol(
+    rt: &ThreadRuntime,
+    authoritative: bool,
+    allow_spawn: bool,
+    symbol: &str,
+    cpu: &mut Arm64CpuState,
+    mem: Option<&mut GuestMemory>,
+) -> Option<u64> {
+    let tid = rt.current_tid().unwrap_or(1);
+    let write_u64 = |target: u64, val: u64, mem: &mut Option<&mut GuestMemory>| {
+        if target == 0 {
+            return;
+        }
+        if authoritative {
+            let _ = rt.memory().write_u64(target, val);
+        } else if let Some(m) = mem.as_deref_mut() {
+            let _ = m.write_u64(target, val);
+        }
+    };
+    let read_timespec = |target: u64, mem: &Option<&mut GuestMemory>| -> Option<Duration> {
+        if authoritative {
+            rt.memory().with(|m| read_timespec_guest(m, target))
+        } else {
+            mem.as_deref().and_then(|m| read_timespec_guest(m, target))
+        }
+    };
+
+    let ret = match symbol {
+        "pthread_create" if allow_spawn => {
+            let out_tid = cpu.x[0];
+            let entry_va = cpu.x[2];
+            let arg = cpu.x[3];
+            let child = rt.spawn_guest(entry_va, arg);
+            let mut mem = mem;
+            write_u64(out_tid, child, &mut mem);
+            0
+        }
+        "pthread_join" if allow_spawn => {
+            let target = cpu.x[0];
+            let retval_out = cpu.x[1];
+            match rt.join(target) {
+                Ok(rv) => {
+                    let mut mem = mem;
+                    write_u64(retval_out, rv, &mut mem);
+                    0
+                }
+                Err(err) => thread_join_error_code(&err),
+            }
+        }
+        "pthread_detach" if allow_spawn => match rt.detach(cpu.x[0]) {
+            Ok(()) => 0,
+            Err(_) => 3,
+        },
+        "pthread_self" => tid,
+        "pthread_equal" => u64::from(cpu.x[0] == cpu.x[1]),
+        "pthread_mutex_init" => {
+            rt.mutexes().init(cpu.x[0]);
+            0
+        }
+        "pthread_mutex_lock" => {
+            rt.mutexes().lock(cpu.x[0], tid);
+            0
+        }
+        "pthread_mutex_trylock" => {
+            if rt.mutexes().try_lock(cpu.x[0], tid) {
+                0
+            } else {
+                16
+            }
+        }
+        "pthread_mutex_unlock" => u64::from(!rt.mutexes().unlock(cpu.x[0], tid)),
+        "pthread_mutex_destroy" => {
+            let _ = rt.mutexes().destroy(cpu.x[0]);
+            0
+        }
+        "pthread_cond_init" => {
+            rt.condvars().init(cpu.x[0]);
+            0
+        }
+        "pthread_cond_destroy" => {
+            let _ = rt.condvars().destroy(cpu.x[0]);
+            0
+        }
+        "pthread_cond_signal" => {
+            let _ = rt.condvars().signal(cpu.x[0]);
+            0
+        }
+        "pthread_cond_broadcast" => {
+            let _ = rt.condvars().broadcast(cpu.x[0]);
+            0
+        }
+        "pthread_cond_wait" => match rt.condvars().wait(cpu.x[0], rt.mutexes(), cpu.x[1], tid) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        },
+        "pthread_cond_timedwait" => {
+            let timeout = read_timespec(cpu.x[2], &mem);
+            match timeout {
+                Some(d) => {
+                    match rt
+                        .condvars()
+                        .wait_timeout(cpu.x[0], rt.mutexes(), cpu.x[1], tid, d)
+                    {
+                        Ok(true) => 0,
+                        Ok(false) => 110,
+                        Err(_) => 1,
+                    }
+                }
+                None => match rt.condvars().wait(cpu.x[0], rt.mutexes(), cpu.x[1], tid) {
+                    Ok(()) => 0,
+                    Err(_) => 1,
+                },
+            }
+        }
+        "pthread_key_create" => {
+            let key = rt.tls().key_create_with_destructor(cpu.x[1]);
+            if cpu.x[0] != 0 {
+                let mut mem = mem;
+                let target = cpu.x[0];
+                if authoritative {
+                    let _ = rt.memory().write_u32(target, key);
+                } else if let Some(m) = mem.as_deref_mut() {
+                    let _ = m.write_u32(target, key);
+                }
+            }
+            0
+        }
+        "pthread_key_delete" => {
+            let _ = rt.tls().key_delete(cpu.x[0] as u32);
+            0
+        }
+        "pthread_setspecific" => {
+            if rt.tls().set_specific(tid, cpu.x[0] as u32, cpu.x[1]) {
+                0
+            } else {
+                22
+            }
+        }
+        "pthread_getspecific" => rt.tls().get_specific(tid, cpu.x[0] as u32),
+        "sched_yield" => {
+            std::thread::yield_now();
+            0
+        }
+        "usleep" => {
+            std::thread::sleep(Duration::from_micros(cpu.x[0].min(60_000_000)));
+            0
+        }
+        "nanosleep" => {
+            if let Some(d) = read_timespec(cpu.x[0], &mem) {
+                std::thread::sleep(d.min(Duration::from_secs(60)));
+            }
+            0
+        }
+        "futex_wait" | "__futex_wait" | "guest_futex_wait" if authoritative => {
+            let addr = cpu.x[0];
+            let expected = cpu.x[1] as u32;
+            let timeout_ms = cpu.x[2];
+            let res = if timeout_ms == 0 || timeout_ms == u64::MAX {
+                rt.futex().wait(rt.memory(), addr, expected)
+            } else {
+                rt.futex()
+                    .wait_timeout(rt.memory(), addr, expected, Duration::from_millis(timeout_ms))
+            };
+            match res {
+                Ok(FutexWaitResult::Woken) => 0,
+                Ok(FutexWaitResult::Mismatch(_)) => 11,
+                Ok(FutexWaitResult::TimedOut) => 110,
+                Err(_) => 22,
+            }
+        }
+        "futex_wake" | "__futex_wake" | "guest_futex_wake" if authoritative => {
+            let count = if cpu.x[1] == 0 {
+                usize::MAX
+            } else {
+                cpu.x[1].min(usize::MAX as u64) as usize
+            };
+            rt.futex().wake(cpu.x[0], count) as u64
+        }
+        _ => return None,
+    };
+    Some(ret)
 }
 
 #[derive(Default)]
@@ -102,7 +357,7 @@ pub struct HleRegistry {
     pub looper: LooperState,
     pub config: ConfigState,
     pub activity: NativeActivityState,
-    pub media_codec: MediaCodecState,
+    pub media_codec: MediaPipelineState,
     pub surface_tex: SurfaceTextureState,
     pub media_muxer: MediaMuxerState,
     pub providers: ContentProviderRegistry,
@@ -146,6 +401,7 @@ pub struct HleRegistry {
     next_media_codec: u64,
     media_extractors: HashMap<u64, MediaExtractorState>,
     next_media_extractor: u64,
+    thread_bridge: Option<ThreadBridge>,
 }
 
 impl Default for HleRegistry {
@@ -169,7 +425,7 @@ impl HleRegistry {
             looper: LooperState::new(),
             config: ConfigState::new(),
             activity: NativeActivityState::new(),
-            media_codec: MediaCodecState::new(),
+            media_codec: MediaPipelineState::new(),
             surface_tex: SurfaceTextureState::new(),
             media_muxer: MediaMuxerState::new(),
             providers: ContentProviderRegistry::new(),
@@ -213,7 +469,82 @@ impl HleRegistry {
             next_media_codec: 1,
             media_extractors: HashMap::new(),
             next_media_extractor: 1,
+            thread_bridge: None,
         }
+    }
+
+    /// Attach a real OS-thread runtime for the pthread/synchronisation
+    /// thunks. Synchronisation tables (mutex/condvar/TLS) are shared with the
+    /// runtime; guest thread creation stays cooperative unless the runtime was
+    /// also given the authoritative shared guest memory (see
+    /// [`Self::with_shared_memory`] and [`Self::attach_shared_thread_runtime`]).
+    pub fn attach_thread_runtime(&mut self, rt: ThreadRuntime) {
+        self.thread_bridge = Some(ThreadBridge {
+            runtime: rt,
+            authoritative_memory: false,
+        });
+    }
+
+    /// Attach a runtime whose [`ThreadSharedGuestMemory`] is the guest memory
+    /// this registry dispatches against; pthread symbols can then spawn real
+    /// OS threads.
+    pub fn attach_shared_thread_runtime(&mut self, rt: ThreadRuntime) {
+        self.thread_bridge = Some(ThreadBridge {
+            runtime: rt,
+            authoritative_memory: true,
+        });
+    }
+
+    pub fn with_thread_runtime(rt: ThreadRuntime) -> Self {
+        let mut reg = Self::new();
+        reg.attach_thread_runtime(rt);
+        reg
+    }
+
+    /// Build a registry backed by a runtime that owns `mem` as its
+    /// `SharedGuestMemory`. Use [`Self::dispatch_threaded`] for guest calls.
+    pub fn with_shared_memory(mem: ThreadSharedGuestMemory) -> Self {
+        let rt = ThreadRuntime::from_memory(mem);
+        let mut reg = Self::new();
+        reg.attach_shared_thread_runtime(rt);
+        reg
+    }
+
+    pub fn thread_runtime(&self) -> Option<&ThreadRuntime> {
+        self.thread_bridge.as_ref().map(|b| &b.runtime)
+    }
+
+    pub fn thread_memory_shared(&self) -> bool {
+        self.thread_bridge
+            .as_ref()
+            .map(|b| b.authoritative_memory)
+            .unwrap_or(false)
+    }
+
+    pub fn detach_thread_runtime(&mut self) {
+        self.thread_bridge = None;
+    }
+
+    /// Dispatch one symbol against the attached runtime's shared memory.
+    /// Thread primitives (create/join/detach/mutex/condvar/TLS/futex) run on
+    /// the real runtime, everything else locks the shared memory and falls
+    /// back to the regular [`Self::dispatch`] path. Returns `false` when no
+    /// runtime is attached.
+    pub fn dispatch_threaded(&mut self, symbol: &str, cpu: &mut Arm64CpuState) -> bool {
+        let Some(bridge) = self.thread_bridge.as_ref() else {
+            return false;
+        };
+        let rt = bridge.runtime.clone();
+        // Thread primitives are handled before taking the guest memory lock so
+        // blocking calls (join / condvar / futex) never stall worker threads.
+        if let Some(ret) = handle_runtime_symbol(&rt, true, true, symbol, cpu, None) {
+            cpu.x[0] = ret;
+            return true;
+        }
+        rt.memory().with_mut(|mem| {
+            self.dispatch(symbol, cpu, mem, None, None);
+        });
+        true
     }
 
     fn set_errno(&mut self, mem: &mut GuestMemory, val: i32) {
@@ -377,6 +708,21 @@ impl HleRegistry {
         self.call_count += 1;
         if symbol.starts_with("jni::") {
             if let Some(res) = self.jni.dispatch(symbol, cpu, mem) {
+                cpu.x[0] = res;
+                return;
+            }
+        }
+        if let Some(bridge) = self.thread_bridge.as_ref() {
+            let rt = bridge.runtime.clone();
+            let authoritative = bridge.authoritative_memory;
+            if let Some(res) = handle_runtime_symbol(
+                &rt,
+                authoritative,
+                authoritative,
+                symbol,
+                cpu,
+                Some(&mut *mem),
+            ) {
                 cpu.x[0] = res;
                 return;
             }
@@ -2407,20 +2753,7 @@ impl HleRegistry {
             }
             "AHardwareBuffer_release" => 0,
 
-            // libmediandk.so (AMediaCodec / AMediaMuxer)
-            "AMediaCodec_createDecoderByType" => {
-                let mime = mem.read_cstr(cpu.x[0], 128).unwrap_or_default();
-                self.media_codec.create_decoder(&mime)
-            }
-            "AMediaCodec_configure" => {
-                self.media_codec.configure(cpu.x[0], 1280, 720) as i64 as u64
-            }
-            "AMediaCodec_start" => self.media_codec.start(cpu.x[0]) as i64 as u64,
-            "AMediaCodec_stop" => self.media_codec.stop(cpu.x[0]) as i64 as u64,
-            "AMediaCodec_delete" => {
-                self.media_codec.delete(cpu.x[0]);
-                0
-            }
+            // libmediandk.so (AMediaMuxer)
             "AMediaMuxer_new" => {
                 let out = std::env::temp_dir().join(format!("minidex_muxer_{}.mp4", self.call_count));
                 self.media_muxer.create(out)
@@ -2462,6 +2795,12 @@ impl HleRegistry {
                 }
             }
             "sqlite3_close" => self.sqlite.close(cpu.x[0]) as i64 as u64,
+            "sqlite3_libversion" => {
+                let v = crate::tls_sqlite::sqlite_version().to_string();
+                self.guest_string(mem, &v)
+            }
+            "sqlite3_libversion_number" => crate::tls_sqlite::sqlite_version_number() as i64 as u64,
+            "sqlite3_free" => 0,
 
             // libandroid.so (ANativeWindow + ALooper + AConfiguration + ANativeActivity + AAssetManager)
             "ALooper_prepare" => self.looper.prepare(cpu.x[0] as i32),
@@ -2852,7 +3191,9 @@ impl HleRegistry {
                 } else {
                     let h = self.next_media_codec;
                     self.next_media_codec += 1;
-                    self.media_codecs.insert(h, MediaCodecState::new(mime));
+                    let is_encoder = symbol == "AMediaCodec_createEncoderByType";
+                    self.media_codecs
+                        .insert(h, MediaCodecState::new(mime, is_encoder));
                     h
                 }
             }
@@ -2863,11 +3204,34 @@ impl HleRegistry {
             "AMediaCodec_configure" => {
                 let codec = cpu.x[0];
                 let fmt = cpu.x[1];
+                let flags = cpu.x[4] as u32;
+                let width = match self.format_get(fmt, "width") {
+                    Some(FormatValue::Int(v)) if v > 0 => v.min(16_384) as u32,
+                    _ => 0,
+                };
+                let height = match self.format_get(fmt, "height") {
+                    Some(FormatValue::Int(v)) if v > 0 => v.min(16_384) as u32,
+                    _ => 0,
+                };
+                let bitrate = match self.format_get(fmt, "bitrate") {
+                    Some(FormatValue::Int(v)) if v > 0 => Some(v.min(u32::MAX as i64) as u32),
+                    _ => None,
+                };
+                let frame_rate = match self.format_get(fmt, "frame-rate") {
+                    Some(FormatValue::Float(f)) if f > 0.0 => Some(f),
+                    _ => None,
+                };
                 match self.media_codecs.get_mut(&codec) {
                     Some(c) => {
                         if fmt != 0 {
                             c.format = Some(fmt);
                         }
+                        if (flags & 1) != 0 && !c.is_encoder {
+                            let mime = c.mime.clone();
+                            c.is_encoder = true;
+                            c.bridge = CodecBridge::new(&mime, true);
+                        }
+                        c.bridge.configure(width, height, bitrate, frame_rate);
                         0
                     }
                     None => (-10004i64) as u64,
@@ -2876,6 +3240,9 @@ impl HleRegistry {
             "AMediaCodec_start" => match self.media_codecs.get_mut(&cpu.x[0]) {
                 Some(c) => {
                     c.started = true;
+                    c.eos_pending = false;
+                    c.eos_delivered = false;
+                    c.bridge.start();
                     0
                 }
                 None => (-10004i64) as u64,
@@ -2883,6 +3250,7 @@ impl HleRegistry {
             "AMediaCodec_stop" => match self.media_codecs.get_mut(&cpu.x[0]) {
                 Some(c) => {
                     c.started = false;
+                    c.bridge.stop();
                     0
                 }
                 None => (-10004i64) as u64,
@@ -2891,6 +3259,7 @@ impl HleRegistry {
                 Some(c) => {
                     c.eos_pending = false;
                     c.eos_delivered = false;
+                    c.bridge.reset();
                     0
                 }
                 None => (-10004i64) as u64,
@@ -2907,26 +3276,18 @@ impl HleRegistry {
                 let idx = cpu.x[1] as usize;
                 let out_size = cpu.x[2];
                 let is_input = symbol == "AMediaCodec_getInputBuffer";
-                const CAP: usize = 256 * 1024;
                 if idx >= 16 {
                     0
                 } else {
                     match self.media_codecs.get_mut(&codec) {
                         Some(c) => {
-                            let slots = if is_input {
-                                &mut c.input_va
+                            let (va, cap) = if is_input {
+                                (c.slot_va(true, idx, mem), HLE_CODEC_BUFFER_CAP)
                             } else {
-                                &mut c.output_va
+                                c.output_slot_va(idx, 0, mem)
                             };
-                            while slots.len() <= idx {
-                                slots.push(0);
-                            }
-                            if slots[idx] == 0 {
-                                slots[idx] = mem.malloc_simple(CAP as u64);
-                            }
-                            let va = slots[idx];
                             if out_size != 0 {
-                                let _ = mem.write_u64(out_size, CAP as u64);
+                                let _ = mem.write_u64(out_size, cap as u64);
                             }
                             va
                         }
@@ -2943,10 +3304,31 @@ impl HleRegistry {
                 _ => (-1i64) as u64,
             },
             "AMediaCodec_queueInputBuffer" | "AMediaCodec_queueSecureInputBuffer" => {
-                match self.media_codecs.get_mut(&cpu.x[0]) {
+                let codec = cpu.x[0];
+                let idx = cpu.x[1] as usize;
+                let offset = cpu.x[2] as usize;
+                let size = cpu.x[3] as usize;
+                let pts_us = cpu.x[4] as i64;
+                let flags = cpu.x[5] as u32;
+                let mut payload = Vec::new();
+                if size > 0 && size <= HLE_CODEC_BUFFER_CAP {
+                    if let Some(c) = self.media_codecs.get(&codec) {
+                        if let Some(&va) = c.input_va.get(idx) {
+                            if va != 0 && offset.saturating_add(size) <= HLE_CODEC_BUFFER_CAP {
+                                payload = vec![0u8; size];
+                                let _ = mem.read_bytes(va + offset as u64, &mut payload);
+                            }
+                        }
+                    }
+                }
+                match self.media_codecs.get_mut(&codec) {
                     Some(c) => {
-                        if (cpu.x[5] as u32 & 4) != 0 {
+                        if !payload.is_empty() {
+                            c.bridge.queue_input(&payload, pts_us);
+                        }
+                        if (flags & 4) != 0 {
                             c.eos_pending = true;
+                            c.bridge.signal_eos();
                         }
                         0
                     }
@@ -2956,21 +3338,46 @@ impl HleRegistry {
             "AMediaCodec_dequeueOutputBuffer" => {
                 let codec = cpu.x[0];
                 let info_ptr = cpu.x[1];
-                match self.media_codecs.get_mut(&codec) {
-                    Some(c) => {
-                        if c.eos_pending && !c.eos_delivered {
-                            c.eos_delivered = true;
-                            if info_ptr != 0 {
-                                let mut info = [0u8; 24];
-                                info[16..20].copy_from_slice(&4u32.to_le_bytes());
-                                let _ = mem.write_bytes(info_ptr, &info);
-                            }
-                            0
-                        } else {
-                            (-1i64) as u64
-                        }
+                let sample = self
+                    .media_codecs
+                    .get_mut(&codec)
+                    .and_then(|c| c.bridge.next_output());
+                if let Some(sample) = sample {
+                    let idx = 0usize;
+                    let (va, _cap) = match self.media_codecs.get_mut(&codec) {
+                        Some(c) => c.output_slot_va(idx, sample.data.len(), mem),
+                        None => (0, 0),
+                    };
+                    if va != 0 && !sample.data.is_empty() {
+                        let _ = mem.write_bytes(va, &sample.data);
                     }
-                    None => (-10004i64) as u64,
+                    if info_ptr != 0 {
+                        let mut info = [0u8; 24];
+                        info[0..4].copy_from_slice(&0i32.to_le_bytes());
+                        info[4..8].copy_from_slice(&(sample.data.len() as i32).to_le_bytes());
+                        info[8..16].copy_from_slice(&sample.pts_us.to_le_bytes());
+                        let flags: u32 = u32::from(sample.keyframe);
+                        info[16..20].copy_from_slice(&flags.to_le_bytes());
+                        let _ = mem.write_bytes(info_ptr, &info);
+                    }
+                    idx as u64
+                } else {
+                    match self.media_codecs.get_mut(&codec) {
+                        Some(c) => {
+                            if c.eos_pending && !c.eos_delivered {
+                                c.eos_delivered = true;
+                                if info_ptr != 0 {
+                                    let mut info = [0u8; 24];
+                                    info[16..20].copy_from_slice(&4u32.to_le_bytes());
+                                    let _ = mem.write_bytes(info_ptr, &info);
+                                }
+                                0
+                            } else {
+                                (-1i64) as u64
+                            }
+                        }
+                        None => (-10004i64) as u64,
+                    }
                 }
             }
             "AMediaCodec_getOutputFormat" => self.codec_output_format(cpu.x[0]),
@@ -2984,6 +3391,7 @@ impl HleRegistry {
             "AMediaCodec_signalEndOfInputStream" => match self.media_codecs.get_mut(&cpu.x[0]) {
                 Some(c) => {
                     c.eos_pending = true;
+                    c.bridge.signal_eos();
                     0
                 }
                 None => (-10004i64) as u64,

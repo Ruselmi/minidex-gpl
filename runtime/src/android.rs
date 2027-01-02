@@ -228,10 +228,15 @@ fn fault_to_string(vm: &Vm, f: Fault) -> String {
                 Some(Value::Null) | None => None,
                 Some(d) => Some(vm.value_text(&d)),
             };
-            match message {
+            let mut text = match message {
                 Some(m) if !m.is_empty() => format!("uncaught exception {class}: {m}"),
                 _ => format!("uncaught exception {class}"),
+            };
+            for frame in vm.exception_stack_frames(&v) {
+                text.push_str("\n\tat ");
+                text.push_str(&frame);
             }
+            text
         }
         Fault::Err(e) => e,
     }
@@ -477,6 +482,22 @@ fn build_intent(vm: &mut Vm, extras: &IntentExtras) -> Result<Value, String> {
         "()V",
         &[intent.clone()],
     )?;
+    let action = vm.make_string("android.intent.action.MAIN".to_string());
+    call(
+        vm,
+        "Landroid/content/Intent;",
+        "setAction",
+        "(Ljava/lang/String;)Landroid/content/Intent;",
+        &[intent.clone(), action],
+    )?;
+    let category = vm.make_string("android.intent.category.LAUNCHER".to_string());
+    call(
+        vm,
+        "Landroid/content/Intent;",
+        "addCategory",
+        "(Ljava/lang/String;)Landroid/content/Intent;",
+        &[intent.clone(), category],
+    )?;
     for (key, value) in extras.iter() {
         let key_val = vm.make_string(key.clone());
         match value {
@@ -584,37 +605,23 @@ impl<'w> AppSession<'w> {
             vm.attach_resources(resources);
         }
         let desc = format!("L{};", activity_name.replace('.', "/"));
-        let activity = new_object(&mut vm, &desc)?;
-        let mut rooted = vec![object_id(&activity)];
-        vm.add_root(&activity);
+        let mut activity_class = desc;
+        let mut activity = new_activity(&mut vm, &activity_class, &manifest.package)?;
+        let mut rooted = Vec::new();
+        root_value_in(&mut vm, &mut rooted, &activity);
+
+        // Every launch carries the standard MAIN/LAUNCHER Intent, matching
+        // what Android delivers to a launcher Activity.
+        let extras = intent_extras.unwrap_or_default();
+        let intent = build_intent(&mut vm, &extras)?;
+        root_value_in(&mut vm, &mut rooted, &intent);
         call(
             &mut vm,
-            &desc,
-            "<init>",
-            "()V",
-            &[activity.clone()],
+            &activity_class,
+            "setIntent",
+            "(Landroid/content/Intent;)V",
+            &[activity.clone(), intent],
         )?;
-        vm.set_string_field(
-            &activity,
-            "Landroid/content/Context;->packageName:Ljava/lang/String;",
-            &manifest.package,
-        );
-
-        if let Some(extras) = intent_extras {
-            let intent = build_intent(&mut vm, &extras)?;
-            let id = object_id(&intent);
-            if !rooted.contains(&id) {
-                rooted.push(id);
-                vm.add_root(&intent);
-            }
-            call(
-                &mut vm,
-                &desc,
-                "setIntent",
-                "(Landroid/content/Intent;)V",
-                &[activity.clone(), intent],
-            )?;
-        }
 
         let state_arg = match state {
             StateInput::FreshBundle => Some(new_bundle(&mut vm)?),
@@ -622,11 +629,7 @@ impl<'w> AppSession<'w> {
             StateInput::Saved(Some(saved)) => Some(state_to_bundle(&mut vm, &saved)?),
         };
         if let Some(bundle) = &state_arg {
-            let id = object_id(bundle);
-            if !rooted.contains(&id) {
-                rooted.push(id);
-                vm.add_root(bundle);
-            }
+            root_value_in(&mut vm, &mut rooted, bundle);
         }
         let state_value = state_arg.unwrap_or(Value::Null);
 
@@ -635,17 +638,53 @@ impl<'w> AppSession<'w> {
         // onCreate threw.
         call(
             &mut vm,
-            &desc,
+            &activity_class,
             "onCreate",
             "(Landroid/os/Bundle;)V",
             &[activity.clone(), state_value],
         )?;
-        call(&mut vm, &desc, "onStart", "()V", &[activity.clone()])?;
-        call(&mut vm, &desc, "onResume", "()V", &[activity.clone()])?;
+        call(&mut vm, &activity_class, "onStart", "()V", &[activity.clone()])?;
+        call(&mut vm, &activity_class, "onResume", "()V", &[activity.clone()])?;
+
+        // Follow in-app `startActivity(Intent)` trampolines (a launcher
+        // Activity that immediately forwards to the real Activity).
+        for _ in 0..8 {
+            let Some((class_name, next_intent)) = vm.take_pending_launch() else {
+                break;
+            };
+            let next_desc = format!("L{};", class_name.replace('.', "/"));
+            if !vm.has_class(&next_desc) {
+                break;
+            }
+            root_value_in(&mut vm, &mut rooted, &next_intent);
+            let next = new_activity(&mut vm, &next_desc, &manifest.package)?;
+            root_value_in(&mut vm, &mut rooted, &next);
+            call(
+                &mut vm,
+                &next_desc,
+                "setIntent",
+                "(Landroid/content/Intent;)V",
+                &[next.clone(), next_intent],
+            )?;
+            let bundle = new_bundle(&mut vm)?;
+            root_value_in(&mut vm, &mut rooted, &bundle);
+            call(
+                &mut vm,
+                &next_desc,
+                "onCreate",
+                "(Landroid/os/Bundle;)V",
+                &[next.clone(), bundle],
+            )?;
+            call(&mut vm, &next_desc, "onStart", "()V", &[next.clone()])?;
+            call(&mut vm, &next_desc, "onResume", "()V", &[next.clone()])?;
+            activity = next;
+            activity_class = next_desc;
+        }
+
         Ok(AppSession {
             vm,
             manifest,
-            activity_class: desc,
+            activity_class,
             activity,
             lifecycle: LifecycleState::Resumed,
             rooted,
@@ -780,6 +819,25 @@ fn object_id(v: &Value) -> usize {
     match v {
         Value::Object(o) => Rc::as_ptr(o) as usize,
         _ => 0,
+    }
+}
+
+fn new_activity(vm: &mut Vm, desc: &str, package: &str) -> Result<Value, String> {
+    let activity = new_object(vm, desc)?;
+    call(vm, desc, "<init>", "()V", &[activity.clone()])?;
+    vm.set_string_field(
+        &activity,
+        "Landroid/content/Context;->packageName:Ljava/lang/String;",
+        package,
+    );
+    Ok(activity)
+}
+
+fn root_value_in(vm: &mut Vm, rooted: &mut Vec<usize>, v: &Value) {
+    let id = object_id(v);
+    if !rooted.contains(&id) {
+        rooted.push(id);
+        vm.add_root(v);
     }
 }
 

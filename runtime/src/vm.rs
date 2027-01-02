@@ -555,6 +555,7 @@ struct M7Host {
     editors: HashMap<usize, M7Editor>,
     data_dir: Option<PathBuf>,
     json: HashMap<usize, crate::storage::JsonValue>,
+    clipboard: Option<String>,
 }
 
 pub struct Vm<'w> {
@@ -587,6 +588,7 @@ pub struct Vm<'w> {
     field_hits: Cell<u64>,
     field_misses: Cell<u64>,
     m7: M7Host,
+    pending_launch: Option<Value>,
 }
 
 impl<'w> Vm<'w> {
@@ -625,6 +627,7 @@ impl<'w> Vm<'w> {
             field_hits: Cell::new(0),
             field_misses: Cell::new(0),
             m7: M7Host::default(),
+            pending_launch: None,
         }
     }
 
@@ -654,6 +657,45 @@ impl<'w> Vm<'w> {
     /// a manifest they stay inert and the bundled Java stubs keep charge.
     pub fn attach_manifest(&mut self, manifest: Manifest) {
         self.manifest = Some(manifest);
+    }
+
+    /// True when a class descriptor is present in any loaded DEX.
+    pub fn has_class(&self, desc: &str) -> bool {
+        self.find_class_any(desc).is_some()
+    }
+
+    /// Pop an explicit in-app `startActivity(Intent)` recorded by the host
+    /// native. Returns the target class name and the originating Intent.
+    pub fn take_pending_launch(&mut self) -> Option<(String, Value)> {
+        let intent = self.pending_launch.take()?;
+        let Some(component) = self.explicit_intent_component(&intent) else {
+            let _ = writeln!(
+                self.out,
+                "W/MINIDEX: pending launch intent has no explicit component"
+            );
+            return None;
+        };
+        let (_, cls) = component.split_once('/')?;
+        Some((cls.to_string(), intent))
+    }
+
+    /// Formatted `Class.method(Unknown Source)` frames captured when an
+    /// exception was thrown (empty when it was never thrown).
+    pub fn exception_stack_frames(&self, exc: &Value) -> Vec<String> {
+        let Value::Object(o) = exc else {
+            return Vec::new();
+        };
+        let frames = {
+            let ob = o.borrow();
+            match ob.fields.get("stackTrace") {
+                Some(Value::Object(arr)) => arr.borrow().array.clone().unwrap_or_default(),
+                _ => Vec::new(),
+            }
+        };
+        frames
+            .iter()
+            .map(|f| self.stack_trace_element_text(f))
+            .collect()
     }
 
     pub fn apk(&self) -> Option<&Apk> {
@@ -5512,6 +5554,118 @@ impl<'w> Vm<'w> {
         if receiver == "Lorg/json/JSONObject;" || receiver == "Lorg/json/JSONArray;" {
             return self.m7_json_native(&args[0], name, proto, args);
         }
+        if self.is_assignable(&receiver, "Landroid/app/Activity;")
+            && name == "findViewById"
+            && proto == "(I)Landroid/view/View;"
+        {
+            let id = match args.get(1) {
+                Some(Value::Int(i)) => *i,
+                Some(Value::Long(l)) => *l as i32,
+                _ => return Ok(None),
+            };
+            let content = self
+                .get_object_field(
+                    &args[0],
+                    "Landroid/app/Activity;->contentView:Landroid/view/View;",
+                )
+                .unwrap_or(Value::Null);
+            if id as u32 == 0x0102_0002 {
+                return Ok(Some(Some(content)));
+            }
+            let found = match &content {
+                Value::Object(o) => {
+                    let cls = o.borrow().class.clone();
+                    self.call_method(
+                        &cls,
+                        "findViewById",
+                        "(I)Landroid/view/View;",
+                        &[content.clone(), Value::Int(id)],
+                    )?
+                    .unwrap_or(Value::Null)
+                }
+                _ => Value::Null,
+            };
+            if matches!(found, Value::Null) {
+                let _ = writeln!(
+                    self.out,
+                    "W/MINIDEX: Activity.findViewById(0x{:08x}) -> null",
+                    id as u32
+                );
+            }
+            return Ok(Some(Some(found)));
+        }
+        if self.is_assignable(&receiver, "Landroid/app/Dialog;") {
+            match (name, proto) {
+                ("setContentView", "(I)V") => {
+                    self.native_dialog_set_content_view(args)?;
+                    return Ok(Some(Some(Value::Null)));
+                }
+                ("findViewById", "(I)Landroid/view/View;") => {
+                    let id = match args.get(1) {
+                        Some(Value::Int(i)) => *i,
+                        Some(Value::Long(l)) => *l as i32,
+                        _ => return Ok(None),
+                    };
+                    let content = self
+                        .get_object_field(
+                            &args[0],
+                            "Landroid/app/Dialog;->contentView:Landroid/view/View;",
+                        )
+                        .unwrap_or(Value::Null);
+                    let found = match &content {
+                        Value::Object(o) => {
+                            let cls = o.borrow().class.clone();
+                            self.call_method(
+                                &cls,
+                                "findViewById",
+                                "(I)Landroid/view/View;",
+                                &[content.clone(), Value::Int(id)],
+                            )?
+                            .unwrap_or(Value::Null)
+                        }
+                        _ => Value::Null,
+                    };
+                    if matches!(found, Value::Null) {
+                        let _ = writeln!(
+                            self.out,
+                            "W/MINIDEX: Dialog.findViewById(0x{:08x}) -> null",
+                            id as u32
+                        );
+                    }
+                    return Ok(Some(Some(found)));
+                }
+                _ => {}
+            }
+        }
+        if self.is_assignable(&receiver, "Landroid/content/ClipboardManager;")
+            || self.is_assignable(&receiver, "Landroid/text/ClipboardManager;")
+        {
+            match (name, proto) {
+                ("getText", "()Ljava/lang/CharSequence;") => {
+                    let text = match &self.m7.clipboard {
+                        Some(s) => string_value(s.clone()),
+                        None => Value::Null,
+                    };
+                    return Ok(Some(Some(text)));
+                }
+                ("setText", "(Ljava/lang/CharSequence;)V") => {
+                    let s = args.get(1).map(|v| self.as_text(v)).unwrap_or_default();
+                    self.m7.clipboard = Some(s);
+                    return Ok(Some(Some(Value::Null)));
+                }
+                ("getPrimaryClip", "()Landroid/content/ClipData;") => {
+                    return Ok(Some(Some(Value::Null)));
+                }
+                ("setPrimaryClip", "(Landroid/content/ClipData;)V") => {
+                    return Ok(Some(Some(Value::Null)));
+                }
+                ("clearPrimaryClip", "()V") => {
+                    self.m7.clipboard = None;
+                    return Ok(Some(Some(Value::Null)));
+                }
+                _ => {}
+            }
+        }
         if receiver == "Landroid/content/SharedPreferencesImpl;" {
             return self.m7_shared_pref_native(&args[0], name, proto, args);
         }
@@ -5525,6 +5679,12 @@ impl<'w> Vm<'w> {
         }
         if self.is_assignable(&receiver, "Landroid/content/Context;") {
             match (name, proto) {
+                ("getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") => {
+                    if self.arg_text(args, 1) == "power" {
+                        let pm = self.new_object("Landroid/os/PowerManager;")?;
+                        return Ok(Some(Some(pm)));
+                    }
+                }
                 ("checkSelfPermission", "(Ljava/lang/String;)I")
                 | ("checkCallingOrSelfPermission", "(Ljava/lang/String;)I") => {
                     let pkg = self.m7_package(Some(&args[0]));
@@ -5618,6 +5778,28 @@ impl<'w> Vm<'w> {
             return Ok(Some(r));
         }
         if self.manifest.is_none() {
+            return Ok(None);
+        }
+        if name == "startActivity"
+            && (proto == "(Landroid/content/Intent;)V"
+                || proto == "(Landroid/content/Intent;Landroid/os/Bundle;)V")
+        {
+            if self.service_receiver_ok(class, args, "Landroid/content/Context;") {
+                if let Some(intent) = args.get(1) {
+                    if let Some(component) = self.explicit_intent_component(intent) {
+                        let target_pkg =
+                            component.split('/').next().unwrap_or_default().to_string();
+                        let class_name =
+                            component.split_once('/').map(|(_, c)| c).unwrap_or("");
+                        let class_desc = format!("L{};", class_name.replace('.', "/"));
+                        if target_pkg == self.manifest_package() || self.has_class(&class_desc) {
+                            let _ = writeln!(self.out, "I/MINIDEX: startActivity {component}");
+                            self.pending_launch = Some(intent.clone());
+                            return Ok(Some(Some(Value::Null)));
+                        }
+                    }
+                }
+            }
             return Ok(None);
         }
         match (name, proto) {
@@ -6411,6 +6593,124 @@ impl<'w> Vm<'w> {
         Fault::Exc(exc)
     }
 
+    /// Native fallbacks for framework methods that the bundled stubs omit
+    /// and real open-source APKs call during launch. Only reached after the
+    /// stub Java resolution fails, so real stubs always take precedence.
+    fn try_apk_corpus_native(
+        &mut self,
+        key: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        match key {
+            "Landroid/view/View;->setKeepScreenOn(Z)V"
+            | "Landroid/view/View;->onSizeChanged(IIII)V"
+            | "Landroid/widget/FrameLayout;->setForegroundGravity(I)V"
+            | "Landroid/widget/TextView;->setWidth(I)V"
+            | "Landroid/widget/TextView;->setHint(Ljava/lang/CharSequence;)V"
+            | "Landroid/content/IntentFilter;->addDataScheme(Ljava/lang/String;)V" => {
+                return Ok(Some(Some(Value::Null)));
+            }
+            "Landroid/widget/TextView;->getText()Ljava/lang/CharSequence;" => {
+                let recv = args.first().cloned().unwrap_or(Value::Null);
+                let text = self.text_view_string(&recv)?;
+                return Ok(Some(Some(text)));
+            }
+            "Landroid/widget/EditText;->getText()Landroid/text/Editable;"
+            | "Landroid/widget/TextView;->getEditableText()Landroid/text/Editable;" => {
+                let recv = args.first().cloned().unwrap_or(Value::Null);
+                let text = self.text_view_string(&recv)?;
+                let editable = self.new_object("Landroid/text/Editable;")?;
+                self.call_method(
+                    "Landroid/text/Editable;",
+                    "<init>",
+                    "(Ljava/lang/String;)V",
+                    &[editable.clone(), text],
+                )?;
+                return Ok(Some(Some(editable)));
+            }
+            "Landroid/graphics/Rect;->intersects(Landroid/graphics/Rect;Landroid/graphics/Rect;)Z" => {
+                let a = args.first().cloned().unwrap_or(Value::Null);
+                let b = args.get(1).cloned().unwrap_or(Value::Null);
+                let field = |vm: &Vm, obj: &Value, name: &str| -> i32 {
+                    let (_, key) =
+                        vm.resolve_instance_field("Landroid/graphics/Rect;", name, "I");
+                    vm.field_get(obj, &key)
+                        .and_then(|v| vm.int_of(&v))
+                        .unwrap_or(0)
+                };
+                let hit = field(self, &a, "left") < field(self, &b, "right")
+                    && field(self, &b, "left") < field(self, &a, "right")
+                    && field(self, &a, "top") < field(self, &b, "bottom")
+                    && field(self, &b, "top") < field(self, &a, "bottom");
+                return Ok(Some(Some(Value::Int(hit as i32))));
+            }
+            "Landroid/content/res/Resources$Theme;->resolveAttribute(ILandroid/util/TypedValue;Z)Z" => {
+                return Ok(Some(Some(Value::Int(0))));
+            }
+            "Landroid/app/Activity;->onOptionsItemSelected(Landroid/view/MenuItem;)Z" => {
+                return Ok(Some(Some(Value::Int(0))));
+            }
+            "Landroid/view/GestureDetector;-><init>(Landroid/view/GestureDetector$OnGestureListener;)V"
+            | "Landroid/view/GestureDetector;-><init>(Landroid/content/Context;Landroid/view/GestureDetector$OnGestureListener;)V"
+            | "Landroid/view/GestureDetector$SimpleOnGestureListener;-><init>()V" => {
+                if let (Some(Value::Object(recv)), Some(listener)) = (args.first(), args.last()) {
+                    if key.contains("$OnGestureListener;)V") && !key.contains("SimpleOnGesture") {
+                        recv.borrow_mut()
+                            .fields
+                            .insert("listener".into(), listener.clone());
+                    }
+                }
+                return Ok(Some(Some(Value::Null)));
+            }
+            "Landroid/view/GestureDetector;->onTouchEvent(Landroid/view/MotionEvent;)Z"
+            | "Landroid/view/GestureDetector;->onDown(Landroid/view/MotionEvent;)Z"
+            | "Landroid/view/GestureDetector;->onSingleTapUp(Landroid/view/MotionEvent;)Z" => {
+                return Ok(Some(Some(Value::Int(0))));
+            }
+            "Landroid/os/Environment;->isExternalStorageManager()Z" => {
+                return Ok(Some(Some(Value::Int(1))));
+            }
+            "Landroid/widget/ListView;->getCheckedItemPositions()Landroid/util/SparseBooleanArray;" => {
+                let arr = alloc_obj(Object {
+                    class: "Landroid/util/SparseBooleanArray;".into(),
+                    ..Default::default()
+                });
+                return Ok(Some(Some(arr)));
+            }
+            "Landroid/content/ClipData;->newRawUri(Ljava/lang/CharSequence;Landroid/net/Uri;)Landroid/content/ClipData;"
+            | "Landroid/content/ClipData;->newPlainText(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;" => {
+                let text = args.get(1).map(|v| self.as_text(v)).unwrap_or_default();
+                let clip = self.new_object("Landroid/content/ClipData;")?;
+                self.field_set(&clip, "text", string_value(text));
+                return Ok(Some(Some(clip)));
+            }
+            "Landroid/content/ClipData$Item;->getText()Ljava/lang/CharSequence;"
+            | "Landroid/content/ClipData;->getText()Ljava/lang/CharSequence;" => {
+                let text = args
+                    .first()
+                    .and_then(|v| self.get_object_field(v, "text"))
+                    .unwrap_or(Value::Null);
+                return Ok(Some(Some(text)));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn text_view_string(&mut self, recv: &Value) -> VRes<Value> {
+        if let Ok(Some(v)) = self.call_method(
+            "Landroid/widget/TextView;",
+            "getText",
+            "()Ljava/lang/String;",
+            &[recv.clone()],
+        ) {
+            return Ok(v);
+        }
+        let (_, key) =
+            self.resolve_instance_field("Landroid/widget/TextView;", "text", "Ljava/lang/String;");
+        Ok(self.field_get(recv, &key).unwrap_or(Value::Null))
+    }
+
     fn try_native_android(&mut self, key: &str, args: &[Value]) -> VRes<Option<Option<Value>>> {
         if key == "Landroid/app/Activity;->setContentView(I)V" {
             self.native_set_content_view(args)?;
@@ -6421,6 +6721,9 @@ impl<'w> Vm<'w> {
             {
                 return self.native_layout_inflate(proto, args);
             }
+        }
+        if let Some(r) = self.try_apk_corpus_native(key, args)? {
+            return Ok(Some(r));
         }
         let level = match key {
             "Landroid/util/Log;->v(Ljava/lang/String;Ljava/lang/String;)I" => "V",
@@ -6436,9 +6739,11 @@ impl<'w> Vm<'w> {
         Ok(Some(Some(Value::Int(msg.len() as i32))))
     }
 
-    fn native_set_content_view(&mut self, args: &[Value]) -> VRes<()> {
-        let activity = args.first().cloned().unwrap_or(Value::Null);
-        let layout_id = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+    fn inflate_layout_resource(
+        &mut self,
+        context: &Value,
+        layout_id: i32,
+    ) -> VRes<Value> {
         let path = match self
             .resources
             .as_ref()
@@ -6459,12 +6764,37 @@ impl<'w> Vm<'w> {
         };
         let node = crate::layout_xml::parse_layout(&bytes)
             .map_err(|e| format!("setContentView: invalid layout {path}: {e}"))?;
-        let root = crate::inflater::inflate(self, &activity, &node)
+        let root = crate::inflater::inflate(self, context, &node)
             .map_err(|e| format!("setContentView: inflate {path}: {e}"))?;
         self.add_root(&root);
+        Ok(root)
+    }
+
+    fn native_set_content_view(&mut self, args: &[Value]) -> VRes<()> {
+        let activity = args.first().cloned().unwrap_or(Value::Null);
+        let layout_id = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+        let root = self.inflate_layout_resource(&activity, layout_id)?;
         self.field_set(
             &activity,
             "Landroid/app/Activity;->contentView:Landroid/view/View;",
+            root,
+        );
+        Ok(())
+    }
+
+    fn native_dialog_set_content_view(&mut self, args: &[Value]) -> VRes<()> {
+        let dialog = args.first().cloned().unwrap_or(Value::Null);
+        let layout_id = args.get(1).map(|v| v.as_int()).transpose()?.unwrap_or(0);
+        let context = self
+            .get_object_field(
+                &dialog,
+                "Landroid/app/Dialog;->context:Landroid/content/Context;",
+            )
+            .unwrap_or_else(|| dialog.clone());
+        let root = self.inflate_layout_resource(&context, layout_id)?;
+        self.field_set(
+            &dialog,
+            "Landroid/app/Dialog;->contentView:Landroid/view/View;",
             root,
         );
         Ok(())

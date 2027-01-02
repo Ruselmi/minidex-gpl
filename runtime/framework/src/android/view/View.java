@@ -91,6 +91,7 @@ public class View {
     private android.util.SparseArray<Object> keyedTags;
     private android.view.animation.Animation animation;
     private ViewPropertyAnimator propertyAnimator;
+    private OnApplyWindowInsetsListener applyWindowInsetsListener;
 
     public View() {}
 
@@ -669,9 +670,17 @@ public class View {
 
     public void removeOnLayoutChangeListener(OnLayoutChangeListener listener) {}
 
-    public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) {}
+    public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) {
+        this.applyWindowInsetsListener = listener;
+    }
 
     public WindowInsets onApplyWindowInsets(WindowInsets insets) {
+        if (applyWindowInsetsListener != null) {
+            WindowInsets result = applyWindowInsetsListener.onApplyWindowInsets(this, insets);
+            if (result != null) {
+                return result;
+            }
+        }
         return insets;
     }
 

@@ -4,12 +4,50 @@
 //! `m8run --apk <app.apk> [--lib <name.so>]` — inspects and loads ARM64 `.so` + assets from an APK.
 
 use anyhow::Result;
+use minidex_m8::android_shell::PackageManagerState;
 use minidex_m8::apk_native::ApkNativeBundle;
-use minidex_m8::live_window::{run_live_window, LiveWindowConfig};
+use minidex_m8::app_store::AppStoreManager;
+use minidex_m8::launcher::{
+    run_headless, FakeInstallBackend, HeadlessConfig, HeadlessEvent, InstallBackend,
+    LauncherState, StoreInstallBackend,
+};
+use minidex_m8::live_window::{
+    run_live_window, run_software_window, LiveWindowConfig, SoftwareWindowConfig,
+};
 use minidex_m8::memory::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use minidex_m8::M8Runtime;
 use std::path::PathBuf;
 use std::time::Instant;
+
+fn parse_pair(s: &str) -> Option<(i32, i32)> {
+    let mut it = s.split(',').map(|p| p.trim().parse::<i32>().ok());
+    Some((it.next()??, it.next()??))
+}
+
+fn parse_triple(s: &str) -> Option<(i32, i32, i32)> {
+    let mut it = s.split(',').map(|p| p.trim().parse::<i32>().ok());
+    Some((it.next()??, it.next()??, it.next()??))
+}
+
+fn build_launcher_state(
+    offline: bool,
+    install_dir: PathBuf,
+    local_apk: Option<PathBuf>,
+    width: u32,
+    height: u32,
+) -> LauncherState {
+    let store = AppStoreManager::new();
+    let packages = PackageManagerState::new();
+    let backend: Box<dyn InstallBackend> = if offline {
+        Box::new(FakeInstallBackend::new())
+    } else {
+        Box::new(StoreInstallBackend::new())
+    };
+    let mut state = LauncherState::new(store, packages, backend, install_dir);
+    state.set_viewport(width, height);
+    state.set_local_apk(local_apk);
+    state
+}
 
 const VS_SRC: &str = "attribute vec2 aPos;\n\
 attribute vec3 aColor;\n\
@@ -337,12 +375,53 @@ fn main() -> Result<()> {
     let mut win_w = 960u32;
     let mut win_h = 640u32;
     let mut snap_out: Option<PathBuf> = None;
+    let mut out_explicit = false;
+    let mut launcher_mode = false;
+    let mut headless = false;
+    let mut offline = false;
+    let mut launcher_events: Vec<HeadlessEvent> = Vec::new();
+    let mut install_dir = PathBuf::from("m8_launcher_downloads");
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--out" if i + 1 < args.len() => {
                 out_path = PathBuf::from(&args[i + 1]);
                 snap_out = Some(out_path.clone());
+                out_explicit = true;
+                i += 2;
+            }
+            "--launcher" => {
+                launcher_mode = true;
+                i += 1;
+            }
+            "--headless" => {
+                headless = true;
+                i += 1;
+            }
+            "--offline" => {
+                offline = true;
+                i += 1;
+            }
+            "--click" if i + 1 < args.len() => {
+                if let Some((x, y)) = parse_pair(&args[i + 1]) {
+                    launcher_events.push(HeadlessEvent::Click(x, y));
+                }
+                i += 2;
+            }
+            "--hover" if i + 1 < args.len() => {
+                if let Some((x, y)) = parse_pair(&args[i + 1]) {
+                    launcher_events.push(HeadlessEvent::Hover(x, y));
+                }
+                i += 2;
+            }
+            "--scroll" if i + 1 < args.len() => {
+                if let Some((x, y, lines)) = parse_triple(&args[i + 1]) {
+                    launcher_events.push(HeadlessEvent::Scroll(x, y, lines));
+                }
+                i += 2;
+            }
+            "--install-dir" if i + 1 < args.len() => {
+                install_dir = PathBuf::from(&args[i + 1]);
                 i += 2;
             }
             "--apk" if i + 1 < args.len() => {
@@ -379,6 +458,73 @@ fn main() -> Result<()> {
             }
             _ => i += 1,
         }
+    }
+
+    if launcher_mode {
+        let mut state = build_launcher_state(
+            offline,
+            install_dir,
+            apk_path.clone(),
+            win_w,
+            win_h,
+        );
+        if headless {
+            let out = if out_explicit {
+                out_path.clone()
+            } else {
+                PathBuf::from("m8_launcher.png")
+            };
+            let cfg = HeadlessConfig {
+                width: Some(win_w),
+                height: Some(win_h),
+                events: launcher_events,
+                out_png: Some(out),
+            };
+            let report = run_headless(&mut state, &cfg)?;
+            for action in &report.actions {
+                println!("[LAUNCHER] {}", action.describe());
+            }
+            let global_status = state.status().to_string();
+            println!(
+                "[LAUNCHER] headless | clicks={} actions={} apps={} microg={} png={} status=\"{}\"",
+                report.clicks,
+                report.actions.len(),
+                report.installed_count,
+                if report.microg_enabled { "on" } else { "off" },
+                report
+                    .png_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                global_status
+            );
+            return Ok(());
+        }
+        let stats = run_software_window(
+            &mut state,
+            SoftwareWindowConfig {
+                width: win_w,
+                height: win_h,
+                vsync,
+                duration_secs,
+                snapshot_out: snap_out,
+            },
+        )?;
+        println!(
+            "[LAUNCHER] window | frames={} clicks={} hovers={} wheels={} elapsed={:.2}s renderer={} installs={}/{} apps={} microg={} status=\"{}\"",
+            stats.frames,
+            stats.clicks,
+            stats.hover_events,
+            stats.wheel_events,
+            stats.elapsed_secs,
+            stats.renderer,
+            state.installs_ok(),
+            state.installs_failed(),
+            state.packages().list_packages().len(),
+            if state.microg_enabled() { "on" } else { "off" },
+            state.status()
+        );
+        return Ok(());
     }
 
     if window_mode {

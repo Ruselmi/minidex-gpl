@@ -276,6 +276,19 @@ impl ViewTree {
         self.views.iter().find(|v| v.id == id)
     }
 
+    pub fn views(&self) -> &[ViewNode] {
+        &self.views
+    }
+
+    pub fn clear(&mut self) {
+        self.views.clear();
+    }
+
+    /// Returns the topmost view containing `(x, y)` without touching click counters.
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<&ViewNode> {
+        self.views.iter().rev().find(|v| v.rect.contains(x, y))
+    }
+
     pub fn render(&self, width: u32, height: u32) -> Bitmap {
         let mut bmp = Bitmap::new(width, height, [0x14, 0x16, 0x1B, 0xFF]);
         for view in &self.views {

@@ -501,3 +501,605 @@ impl MediaMuxerState {
         Ok(bytes.len())
     }
 }
+
+// ---------------------------------------------------------------------------
+// AMediaCodec backend bridge (Media Foundation / FFmpeg / synthetic fallback)
+// ---------------------------------------------------------------------------
+
+/// One decoded frame or encoded access unit produced by [`CodecBridge`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodecOutputSample {
+    pub data: Vec<u8>,
+    pub pts_us: i64,
+    pub keyframe: bool,
+}
+
+/// Which implementation is currently serving a [`CodecBridge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodecBackendKind {
+    /// Created but not started / configured yet.
+    Unconfigured,
+    /// Windows Media Foundation through `media_foundation`.
+    MediaFoundation,
+    /// Deterministic `media_foundation` mock backend.
+    Mock,
+    /// Dynamic FFmpeg shared libraries through `ffmpeg_bridge`.
+    Ffmpeg,
+    /// In-process deterministic fallback when no real backend is usable.
+    Synthetic,
+}
+
+impl CodecBackendKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            CodecBackendKind::Unconfigured => "unconfigured",
+            CodecBackendKind::MediaFoundation => "media_foundation",
+            CodecBackendKind::Mock => "mock",
+            CodecBackendKind::Ffmpeg => "ffmpeg",
+            CodecBackendKind::Synthetic => "synthetic",
+        }
+    }
+}
+
+enum BridgeSession {
+    Decoder(crate::media_foundation::DecoderSession),
+    Encoder(crate::media_foundation::EncoderSession),
+    FfmpegDecoder(crate::ffmpeg_bridge::Decoder),
+    FfmpegEncoder(crate::ffmpeg_bridge::Encoder),
+}
+
+fn even_dim(v: u32) -> u32 {
+    if v < 2 {
+        0
+    } else {
+        v & !1
+    }
+}
+
+fn video_codec_for(mime: &str) -> Option<(crate::media_foundation::Codec, crate::ffmpeg_bridge::VideoCodec)> {
+    let mf_codec = crate::media_foundation::Codec::from_mime_type(mime)?;
+    let ff = match mf_codec {
+        crate::media_foundation::Codec::H264 => crate::ffmpeg_bridge::VideoCodec::H264,
+        crate::media_foundation::Codec::Hevc => crate::ffmpeg_bridge::VideoCodec::Hevc,
+        crate::media_foundation::Codec::Av1 => crate::ffmpeg_bridge::VideoCodec::Av1,
+    };
+    Some((mf_codec, ff))
+}
+
+/// Stateful `AMediaCodec` decode/encode bridge.
+///
+/// The bridge owns the backend session created at `start` and turns queued
+/// input buffers into output samples that the HLE dispatcher copies into the
+/// guest output buffers. Backend selection is deliberately graceful:
+/// Windows Media Foundation first (on Windows), then FFmpeg shared libraries
+/// when present, then the deterministic `media_foundation` mock, and finally
+/// a pure synthetic generator so guest code always gets a frame or access
+/// unit back instead of failing.
+pub struct CodecBridge {
+    mime: String,
+    is_encoder: bool,
+    width: u32,
+    height: u32,
+    bitrate_bps: Option<u32>,
+    frame_rate: Option<f32>,
+    started: bool,
+    draining: bool,
+    backend: CodecBackendKind,
+    session: Option<BridgeSession>,
+    pending: VecDeque<CodecOutputSample>,
+    samples_in: u64,
+    samples_out: u64,
+    fallback_events: u64,
+    last_error: String,
+}
+
+impl CodecBridge {
+    pub fn new(mime: &str, is_encoder: bool) -> Self {
+        Self {
+            mime: mime.to_string(),
+            is_encoder,
+            width: 0,
+            height: 0,
+            bitrate_bps: None,
+            frame_rate: None,
+            started: false,
+            draining: false,
+            backend: CodecBackendKind::Unconfigured,
+            session: None,
+            pending: VecDeque::new(),
+            samples_in: 0,
+            samples_out: 0,
+            fallback_events: 0,
+            last_error: String::new(),
+        }
+    }
+
+    pub fn mime(&self) -> &str {
+        &self.mime
+    }
+
+    pub fn is_encoder(&self) -> bool {
+        self.is_encoder
+    }
+
+    pub fn is_started(&self) -> bool {
+        self.started
+    }
+
+    pub fn backend_kind(&self) -> CodecBackendKind {
+        self.backend
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    pub fn samples_in(&self) -> u64 {
+        self.samples_in
+    }
+
+    pub fn samples_out(&self) -> u64 {
+        self.samples_out
+    }
+
+    pub fn fallback_events(&self) -> u64 {
+        self.fallback_events
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn last_error(&self) -> &str {
+        &self.last_error
+    }
+
+    /// Apply the `AMediaFormat` geometry and optional encoder parameters.
+    pub fn configure(
+        &mut self,
+        width: u32,
+        height: u32,
+        bitrate_bps: Option<u32>,
+        frame_rate: Option<f32>,
+    ) {
+        self.width = width.min(crate::media_foundation::MAX_DIMENSION);
+        self.height = height.min(crate::media_foundation::MAX_DIMENSION);
+        self.bitrate_bps = bitrate_bps;
+        self.frame_rate = frame_rate;
+        self.session = None;
+        self.backend = CodecBackendKind::Unconfigured;
+    }
+
+    /// Create the backend session and begin accepting input.
+    pub fn start(&mut self) {
+        if self.started {
+            return;
+        }
+        self.started = true;
+        self.draining = false;
+        self.pending.clear();
+        self.open_backend();
+    }
+
+    fn open_backend(&mut self) {
+        self.session = None;
+        self.last_error.clear();
+        let Some((mf_codec, ff_codec)) = video_codec_for(&self.mime) else {
+            self.backend = CodecBackendKind::Synthetic;
+            return;
+        };
+        let w = even_dim(self.width);
+        let h = even_dim(self.height);
+
+        if cfg!(windows) {
+            if let Some((session, kind)) =
+                self.open_mf_session(mf_codec, w, h, crate::media_foundation::BackendKind::Auto)
+            {
+                self.session = Some(session);
+                self.backend = kind;
+                return;
+            }
+        }
+
+        if crate::ffmpeg_bridge::probe().available {
+            if let Some(session) = self.open_ffmpeg_session(ff_codec, w, h) {
+                self.session = Some(session);
+                self.backend = CodecBackendKind::Ffmpeg;
+                return;
+            }
+        }
+
+        if let Some((session, kind)) =
+            self.open_mf_session(mf_codec, w, h, crate::media_foundation::BackendKind::Mock)
+        {
+            self.session = Some(session);
+            self.backend = kind;
+            return;
+        }
+
+        self.backend = CodecBackendKind::Synthetic;
+    }
+
+    fn open_mf_session(
+        &self,
+        codec: crate::media_foundation::Codec,
+        w: u32,
+        h: u32,
+        kind: crate::media_foundation::BackendKind,
+    ) -> Option<(BridgeSession, CodecBackendKind)> {
+        use crate::media_foundation as mf;
+        if self.is_encoder {
+            if w < 2 || h < 2 {
+                return None;
+            }
+            let mut cfg = mf::EncoderConfig::new(codec, w, h);
+            if let Some(b) = self.bitrate_bps {
+                if (mf::MIN_BITRATE_BPS..=mf::MAX_BITRATE_BPS).contains(&b) {
+                    cfg = cfg.with_bitrate(b);
+                }
+            }
+            if let Some(fps) = self.frame_rate {
+                let num = fps.round() as u32;
+                if (1..=1000).contains(&num) {
+                    cfg = cfg.with_frame_rate(num, 1);
+                }
+            }
+            let session = mf::EncoderSession::with_backend(cfg, kind).ok()?;
+            let resolved = match session.backend() {
+                mf::BackendKind::MediaFoundation => CodecBackendKind::MediaFoundation,
+                _ => CodecBackendKind::Mock,
+            };
+            Some((BridgeSession::Encoder(session), resolved))
+        } else {
+            let mut cfg = mf::DecoderConfig::new(codec)
+                .with_output_format(mf::PixelFormat::Rgba);
+            if w >= 2 && h >= 2 {
+                cfg = cfg.with_size(w, h);
+            }
+            let session = mf::DecoderSession::with_backend(cfg, kind).ok()?;
+            let resolved = match session.backend() {
+                mf::BackendKind::MediaFoundation => CodecBackendKind::MediaFoundation,
+                _ => CodecBackendKind::Mock,
+            };
+            Some((BridgeSession::Decoder(session), resolved))
+        }
+    }
+
+    fn open_ffmpeg_session(
+        &self,
+        codec: crate::ffmpeg_bridge::VideoCodec,
+        w: u32,
+        h: u32,
+    ) -> Option<BridgeSession> {
+        let bridge = crate::ffmpeg_bridge::FfmpegBridge::load().ok()?;
+        if self.is_encoder {
+            if w < 2 || h < 2 || !bridge.swscale_available() {
+                return None;
+            }
+            let mut cfg = crate::ffmpeg_bridge::EncoderConfig::new(w, h);
+            if let Some(b) = self.bitrate_bps {
+                cfg.bit_rate = b as u64;
+            }
+            if let Some(fps) = self.frame_rate {
+                let n = fps.round() as i32;
+                if n > 0 {
+                    cfg.time_base_num = 1;
+                    cfg.time_base_den = n;
+                }
+            }
+            bridge.open_encoder(codec, &cfg).ok().map(BridgeSession::FfmpegEncoder)
+        } else {
+            bridge.open_decoder(codec).ok().map(BridgeSession::FfmpegDecoder)
+        }
+    }
+
+    fn frame_dims(&self) -> (u32, u32) {
+        if self.width >= 2 && self.height >= 2 {
+            (self.width & !1, self.height & !1)
+        } else {
+            (16, 16)
+        }
+    }
+
+    /// Queue one compressed access unit (decoder) or raw frame (encoder).
+    /// Empty payloads are ignored, mirroring the android `queueInputBuffer`
+    /// flag-only calls.
+    pub fn queue_input(&mut self, data: &[u8], pts_us: i64) {
+        if !self.started || data.is_empty() {
+            return;
+        }
+        self.samples_in += 1;
+        let mut session = self.session.take();
+        let output: Vec<CodecOutputSample> = match session.as_mut() {
+            Some(BridgeSession::Decoder(dec)) => {
+                let (_, keyframes) = parse_annex_b_nals(data, is_hevc_mime(&self.mime));
+                let keyframe = keyframes > 0;
+                match video_codec_for(&self.mime) {
+                    Some((codec, _)) => {
+                        let unit =
+                            crate::media_foundation::AccessUnit::new(codec, data.to_vec(), pts_us)
+                                .with_keyframe(keyframe);
+                        match dec.feed(&unit).and_then(|_| dec.drain()) {
+                            Ok(frames) => frames
+                                .into_iter()
+                                .map(|f| CodecOutputSample {
+                                    data: f.data,
+                                    pts_us: f.pts_us,
+                                    keyframe,
+                                })
+                                .collect(),
+                            Err(err) => {
+                                self.last_error = err.to_string();
+                                self.fallback_events += 1;
+                                self.synthetic_samples(data, pts_us, keyframe)
+                            }
+                        }
+                    }
+                    None => self.synthetic_samples(data, pts_us, keyframe),
+                }
+            }
+            Some(BridgeSession::Encoder(enc)) => {
+                let (w, h) = self.frame_dims();
+                match build_encoder_frame(data, w, h, pts_us) {
+                    Ok(frame) => match enc.feed_frame(&frame).and_then(|_| enc.drain()) {
+                        Ok(units) => units
+                            .into_iter()
+                            .map(|u| CodecOutputSample {
+                                data: u.data,
+                                pts_us: u.pts_us,
+                                keyframe: u.keyframe,
+                            })
+                            .collect(),
+                        Err(err) => {
+                            self.last_error = err.to_string();
+                            self.fallback_events += 1;
+                            self.synthetic_samples(data, pts_us, true)
+                        }
+                    },
+                    Err(msg) => {
+                        self.last_error = msg;
+                        self.fallback_events += 1;
+                        self.synthetic_samples(data, pts_us, true)
+                    }
+                }
+            }
+            Some(BridgeSession::FfmpegDecoder(decoder)) => {
+                match decoder.decode_to_rgba(data, Some(pts_us)) {
+                    Ok(frames) => frames
+                        .into_iter()
+                        .map(|f| CodecOutputSample {
+                            data: f.data,
+                            pts_us: f.pts.unwrap_or(pts_us),
+                            keyframe: false,
+                        })
+                        .collect(),
+                    Err(err) => {
+                        self.last_error = err.to_string();
+                        self.fallback_events += 1;
+                        self.synthetic_samples(data, pts_us, false)
+                    }
+                }
+            }
+            Some(BridgeSession::FfmpegEncoder(encoder)) => {
+                let (w, h) = self.frame_dims();
+                match nv12_or_rgba_to_rgba(data, w, h) {
+                    Some(rgba) => match encoder.encode_rgba(&rgba, pts_us) {
+                        Ok(packets) => packets
+                            .into_iter()
+                            .map(|p| CodecOutputSample {
+                                data: p.data,
+                                pts_us: p.pts.unwrap_or(pts_us),
+                                keyframe: p.keyframe,
+                            })
+                            .collect(),
+                        Err(err) => {
+                            self.last_error = err.to_string();
+                            self.fallback_events += 1;
+                            self.synthetic_samples(data, pts_us, true)
+                        }
+                    },
+                    None => {
+                        self.last_error = format!(
+                            "encoder input buffer of {} bytes does not match {}x{} NV12 or RGBA",
+                            data.len(),
+                            w,
+                            h
+                        );
+                        self.fallback_events += 1;
+                        self.synthetic_samples(data, pts_us, true)
+                    }
+                }
+            }
+            None => {
+                self.fallback_events += 1;
+                let (_, keyframes) = parse_annex_b_nals(data, is_hevc_mime(&self.mime));
+                self.synthetic_samples(data, pts_us, keyframes > 0)
+            }
+        };
+        self.session = session;
+        for sample in output {
+            self.samples_out += 1;
+            self.pending.push_back(sample);
+        }
+    }
+
+    fn synthetic_samples(
+        &self,
+        data: &[u8],
+        pts_us: i64,
+        keyframe: bool,
+    ) -> Vec<CodecOutputSample> {
+        if self.is_encoder {
+            let mut out = Vec::with_capacity(6 + data.len().min(256));
+            out.extend_from_slice(&[0, 0, 0, 1, 0x65]);
+            out.extend_from_slice(&data[..data.len().min(256)]);
+            vec![CodecOutputSample {
+                data: out,
+                pts_us,
+                keyframe: true,
+            }]
+        } else {
+            let (w, h) = self.frame_dims();
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            let r = if keyframe {
+                0xFF
+            } else {
+                ((data.len() as u64).wrapping_mul(37) & 0xFF) as u8
+            };
+            let g = ((pts_us >> 8) & 0xFF) as u8;
+            let b = data.first().copied().unwrap_or(0x40);
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+                px[3] = 0xFF;
+            }
+            vec![CodecOutputSample {
+                data: rgba,
+                pts_us,
+                keyframe,
+            }]
+        }
+    }
+
+    /// Pop every available output sample.
+    pub fn drain(&mut self) -> Vec<CodecOutputSample> {
+        self.pending.drain(..).collect()
+    }
+
+    /// Pop the next available output sample.
+    pub fn next_output(&mut self) -> Option<CodecOutputSample> {
+        self.pending.pop_front()
+    }
+
+    /// Signal end-of-stream; remaining backend output is drained into the
+    /// pending queue so the caller can hand it out before emitting EOS.
+    pub fn signal_eos(&mut self) {
+        if !self.started || self.draining {
+            return;
+        }
+        self.draining = true;
+        let mut session = self.session.take();
+        let mut out = Vec::new();
+        match session.as_mut() {
+            Some(BridgeSession::Decoder(dec)) => {
+                if let Err(err) = dec.signal_eos() {
+                    self.last_error = err.to_string();
+                }
+                match dec.drain() {
+                    Ok(frames) => out.extend(frames.into_iter().map(|f| CodecOutputSample {
+                        data: f.data,
+                        pts_us: f.pts_us,
+                        keyframe: false,
+                    })),
+                    Err(err) => self.last_error = err.to_string(),
+                }
+            }
+            Some(BridgeSession::Encoder(enc)) => match enc.finish() {
+                Ok(units) => out.extend(units.into_iter().map(|u| CodecOutputSample {
+                    data: u.data,
+                    pts_us: u.pts_us,
+                    keyframe: u.keyframe,
+                })),
+                Err(err) => self.last_error = err.to_string(),
+            },
+            Some(BridgeSession::FfmpegDecoder(decoder)) => {
+                if let Err(err) = decoder.flush() {
+                    self.last_error = err.to_string();
+                }
+                while let Ok(Some(frame)) = decoder.receive_rgba() {
+                    out.push(CodecOutputSample {
+                        data: frame.data,
+                        pts_us: frame.pts.unwrap_or(0),
+                        keyframe: false,
+                    });
+                }
+            }
+            Some(BridgeSession::FfmpegEncoder(encoder)) => {
+                if let Err(err) = encoder.flush() {
+                    self.last_error = err.to_string();
+                }
+                while let Ok(Some(packet)) = encoder.receive_packet() {
+                    out.push(CodecOutputSample {
+                        data: packet.data,
+                        pts_us: packet.pts.unwrap_or(0),
+                        keyframe: packet.keyframe,
+                    });
+                }
+            }
+            None => {}
+        }
+        self.session = session;
+        for sample in out {
+            self.samples_out += 1;
+            self.pending.push_back(sample);
+        }
+    }
+
+    /// Discard pending output and return the backend session to a fresh state.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.draining = false;
+        match &mut self.session {
+            Some(BridgeSession::Decoder(dec)) => {
+                let _ = dec.reset();
+            }
+            Some(BridgeSession::Encoder(enc)) => {
+                let _ = enc.reset();
+            }
+            Some(BridgeSession::FfmpegDecoder(decoder)) => decoder.reset(),
+            Some(BridgeSession::FfmpegEncoder(encoder)) => encoder.reset(),
+            None => {}
+        }
+    }
+
+    /// Stop and release the backend session.
+    pub fn stop(&mut self) {
+        self.started = false;
+        self.draining = false;
+        self.pending.clear();
+        self.session = None;
+        self.backend = CodecBackendKind::Unconfigured;
+    }
+}
+
+fn build_encoder_frame(
+    data: &[u8],
+    w: u32,
+    h: u32,
+    pts_us: i64,
+) -> std::result::Result<crate::media_foundation::VideoFrame, String> {
+    use crate::media_foundation as mf;
+    if w < 2 || h < 2 {
+        return Err("encoder size is not configured".to_string());
+    }
+    let pixels = (w as usize) * (h as usize);
+    if data.len() == pixels * 4 {
+        let nv12 = mf::rgba_to_nv12(data, w, h).map_err(|e| e.to_string())?;
+        mf::VideoFrame::nv12(w, h, pts_us, nv12).map_err(|e| e.to_string())
+    } else if data.len() == pixels * 3 / 2 {
+        mf::VideoFrame::nv12(w, h, pts_us, data.to_vec()).map_err(|e| e.to_string())
+    } else {
+        Err(format!(
+            "encoder input buffer of {} bytes does not match {}x{} NV12 or RGBA",
+            data.len(),
+            w,
+            h
+        ))
+    }
+}
+
+fn nv12_or_rgba_to_rgba(data: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    use crate::media_foundation as mf;
+    if w < 2 || h < 2 {
+        return None;
+    }
+    let pixels = (w as usize) * (h as usize);
+    if data.len() == pixels * 4 {
+        Some(data.to_vec())
+    } else if data.len() == pixels * 3 / 2 {
+        mf::nv12_to_rgba(data, w, h).ok()
+    } else {
+        None
+    }
+}

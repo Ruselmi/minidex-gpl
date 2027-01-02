@@ -37,30 +37,50 @@ jobs:
           if-no-files-found: ignore
 
   dynarmic-cpp-hybrid:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-gcc
+          - os: windows-latest
+            name: windows-msvc
+    name: C++ Dynarmic A64 bridge (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install CMake, Ninja, g++, and Vulkan deps
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ libboost-dev libfmt-dev libvulkan1 mesa-vulkan-drivers
-      - name: Build C++ Dynarmic A64 bridge
+      - name: Install Boost headers (vcpkg) for dynarmic
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: vcpkg install boost-headers --triplet x64-windows
+      - name: Build C++ Dynarmic A64 bridge (Linux)
+        if: runner.os == 'Linux'
         run: |
           cmake -S m8/native -B m8/native/build -G Ninja -DM8_FETCH_DYNARMIC=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build m8/native/build -j
+      - name: Build C++ Dynarmic A64 bridge (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          if not defined VCPKG_INSTALLATION_ROOT set "VCPKG_INSTALLATION_ROOT=C:\vcpkg"
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_PATH=%%i"
+          if not defined VS_PATH exit /b 1
+          call "%VS_PATH%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          cmake -S m8/native -B m8/native/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DM8_FETCH_DYNARMIC=ON -DCMAKE_TOOLCHAIN_FILE="%VCPKG_INSTALLATION_ROOT%/scripts/buildsystems/vcpkg.cmake"
+          if errorlevel 1 exit /b 1
+          cmake --build m8/native/build --parallel
       - name: Build and check minidex-m8 with dynarmic-ffi
         env:
-          M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build
+          M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build/lib
         working-directory: m8
         run: cargo check --features dynarmic-ffi
       - name: Run pure-CPU AArch64 tests on Dynarmic FFI
         env:
-          M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build
+          M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build/lib
         working-directory: m8
-        run: |
-          cargo test --features dynarmic-ffi --test m8_integration -- --test-threads=1 \
-            cranelift_jit_arm64_fibonacci_and_stack \
-            cranelift_jit_arm64_ndk_isa_bytes_div_csel_ubfm \
-            cranelift_jit_arm64_fp32_math \
-            cranelift_jit_stage5_ldur_signed_loads_tbz_and_tpidr \
-            arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers \
-            pthread_create_and_join_executes_arm64_worker
+        run: cargo test --features dynarmic-ffi --test m8_integration -- --test-threads=1 cranelift_jit_arm64_fibonacci_and_stack cranelift_jit_arm64_ndk_isa_bytes_div_csel_ubfm cranelift_jit_arm64_fp32_math cranelift_jit_stage5_ldur_signed_loads_tbz_and_tpidr arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers pthread_create_and_join_executes_arm64_worker
