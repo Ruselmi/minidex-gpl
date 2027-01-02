@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// C++ hybrid Dynarmic A64 bridge for minidex-m8.
+// Built via CMake when linking with `--features dynarmic-ffi`.
+
+#include "dynarmic_bridge.h"
+
+#include <dynarmic/interface/A64/a64.h>
+#include <dynarmic/interface/A64/config.h>
+#include <dynarmic/interface/exclusive_monitor.h>
+#include <memory>
+
+namespace {
+
+class M8Callbacks final : public Dynarmic::A64::UserCallbacks {
+public:
+    explicit M8Callbacks(M8MemoryCallbacks cb) : cb_(cb) {}
+
+    std::uint8_t MemoryRead8(Dynarmic::A64::VAddr vaddr) override {
+        return cb_.read_u8 ? cb_.read_u8(cb_.ctx, vaddr) : 0;
+    }
+    std::uint16_t MemoryRead16(Dynarmic::A64::VAddr vaddr) override {
+        return static_cast<uint16_t>(MemoryRead8(vaddr)) |
+               (static_cast<uint16_t>(MemoryRead8(vaddr + 1)) << 8);
+    }
+    std::uint32_t MemoryRead32(Dynarmic::A64::VAddr vaddr) override {
+        return cb_.read_u32 ? cb_.read_u32(cb_.ctx, vaddr) : 0;
+    }
+    std::uint64_t MemoryRead64(Dynarmic::A64::VAddr vaddr) override {
+        return cb_.read_u64 ? cb_.read_u64(cb_.ctx, vaddr) : 0;
+    }
+    Dynarmic::A64::Vector MemoryRead128(Dynarmic::A64::VAddr vaddr) override {
+        return {MemoryRead64(vaddr), MemoryRead64(vaddr + 8)};
+    }
+
+    void MemoryWrite8(Dynarmic::A64::VAddr vaddr, std::uint8_t value) override {
+        if (cb_.write_u8) cb_.write_u8(cb_.ctx, vaddr, value);
+    }
+    void MemoryWrite16(Dynarmic::A64::VAddr vaddr, std::uint16_t value) override {
+        MemoryWrite8(vaddr, static_cast<uint8_t>(value & 0xFF));
+        MemoryWrite8(vaddr + 1, static_cast<uint8_t>((value >> 8) & 0xFF));
+    }
+    void MemoryWrite32(Dynarmic::A64::VAddr vaddr, std::uint32_t value) override {
+        if (cb_.write_u32) cb_.write_u32(cb_.ctx, vaddr, value);
+    }
+    void MemoryWrite64(Dynarmic::A64::VAddr vaddr, std::uint64_t value) override {
+        if (cb_.write_u64) cb_.write_u64(cb_.ctx, vaddr, value);
+    }
+    void MemoryWrite128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value) override {
+        MemoryWrite64(vaddr, value[0]);
+        MemoryWrite64(vaddr + 8, value[1]);
+    }
+
+    void InterpreterFallback(Dynarmic::A64::VAddr, std::size_t) override {}
+    void CallSVC(std::uint32_t swi) override {
+        if (cb_.call_svc) cb_.call_svc(cb_.ctx, swi);
+    }
+    void ExceptionRaised(Dynarmic::A64::VAddr, Dynarmic::A64::Exception) override {}
+    void AddTicks(std::uint64_t ticks) override { ticks_ += ticks; }
+    std::uint64_t GetTicksRemaining() override { return 1'000'000; }
+
+private:
+    M8MemoryCallbacks cb_;
+    std::uint64_t ticks_ = 0;
+};
+
+} // namespace
+
+struct M8DynarmicHandle {
+    M8Callbacks callbacks;
+    Dynarmic::ExclusiveMonitor monitor;
+    std::unique_ptr<Dynarmic::A64::Jit> jit;
+
+    explicit M8DynarmicHandle(const M8MemoryCallbacks& cb)
+        : callbacks(cb), monitor(1) {
+        Dynarmic::A64::UserConfig cfg;
+        cfg.callbacks = &callbacks;
+        cfg.global_monitor = &monitor;
+        jit = std::make_unique<Dynarmic::A64::Jit>(cfg);
+    }
+};
+
+extern "C" M8DynarmicHandle* m8_dynarmic_create(const M8MemoryCallbacks* callbacks) {
+    if (!callbacks) return nullptr;
+    return new M8DynarmicHandle(*callbacks);
+}
+
+extern "C" void m8_dynarmic_destroy(M8DynarmicHandle* handle) {
+    delete handle;
+}
+
+extern "C" uint64_t m8_dynarmic_run(
+    M8DynarmicHandle* handle,
+    M8Arm64CpuState* cpu,
+    uint64_t /*max_cycles*/) {
+    if (!handle || !cpu) return 0;
+    for (size_t i = 0; i < 31; ++i) handle->jit->SetRegister(i, cpu->x[i]);
+    handle->jit->SetSP(cpu->sp);
+    handle->jit->SetPC(cpu->pc);
+    handle->jit->SetPstate(cpu->nzcv);
+    handle->jit->Run();
+    for (size_t i = 0; i < 31; ++i) cpu->x[i] = handle->jit->GetRegister(i);
+    cpu->sp = handle->jit->GetSP();
+    cpu->pc = handle->jit->GetPC();
+    cpu->nzcv = handle->jit->GetPstate();
+    return cpu->pc;
+}
