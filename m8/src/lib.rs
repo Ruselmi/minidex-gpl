@@ -26,7 +26,9 @@ pub mod vulkan_hw;
 
 use crate::angle_gles::AngleGles;
 use crate::apk_native::ApkNativeBundle;
-use crate::arm64_jit::{Arm64Backend, Arm64CpuState, CraneliftArm64Jit, RunStats};
+#[cfg(not(feature = "dynarmic-ffi"))]
+use crate::arm64_jit::CraneliftArm64Jit;
+use crate::arm64_jit::{Arm64Backend, Arm64CpuState, RunStats};
 use crate::elf64::Elf64Image;
 use crate::gpu_hw::{AngleProbe, HardwareGpu};
 use crate::hle_thunks::HleRegistry;

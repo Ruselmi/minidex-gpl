@@ -124,6 +124,8 @@ struct M8DynarmicHandle {
         cfg.callbacks = &callbacks;
         cfg.global_monitor = &monitor;
         cfg.tpidr_el0 = &tpidr_el0;
+        cfg.code_cache_size = 8 * 1024 * 1024;
+        cfg.processor_id = 0;
         jit = std::make_unique<Dynarmic::A64::Jit>(cfg);
         callbacks.SetJit(jit.get());
     }
