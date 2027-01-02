@@ -7,7 +7,6 @@
 #include <dynarmic/interface/A64/a64.h>
 #include <dynarmic/interface/A64/config.h>
 #include <dynarmic/interface/exclusive_monitor.h>
-#include <cstdio>
 #include <memory>
 
 namespace {
@@ -20,10 +19,13 @@ class M8Callbacks final : public Dynarmic::A64::UserCallbacks {
 public:
     explicit M8Callbacks(M8MemoryCallbacks cb) : cb_(cb) {}
     void SetJit(Dynarmic::A64::Jit* jit) { jit_ = jit; }
+    void ResetHaltPC() { halt_pc_ = 0; }
+    std::uint64_t GetHaltPC() const { return halt_pc_; }
 
     std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A64::VAddr vaddr) override {
         if ((vaddr >= HLE_TRAMPOLINE_BASE && vaddr < HLE_TRAMPOLINE_END) ||
             vaddr == EXIT_SENTINEL_VA) {
+            halt_pc_ = vaddr;
             if (jit_) jit_->HaltExecution();
             return 0xD503201Fu; // NOP while halting back to Rust
         }
@@ -41,10 +43,7 @@ public:
         return cb_.read_u32 ? cb_.read_u32(cb_.ctx, vaddr) : 0;
     }
     std::uint64_t MemoryRead64(Dynarmic::A64::VAddr vaddr) override {
-        auto v = cb_.read_u64 ? cb_.read_u64(cb_.ctx, vaddr) : 0;
-        std::fprintf(stderr, "[dynarmic] Read64(0x%llx) -> 0x%llx\n",
-            static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(v));
-        return v;
+        return cb_.read_u64 ? cb_.read_u64(cb_.ctx, vaddr) : 0;
     }
     Dynarmic::A64::Vector MemoryRead128(Dynarmic::A64::VAddr vaddr) override {
         return {MemoryRead64(vaddr), MemoryRead64(vaddr + 8)};
@@ -61,8 +60,6 @@ public:
         if (cb_.write_u32) cb_.write_u32(cb_.ctx, vaddr, value);
     }
     void MemoryWrite64(Dynarmic::A64::VAddr vaddr, std::uint64_t value) override {
-        std::fprintf(stderr, "[dynarmic] Write64(0x%llx, 0x%llx)\n",
-            static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(value));
         if (cb_.write_u64) cb_.write_u64(cb_.ctx, vaddr, value);
     }
     void MemoryWrite128(Dynarmic::A64::VAddr vaddr, Dynarmic::A64::Vector value) override {
@@ -86,12 +83,7 @@ public:
         return true;
     }
     bool MemoryWriteExclusive64(Dynarmic::A64::VAddr vaddr, std::uint64_t value, std::uint64_t expected) override {
-        auto cur = MemoryRead64(vaddr);
-        bool ok = (cur == expected);
-        std::fprintf(stderr, "[dynarmic] WriteExcl64(0x%llx, val=0x%llx, exp=0x%llx, cur=0x%llx) -> %d\n",
-            static_cast<unsigned long long>(vaddr), static_cast<unsigned long long>(value),
-            static_cast<unsigned long long>(expected), static_cast<unsigned long long>(cur), ok ? 1 : 0);
-        if (!ok) return false;
+        if (MemoryRead64(vaddr) != expected) return false;
         MemoryWrite64(vaddr, value);
         return true;
     }
@@ -101,26 +93,21 @@ public:
         return true;
     }
 
-    void InterpreterFallback(Dynarmic::A64::VAddr pc, std::size_t num) override {
-        std::fprintf(stderr, "[dynarmic] InterpreterFallback(pc=0x%llx, num=%zu)\n",
-            static_cast<unsigned long long>(pc), num);
-    }
+    void InterpreterFallback(Dynarmic::A64::VAddr, std::size_t) override {}
     void CallSVC(std::uint32_t swi) override {
         if (cb_.call_svc) cb_.call_svc(cb_.ctx, swi);
         if (jit_) jit_->HaltExecution();
     }
-    void ExceptionRaised(Dynarmic::A64::VAddr pc, Dynarmic::A64::Exception ex) override {
-        std::fprintf(stderr, "[dynarmic] ExceptionRaised(pc=0x%llx, ex=%d)\n",
-            static_cast<unsigned long long>(pc), static_cast<int>(ex));
-    }
+    void ExceptionRaised(Dynarmic::A64::VAddr, Dynarmic::A64::Exception) override {}
     void AddTicks(std::uint64_t ticks) override { ticks_ += ticks; }
-    std::uint64_t GetTicksRemaining() override { return 1'000'000; }
+    std::uint64_t GetTicksRemaining() override { return 10'000; }
     std::uint64_t GetCNTPCT() override { return ticks_; }
 
 private:
     M8MemoryCallbacks cb_;
     Dynarmic::A64::Jit* jit_ = nullptr;
     std::uint64_t ticks_ = 0;
+    std::uint64_t halt_pc_ = 0;
 };
 
 } // namespace
@@ -160,6 +147,7 @@ extern "C" uint64_t m8_dynarmic_run(
     for (size_t i = 0; i < 8; ++i) {
         handle->jit->SetVector(i, {cpu->v[i * 2], cpu->v[i * 2 + 1]});
     }
+    handle->callbacks.ResetHaltPC();
     handle->tpidr_el0 = cpu->tpidr_el0;
     handle->jit->SetSP(cpu->sp);
     handle->jit->SetPC(cpu->pc);
@@ -173,7 +161,8 @@ extern "C" uint64_t m8_dynarmic_run(
     }
     cpu->tpidr_el0 = handle->tpidr_el0;
     cpu->sp = handle->jit->GetSP();
-    cpu->pc = handle->jit->GetPC();
+    std::uint64_t halt_pc = handle->callbacks.GetHaltPC();
+    cpu->pc = halt_pc != 0 ? halt_pc : handle->jit->GetPC();
     cpu->nzcv = handle->jit->GetPstate();
     return cpu->pc;
 }
