@@ -66,6 +66,18 @@ If Boost is unpacked somewhere instead of vcpkg, pass
 - Portable source tweak: `dynarmic_bridge.cpp` now includes `<cstddef>`,
   `<cstdint>` and `<optional>` explicitly (MSVC does not pull `std::optional` in
   transitively through the dynarmic headers).
+- **Reproducible static archives.** `BUILD_SHARED_LIBS=OFF` and
+  `CMAKE_POSITION_INDEPENDENT_CODE=ON` are forced for the whole build tree,
+  including fetched externals. The flat `lib/` output directory is pinned for
+  every configuration (`DEBUG`, `RELEASE`, `RELWITHDEBINFO`, `MINSIZEREL`), so
+  multi-config generators no longer add a `Release/` subdirectory. On MSVC the
+  build uses the dynamic CRT matching Rust (`/MD`, `/MDd` in Debug) and
+  `/Brepro` for deterministic objects and archives.
+- **Bundled externals by default.** `M8_DYNARMIC_USE_BUNDLED_EXTERNALS=ON`
+  builds fmt, mcl, Zydis and Zycore from the pinned dynarmic tree on both
+  platforms, so the link line only resolves archives produced into `lib/`.
+  Pass `-DM8_DYNARMIC_USE_BUNDLED_EXTERNALS=OFF` to use system packages
+  instead. Boost remains required from the system (vcpkg on Windows).
 
 ## Verified locally (Windows 11 x64, MSVC 14.44, CMake 3.31.6, Ninja 1.12.1)
 

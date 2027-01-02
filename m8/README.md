@@ -27,7 +27,7 @@ cargo run --release --bin m8run -- --probe --out m8_probe.png
 ```bash
 cmake -S m8/native -B m8/native/build -DM8_FETCH_DYNARMIC=ON
 cmake --build m8/native/build --config Release
-M8_NATIVE_LIB_DIR=m8/native/build/Release cargo test --manifest-path m8/Cargo.toml --features dynarmic-ffi
+M8_NATIVE_LIB_DIR=m8/native/build/lib cargo test --manifest-path m8/Cargo.toml --features dynarmic-ffi
 ```
 
 ## License Compatibility

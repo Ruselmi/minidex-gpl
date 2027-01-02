@@ -57,6 +57,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: vcpkg install boost-variant --triplet x64-windows
+      - name: Verify native CMake configuration (Linux)
+        if: runner.os == 'Linux'
+        run: bash m8/native/tests/configure_smoke.sh
       - name: Build C++ Dynarmic A64 bridge (Linux)
         if: runner.os == 'Linux'
         run: |
