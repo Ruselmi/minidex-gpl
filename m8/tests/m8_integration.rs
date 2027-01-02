@@ -2921,3 +2921,97 @@ fn android_shell_package_manager_intent_clipboard_and_webview() {
     assert_eq!(eval_count, 1);
     let _ = wv.webview2_available();
 }
+
+#[test]
+fn launcher_ui_microg_toggle_store_clicks_and_png_render() {
+    use minidex_m8::launcher::{LauncherAction, MiniDexLauncher};
+    use minidex_m8::ui_canvas::Bitmap;
+
+    let mut launcher = MiniDexLauncher::new(960, 640);
+    assert!(launcher.store.microg_config().gms_shim_enabled);
+    assert_eq!(
+        launcher.view_tree.get_view("microg_toggle").unwrap().text,
+        "MICROG: ON"
+    );
+
+    let act1 = launcher.handle_click(50, 80);
+    assert_eq!(act1, LauncherAction::ToggleMicroG(false));
+    assert!(!launcher.store.microg_config().gms_shim_enabled);
+    assert_eq!(
+        launcher.view_tree.get_view("microg_toggle").unwrap().text,
+        "MICROG: OFF"
+    );
+
+    let act2 = launcher.handle_click(50, 140);
+    assert_eq!(
+        act2,
+        LauncherAction::DownloadPackage("org.fdroid.fdroid".to_string())
+    );
+
+    let png_path = std::env::temp_dir().join(format!("minidex_m8_s13_launcher_{}.png", std::process::id()));
+    launcher.save_preview_png(&png_path).unwrap();
+    let bytes = std::fs::read(&png_path).unwrap();
+    let decoded = Bitmap::decode_png(&bytes).unwrap();
+    assert_eq!(decoded.width, 960);
+    assert_eq!(decoded.height, 640);
+    let _ = std::fs::remove_file(&png_path);
+}
+
+#[test]
+fn os_multithread_parallel_arm64_workers_with_shared_memory() {
+    use minidex_m8::memory::{GuestMemory, SharedGuestMemory};
+    use minidex_m8::mt_exec::spawn_guest_thread;
+
+    let shm = SharedGuestMemory::new(GuestMemory::new());
+    // ADD X0, X0, X0; RET
+    let code_words: [u32; 2] = [add_reg(0, 0, 0), 0xD65F_03C0];
+    let code_bytes: Vec<u8> = code_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let handles: Vec<_> = [10u64, 20, 30, 40]
+        .into_iter()
+        .map(|arg| spawn_guest_thread(shm.clone_handle(), 0x0041_2000, code_bytes.clone(), arg))
+        .collect();
+
+    let mut sum = 0u64;
+    for h in handles {
+        sum += h.join().unwrap().unwrap();
+    }
+    assert_eq!(sum, 200);
+}
+
+#[test]
+fn https_download_and_hardware_video_backend_probe() {
+    use minidex_m8::media_codec::{detect_hardware_video_backend, HardwareVideoBackend};
+    use minidex_m8::net_http::HttpClientState;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf);
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nstage13-apk-ok";
+            let _ = sock.write_all(resp);
+        }
+    });
+
+    let dest = std::env::temp_dir().join(format!("minidex_m8_s13_{}.bin", std::process::id()));
+    let _ = std::fs::remove_file(&dest);
+    let mut client = HttpClientState::new();
+    let url = format!("http://127.0.0.1:{port}/pkg.apk");
+    let written = client.download_file(&url, &dest).unwrap();
+    srv.join().unwrap();
+    assert_eq!(written, 14);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"stage13-apk-ok");
+    let _ = std::fs::remove_file(&dest);
+
+    let backend = detect_hardware_video_backend();
+    assert!(matches!(
+        backend,
+        HardwareVideoBackend::MediaFoundation
+            | HardwareVideoBackend::FfmpegCli
+            | HardwareVideoBackend::SoftwareAnnexB
+    ));
+}

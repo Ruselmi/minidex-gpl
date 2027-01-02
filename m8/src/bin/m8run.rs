@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use minidex_m8::apk_native::ApkNativeBundle;
+use minidex_m8::launcher::MiniDexLauncher;
 use minidex_m8::live_window::{run_live_window, LiveWindowConfig};
 use minidex_m8::memory::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use minidex_m8::M8Runtime;
@@ -331,6 +332,7 @@ fn main() -> Result<()> {
     let mut apk_path: Option<PathBuf> = None;
     let mut lib_name: Option<String> = None;
     let mut window_mode = false;
+    let mut launcher_mode = false;
     let mut target_fps = 165u32;
     let mut vsync = false;
     let mut duration_secs: Option<f64> = None;
@@ -357,6 +359,10 @@ fn main() -> Result<()> {
                 window_mode = true;
                 i += 1;
             }
+            "--launcher" => {
+                launcher_mode = true;
+                i += 1;
+            }
             "--vsync" => {
                 vsync = true;
                 i += 1;
@@ -379,6 +385,24 @@ fn main() -> Result<()> {
             }
             _ => i += 1,
         }
+    }
+
+    if launcher_mode {
+        let launcher = MiniDexLauncher::new(win_w, win_h);
+        if let Some(ref png) = snap_out {
+            launcher.save_preview_png(png)?;
+            println!("[LAUNCHER] saved={}", png.display());
+        }
+        println!(
+            "[LAUNCHER] {}x{} | microg_default={} | download_option={} | sources={:?} | catalog={}",
+            launcher.width,
+            launcher.height,
+            launcher.store.microg_config().enabled_by_default,
+            launcher.store.microg_config().download_option_available,
+            launcher.store.list_sources(),
+            launcher.store.list_catalog().len()
+        );
+        return Ok(());
     }
 
     if window_mode {

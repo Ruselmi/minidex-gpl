@@ -19,7 +19,20 @@ fn main() {
                 if path.is_dir() {
                     collect_archive_dirs(&path, dirs, libs);
                 } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if let Some(stem) = name.strip_prefix("lib").and_then(|s| s.strip_suffix(".a")) {
+                    let stem = name
+                        .strip_prefix("lib")
+                        .and_then(|s| s.strip_suffix(".a"))
+                        .or_else(|| {
+                            #[cfg(target_os = "windows")]
+                            {
+                                name.strip_suffix(".lib")
+                            }
+                            #[cfg(not(target_os = "windows"))]
+                            {
+                                None
+                            }
+                        });
+                    if let Some(stem) = stem {
                         if let Some(parent) = path.parent() {
                             dirs.insert(parent.to_path_buf());
                         }

@@ -3,8 +3,11 @@
 
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -33,6 +36,10 @@ impl HttpClientState {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<HttpResponse> {
+        if url.starts_with("https://") {
+            return self.request_https_curl(method, url, headers, body);
+        }
+
         let parsed = parse_http_url(url)?;
         let mut stream = TcpStream::connect((parsed.host, parsed.port))
             .with_context(|| format!("failed to connect to {}:{}", parsed.host, parsed.port))?;
@@ -64,6 +71,83 @@ impl HttpClientState {
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw)?;
         parse_http_response(&raw)
+    }
+
+    /// Download a file over `http://` (native `TcpStream`) or `https://` (`curl` TLS).
+    /// Creates parent directories for `dest_path` if needed and returns total bytes written.
+    pub fn download_file(&mut self, url: &str, dest_path: &Path) -> Result<usize> {
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        if url.starts_with("http://") {
+            let resp = self.request("GET", url, &[], &[])?;
+            if resp.status >= 400 {
+                bail!("HTTP download failed with status {} for {url}", resp.status);
+            }
+            fs::write(dest_path, &resp.body)
+                .with_context(|| format!("failed to write download to {}", dest_path.display()))?;
+            Ok(resp.body.len())
+        } else if url.starts_with("https://") {
+            let status = Command::new("curl")
+                .args(["-fsSL", "--max-time", "30", "-o"])
+                .arg(dest_path)
+                .arg(url)
+                .status()
+                .context("failed to execute curl for HTTPS download")?;
+            if !status.success() {
+                bail!("curl HTTPS download failed (status {status}) for {url}");
+            }
+            self.requests_sent = self.requests_sent.saturating_add(1);
+            let len = fs::metadata(dest_path)
+                .with_context(|| format!("failed to stat downloaded file {}", dest_path.display()))?
+                .len() as usize;
+            Ok(len)
+        } else {
+            bail!("unsupported URL scheme (expected http:// or https://): {url}");
+        }
+    }
+
+    fn request_https_curl(
+        &mut self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<HttpResponse> {
+        let mut cmd = Command::new("curl");
+        cmd.args(["-sS", "-L", "--max-time", "15", "-i", "-X", method]);
+        for (k, v) in headers {
+            cmd.arg("-H").arg(format!("{k}: {v}"));
+        }
+        if !body.is_empty() {
+            cmd.args(["--data-binary", "@-"]);
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).arg(url);
+
+        let mut child = cmd
+            .spawn()
+            .context("failed to spawn curl for HTTPS request")?;
+        if !body.is_empty() {
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(body)?;
+            }
+        }
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "curl HTTPS request failed (status {}) for {url}: {}",
+                output.status,
+                stderr.trim()
+            );
+        }
+        self.requests_sent = self.requests_sent.saturating_add(1);
+        parse_curl_http_response(&output.stdout)
     }
 }
 
@@ -136,11 +220,35 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl<'_>> {
     })
 }
 
-fn parse_http_response(raw: &[u8]) -> Result<HttpResponse> {
-    let (head_bytes, body_bytes) = if let Some(pos) = find_subslice(raw, b"\r\n\r\n") {
-        (&raw[..pos], &raw[pos + 4..])
+fn parse_curl_http_response(mut raw: &[u8]) -> Result<HttpResponse> {
+    // When `curl -L -i` follows redirects, intermediate header blocks appear before the final response.
+    loop {
+        let Some((pos, sep_len)) = find_header_terminator(raw) else {
+            break;
+        };
+        let rest = &raw[pos + sep_len..];
+        if rest.starts_with(b"HTTP/") {
+            raw = rest;
+            continue;
+        }
+        break;
+    }
+    parse_http_response(raw)
+}
+
+fn find_header_terminator(raw: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = find_subslice(raw, b"\r\n\r\n") {
+        Some((pos, 4))
     } else if let Some(pos) = find_subslice(raw, b"\n\n") {
-        (&raw[..pos], &raw[pos + 2..])
+        Some((pos, 2))
+    } else {
+        None
+    }
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<HttpResponse> {
+    let (head_bytes, body_bytes) = if let Some((pos, sep_len)) = find_header_terminator(raw) {
+        (&raw[..pos], &raw[pos + sep_len..])
     } else {
         bail!("malformed HTTP response: missing header terminator");
     };

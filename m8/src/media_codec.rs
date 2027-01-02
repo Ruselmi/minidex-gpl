@@ -6,6 +6,34 @@ use anyhow::{bail, Result};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardwareVideoBackend {
+    MediaFoundation,
+    FfmpegCli,
+    SoftwareAnnexB,
+}
+
+pub fn detect_hardware_video_backend() -> HardwareVideoBackend {
+    #[cfg(target_os = "windows")]
+    {
+        if unsafe { libloading::Library::new("mfplat.dll").is_ok() } {
+            return HardwareVideoBackend::MediaFoundation;
+        }
+    }
+    if let Ok(status) = Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        if status.success() {
+            return HardwareVideoBackend::FfmpegCli;
+        }
+    }
+    HardwareVideoBackend::SoftwareAnnexB
+}
 
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
@@ -76,10 +104,17 @@ fn parse_annex_b_nals(data: &[u8], is_hevc: bool) -> (u64, u64) {
     (nals, keyframes)
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MediaCodecState {
     instances: HashMap<u64, CodecInstance>,
     next_id: u64,
+    backend: HardwareVideoBackend,
+}
+
+impl Default for MediaCodecState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MediaCodecState {
@@ -87,7 +122,12 @@ impl MediaCodecState {
         Self {
             instances: HashMap::new(),
             next_id: 1,
+            backend: detect_hardware_video_backend(),
         }
+    }
+
+    pub fn active_backend(&self) -> HardwareVideoBackend {
+        self.backend
     }
 
     fn alloc_instance(&mut self, mime: &str, is_encoder: bool) -> u64 {

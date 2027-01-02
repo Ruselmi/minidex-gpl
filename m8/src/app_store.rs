@@ -139,6 +139,17 @@ impl AppStoreManager {
         })
     }
 
+    pub fn download_package(
+        &self,
+        client: &mut crate::net_http::HttpClientState,
+        pkg: &str,
+        dest_dir: &Path,
+    ) -> Result<PathBuf> {
+        let plan = self.plan_download(pkg, dest_dir)?;
+        client.download_file(&plan.url, &plan.dest_path)?;
+        Ok(plan.dest_path)
+    }
+
     /// Parses `pkg|name|version|url` lines into `AppSource::FDroid` catalog entries.
     /// Returns the number of entries added or updated.
     pub fn parse_fdroid_repo_lines(&mut self, lines: &str) -> usize {
