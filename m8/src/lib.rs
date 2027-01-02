@@ -13,6 +13,7 @@ pub mod jni_bridge;
 pub mod live_window;
 pub mod memory;
 pub mod syscall_bionic;
+pub mod vulkan_hw;
 
 use crate::angle_gles::AngleGles;
 use crate::apk_native::ApkNativeBundle;

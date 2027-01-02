@@ -1751,3 +1751,219 @@ fn bionic_vfs_openat_read_lseek_fstat_and_getrandom() {
     rt.mem.read_bytes(rnd_va, &mut rnd).unwrap();
     assert!(rnd.iter().any(|&b| b != 0), "getrandom returned all zeros");
 }
+
+#[test]
+fn arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    rt.mem.write_u64(data_va, 100).unwrap();
+
+    // X0 = data_va
+    let code = vec![
+        // Barriers: DMB ISH, DSB SY, ISB
+        0xD503_3BBF, // DMB ISH
+        0xD503_3F9F, // DSB SY
+        0xD503_3FDF, // ISB
+        // LDAXR X1, [X0] -> X1 = 100
+        0xC85F_FC01,
+        // ADD X2, X1, #23 -> 123
+        0x9100_5C22,
+        // STLXR W3, X2, [X0] -> mem=123, W3=0
+        0xC803_FC02,
+        // CASAL X4, X5, [X0] (match: X4=123, X5=200 -> mem=200, X4=123)
+        movz64(4, 123, 0),
+        movz64(5, 200, 0),
+        0xC8E4_FC05,
+        // CASAL X6, X7, [X0] (mismatch: X6=999, X7=555 -> mem stays 200, X6=200)
+        movz64(6, 999, 0),
+        movz64(7, 555, 0),
+        0xC8E6_FC07,
+        // LDADDAL X8, X9, [X0] (X8=15 -> X9=200, mem=215)
+        movz64(8, 15, 0),
+        0xF8E8_0009,
+        // SWPAL X10, X11, [X0] (X10=42 -> X11=215, mem=42)
+        movz64(10, 42, 0),
+        0xF8EA_800B,
+        0xD65F_03C0, // RET
+    ];
+    emit_code(&mut rt, 0x0040_8000, &code);
+    rt.cpu.x[0] = data_va;
+    rt.call(0x0040_8000, 1000).unwrap();
+
+    assert_eq!(rt.cpu.x[1], 100);
+    assert_eq!(rt.cpu.x[3], 0);
+    assert_eq!(rt.cpu.x[4], 123);
+    assert_eq!(rt.cpu.x[6], 200);
+    assert_eq!(rt.cpu.x[9], 200);
+    assert_eq!(rt.cpu.x[11], 215);
+    assert_eq!(rt.mem.read_u64(data_va).unwrap(), 42);
+}
+
+#[test]
+fn vulkan_host_icd_and_gles32_instancing_ubo() {
+    // Part A: Vulkan host ICD via AArch64 HLE
+    let mut rt = match M8Runtime::new_with_angle(256, 256) {
+        Ok(r) => r,
+        Err(_) => {
+            eprintln!("skipping ANGLE part of Stage 8 test: libEGL/libGLESv2 unavailable");
+            M8Runtime::new(None).unwrap()
+        }
+    };
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let ver_va = data_va;
+    let inst_va = data_va + 0x10;
+    let count_va = data_va + 0x20;
+    let devs_va = data_va + 0x30;
+    let props_va = data_va + 0x100;
+
+    let s_ver = rt.mem.allocate_hle_slot("vkEnumerateInstanceVersion").unwrap();
+    let s_ci = rt.mem.allocate_hle_slot("vkCreateInstance").unwrap();
+    let s_enum = rt.mem.allocate_hle_slot("vkEnumeratePhysicalDevices").unwrap();
+    let s_props = rt.mem.allocate_hle_slot("vkGetPhysicalDeviceProperties").unwrap();
+    let s_di = rt.mem.allocate_hle_slot("vkDestroyInstance").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    push_u64_imm(&mut c, 0, ver_va); push_u64_imm(&mut c, 9, s_ver); c.push(blr(9));
+    c.push(movz64(0, 0, 0)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 2, inst_va); push_u64_imm(&mut c, 9, s_ci); c.push(blr(9));
+    push_u64_imm(&mut c, 10, inst_va); c.push(ldr_u64(19, 10, 0)); // X19 = VkInstance
+    // query count
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, count_va); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_enum); c.push(blr(9));
+    // fetch device handles (up to 4)
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, count_va); push_u64_imm(&mut c, 2, devs_va); push_u64_imm(&mut c, 9, s_enum); c.push(blr(9));
+    // get props of device 0
+    push_u64_imm(&mut c, 10, devs_va); c.push(ldr_u64(0, 10, 0));
+    push_u64_imm(&mut c, 1, props_va);
+    push_u64_imm(&mut c, 9, s_props); c.push(blr(9));
+    // destroy instance
+    c.push(orr_mov(0, 19)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_di); c.push(blr(9));
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_9000, &c);
+    rt.call(0x0040_9000, 10_000).unwrap();
+
+    let api_ver = rt.mem.read_u32(ver_va).unwrap();
+    let major = api_ver >> 22;
+    assert!(major >= 1, "expected Vulkan major >= 1, got {major}");
+    let dev_count = rt.mem.read_u32(count_va).unwrap();
+    if dev_count > 0 {
+        let mut name_buf = [0u8; 256];
+        rt.mem.read_bytes(props_va + 20, &mut name_buf).unwrap();
+        let dev_name = std::str::from_utf8(
+            &name_buf[..name_buf.iter().position(|&b| b == 0).unwrap_or(256)],
+        )
+        .unwrap_or("");
+        eprintln!("[VK] host Vulkan {}.{} device: {}", major, (api_ver >> 12) & 0x3FF, dev_name);
+        assert!(!dev_name.is_empty());
+    }
+
+    // Part B: ANGLE GLES 3.2 instancing + UBO bind
+    if let Some(a) = rt.angle_gles.as_mut() {
+        let vs = a.gl_create_shader(0x8B31);
+        a.gl_shader_source(
+            vs,
+            "attribute vec2 p; void main() { gl_Position = vec4(p, 0.0, 1.0); }",
+        );
+        a.gl_compile_shader(vs).unwrap();
+        let fs = a.gl_create_shader(0x8B30);
+        a.gl_shader_source(
+            fs,
+            "precision mediump float; void main() { gl_FragColor = vec4(0.2, 0.8, 1.0, 1.0); }",
+        );
+        a.gl_compile_shader(fs).unwrap();
+        let prog = a.gl_create_program();
+        a.gl_attach_shader(prog, vs);
+        a.gl_attach_shader(prog, fs);
+        a.gl_link_program(prog).unwrap();
+        a.gl_use_program(prog);
+
+        let verts: [f32; 6] = [0.0, 0.5, -0.5, -0.5, 0.5, -0.5];
+        let vbytes: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let vbo = a.gl_gen_buffers(1)[0];
+        a.gl_bind_buffer(0x8892, vbo);
+        a.gl_buffer_data(0x8892, &vbytes, 0x88E4);
+        let loc = a.gl_get_attrib_location(prog, "p") as u32;
+        a.gl_enable_vertex_attrib_array(loc);
+        a.gl_vertex_attrib_pointer(loc, 2, 0x1406, false, 8, 0);
+
+        let ubo = a.gl_gen_buffers(1)[0];
+        a.gl_bind_buffer(0x8A11, ubo); // GL_UNIFORM_BUFFER
+        a.gl_buffer_data(0x8A11, &[0u8; 64], 0x88E8);
+        a.gl_bind_buffer_base(0x8A11, 0, ubo);
+        a.gl_draw_arrays_instanced(4, 0, 3, 4);
+        assert_eq!(a.gl_get_error(), 0);
+        assert_eq!(a.draw_calls, 1);
+    }
+}
+
+#[test]
+fn bionic_sandboxed_host_fs_create_write_seek_read_stat() {
+    let tmp_dir = std::env::temp_dir().join(format!("minidex_m8_s8_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut rt = M8Runtime::new(None).unwrap();
+    rt.syscalls.mount_host_dir("/data/data/app", tmp_dir.clone());
+
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let path_va = data_va;
+    let esc_va = data_va + 0x80;
+    let write_va = data_va + 0x100;
+    let read_va = data_va + 0x200;
+    let stat_va = data_va + 0x300;
+    rt.mem.write_cstr(path_va, "/data/data/app/save.bin").unwrap();
+    rt.mem.write_cstr(esc_va, "/data/data/app/../escape.txt").unwrap();
+    let payload = b"genshin-stage8-fs!";
+    rt.mem.write_bytes(write_va, payload).unwrap();
+
+    let svc0 = 0xD400_0001u32;
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+    };
+
+    let mut c = Vec::new();
+    // openat(-100, path_va, O_RDWR|O_CREAT|O_TRUNC = 0x242)
+    c.push(movz64(0, 0, 0)); push_u64_imm(&mut c, 1, path_va); c.push(movz64(2, 0x242, 0)); c.push(movz64(8, 56, 0)); c.push(svc0);
+    c.push(orr_mov(19, 0)); // X19 = fd
+    // write(fd, write_va, 18)
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, write_va); c.push(movz64(2, payload.len() as u16, 0)); c.push(movz64(8, 64, 0)); c.push(svc0);
+    // fstat(fd, stat_va)
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, stat_va); c.push(movz64(8, 80, 0)); c.push(svc0);
+    // lseek(fd, 8, SEEK_SET=0)
+    c.push(orr_mov(0, 19)); c.push(movz64(1, 8, 0)); c.push(movz64(2, 0, 0)); c.push(movz64(8, 62, 0)); c.push(svc0);
+    // read(fd, read_va, 10) -> "stage8-fs!"
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, read_va); c.push(movz64(2, 10, 0)); c.push(movz64(8, 63, 0)); c.push(svc0);
+    c.push(orr_mov(20, 0));
+    // close(fd)
+    c.push(orr_mov(0, 19)); c.push(movz64(8, 57, 0)); c.push(svc0);
+    // attempt path traversal -> expect -13 (EACCES)
+    c.push(movz64(0, 0, 0)); push_u64_imm(&mut c, 1, esc_va); c.push(movz64(2, 0, 0)); c.push(movz64(8, 56, 0)); c.push(svc0);
+    c.push(orr_mov(21, 0));
+    // unlinkat(0, path_va, 0)
+    c.push(movz64(0, 0, 0)); push_u64_imm(&mut c, 1, path_va); c.push(movz64(2, 0, 0)); c.push(movz64(8, 35, 0)); c.push(svc0);
+    c.push(orr_mov(0, 20));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_A000, &c);
+    rt.call(0x0040_A000, 10_000).unwrap();
+
+    assert_eq!(rt.cpu.x[0], 10);
+    assert_eq!(rt.mem.read_u64(stat_va + 48).unwrap(), payload.len() as u64);
+    assert_eq!(rt.cpu.x[21] as i64, -13, "expected EACCES on ../ traversal");
+    let mut out = [0u8; 10];
+    rt.mem.read_bytes(read_va, &mut out).unwrap();
+    assert_eq!(&out, b"stage8-fs!");
+    assert!(!tmp_dir.join("save.bin").exists(), "unlinkat should remove file");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

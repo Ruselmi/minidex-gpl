@@ -9,6 +9,7 @@ use crate::game_runtime::{AudioState, InputEvent, InputQueueState, PthreadState,
 use crate::gpu_hw::HardwareGpu;
 use crate::jni_bridge::JniGuestState;
 use crate::memory::GuestMemory;
+use crate::vulkan_hw::VulkanHostBridge;
 use std::collections::HashMap;
 
 struct OpenAsset {
@@ -30,6 +31,8 @@ pub struct HleRegistry {
     pub global_exports: HashMap<String, u64>,
     dl_handles: HashMap<u64, String>,
     next_dl_handle: u64,
+    vk: Option<VulkanHostBridge>,
+    vk_probed: bool,
     gl_string_cache: HashMap<u32, u64>,
     open_assets: HashMap<u64, OpenAsset>,
     next_asset_handle: u64,
@@ -50,10 +53,20 @@ impl HleRegistry {
             global_exports: HashMap::new(),
             dl_handles: HashMap::new(),
             next_dl_handle: 2,
+            vk: None,
+            vk_probed: false,
             gl_string_cache: HashMap::new(),
             open_assets: HashMap::new(),
             next_asset_handle: 1,
         }
+    }
+
+    fn ensure_vk(&mut self) -> Option<&mut VulkanHostBridge> {
+        if !self.vk_probed {
+            self.vk_probed = true;
+            self.vk = VulkanHostBridge::load().ok();
+        }
+        self.vk.as_mut()
     }
 
     pub fn register_exports(&mut self, exports: &HashMap<String, u64>) {
@@ -986,6 +999,96 @@ impl HleRegistry {
                 }
                 0
             }
+            "glDrawArraysInstanced" => {
+                if let Some(a) = angle {
+                    a.gl_draw_arrays_instanced(
+                        cpu.x[0] as u32,
+                        cpu.x[1] as i32,
+                        cpu.x[2] as i32,
+                        cpu.x[3] as i32,
+                    );
+                }
+                0
+            }
+            "glDrawElementsInstanced" => {
+                if let Some(a) = angle {
+                    a.gl_draw_elements_instanced(
+                        cpu.x[0] as u32,
+                        cpu.x[1] as i32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as usize,
+                        cpu.x[4] as i32,
+                    );
+                }
+                0
+            }
+            "glVertexAttribDivisor" => {
+                if let Some(a) = angle {
+                    a.gl_vertex_attrib_divisor(cpu.x[0] as u32, cpu.x[1] as u32);
+                }
+                0
+            }
+            "glBindBufferBase" => {
+                if let Some(a) = angle {
+                    a.gl_bind_buffer_base(cpu.x[0] as u32, cpu.x[1] as u32, cpu.x[2] as u32);
+                }
+                0
+            }
+            "glGetUniformBlockIndex" => {
+                let name = mem.read_cstr(cpu.x[1], 128).unwrap_or_default();
+                angle
+                    .map(|a| a.gl_get_uniform_block_index(cpu.x[0] as u32, &name) as u64)
+                    .unwrap_or(u32::MAX as u64)
+            }
+            "glUniformBlockBinding" => {
+                if let Some(a) = angle {
+                    a.gl_uniform_block_binding(cpu.x[0] as u32, cpu.x[1] as u32, cpu.x[2] as u32);
+                }
+                0
+            }
+            "glDrawBuffers" => {
+                if let Some(a) = angle {
+                    let n = (cpu.x[0] as usize).min(16);
+                    let ptr = cpu.x[1];
+                    let bufs: Vec<u32> = (0..n)
+                        .filter_map(|i| mem.read_u32(ptr + (i * 4) as u64).ok())
+                        .collect();
+                    a.gl_draw_buffers(&bufs);
+                }
+                0
+            }
+            "glTexStorage2D" => {
+                if let Some(a) = angle {
+                    a.gl_tex_storage_2d(
+                        cpu.x[0] as u32,
+                        cpu.x[1] as i32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as i32,
+                        cpu.x[4] as i32,
+                    );
+                }
+                0
+            }
+            "glCompressedTexImage2D" => {
+                if let Some(a) = angle {
+                    let (target, level, internal_fmt, w, h, border, img_sz) = (
+                        cpu.x[0] as u32,
+                        cpu.x[1] as i32,
+                        cpu.x[2] as u32,
+                        cpu.x[3] as i32,
+                        cpu.x[4] as i32,
+                        cpu.x[5] as i32,
+                        (cpu.x[6] as usize).min(64 * 1024 * 1024),
+                    );
+                    let data_ptr = cpu.x[7];
+                    let mut buf = vec![0u8; img_sz];
+                    if data_ptr != 0 && img_sz > 0 {
+                        let _ = mem.read_bytes(data_ptr, &mut buf);
+                    }
+                    a.gl_compressed_tex_image_2d(target, level, internal_fmt, w, h, border, &buf);
+                }
+                0
+            }
             "glFlush" => {
                 if let Some(a) = angle {
                     a.gl_flush();
@@ -999,12 +1102,68 @@ impl HleRegistry {
                 0
             }
 
-            // libvulkan.so
+            // libvulkan.so (host ICD bridge with synthetic fallback)
+            "vkEnumerateInstanceVersion" => {
+                let ver = self
+                    .ensure_vk()
+                    .map(|vk| vk.enumerate_instance_version())
+                    .unwrap_or(1 << 22);
+                if cpu.x[0] != 0 {
+                    let _ = mem.write_u32(cpu.x[0], ver);
+                }
+                0
+            }
             "vkCreateInstance" => {
                 self.vk_instances += 1;
                 let out_ptr = cpu.x[2];
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_instance("minidex-m8", 1 << 22)
+                        .unwrap_or(0x1000 + self.vk_instances)
+                } else {
+                    0x1000 + self.vk_instances
+                };
                 if out_ptr != 0 {
-                    let _ = mem.write_u64(out_ptr, 0x1000 + self.vk_instances);
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyInstance" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_instance(cpu.x[0]);
+                }
+                0
+            }
+            "vkEnumeratePhysicalDevices" => {
+                let inst = cpu.x[0];
+                let count_ptr = cpu.x[1];
+                let devs_ptr = cpu.x[2];
+                let devs = self
+                    .ensure_vk()
+                    .and_then(|vk| vk.enumerate_physical_devices(inst).ok())
+                    .unwrap_or_default();
+                if devs_ptr == 0 {
+                    if count_ptr != 0 {
+                        let _ = mem.write_u32(count_ptr, devs.len() as u32);
+                    }
+                } else if count_ptr != 0 {
+                    let cap = mem.read_u32(count_ptr).unwrap_or(0) as usize;
+                    let n = cap.min(devs.len());
+                    for (i, &h) in devs.iter().take(n).enumerate() {
+                        let _ = mem.write_u64(devs_ptr + (i * 8) as u64, h);
+                    }
+                    let _ = mem.write_u32(count_ptr, n as u32);
+                }
+                0
+            }
+            "vkGetPhysicalDeviceProperties" => {
+                let phys = cpu.x[0];
+                let out_ptr = cpu.x[1];
+                if out_ptr != 0 {
+                    if let Some(vk) = self.vk.as_ref() {
+                        if let Ok(bytes) = vk.get_physical_device_properties_bytes(phys) {
+                            let _ = mem.write_bytes(out_ptr, &bytes);
+                        }
+                    }
                 }
                 0
             }
