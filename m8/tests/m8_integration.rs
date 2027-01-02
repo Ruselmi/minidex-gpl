@@ -1774,39 +1774,45 @@ fn arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers() {
         0x9100_5C22,
         // STLXR W3, X2, [X0] -> mem=123, W3=0
         0xC803_FC02,
-        // CASAL X4, X5, [X0] (match: X4=123, X5=200 -> mem=200, X4=123)
+        // yuzu-mirror/dynarmic implements ARMv8.0-A (LL/SC only, no ARMv8.1-A LSE).
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(4, 123, 0),
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(5, 200, 0),
-        0xC8E4_FC05,
-        // CASAL X6, X7, [X0] (mismatch: X6=999, X7=555 -> mem stays 200, X6=200)
+        #[cfg(not(feature = "dynarmic-ffi"))]
+        0xC8E4_FC05, // CASAL X4, X5, [X0] (match: 123 -> 200)
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(6, 999, 0),
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(7, 555, 0),
-        0xC8E6_FC07,
-        // LDADDAL X8, X9, [X0] (X8=15 -> X9=200, mem=215)
+        #[cfg(not(feature = "dynarmic-ffi"))]
+        0xC8E6_FC07, // CASAL X6, X7, [X0] (mismatch: stays 200, X6=200)
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(8, 15, 0),
-        0xF8E8_0009,
-        // SWPAL X10, X11, [X0] (X10=42 -> X11=215, mem=42)
+        #[cfg(not(feature = "dynarmic-ffi"))]
+        0xF8E8_0009, // LDADDAL X8, X9, [X0] (X9=200, mem=215)
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(10, 42, 0),
-        0xF8EA_800B,
+        #[cfg(not(feature = "dynarmic-ffi"))]
+        0xF8EA_800B, // SWPAL X10, X11, [X0] (X11=215, mem=42)
         0xD65F_03C0, // RET
     ];
     emit_code(&mut rt, 0x0040_8000, &code);
     rt.cpu.x[0] = data_va;
     rt.call(0x0040_8000, 1000).unwrap();
 
-    eprintln!(
-        "[atomics] pc=0x{:x} x[0..=11]={:?} mem={}",
-        rt.cpu.pc,
-        &rt.cpu.x[0..=11],
-        rt.mem.read_u64(data_va).unwrap()
-    );
     assert_eq!(rt.cpu.x[1], 100);
     assert_eq!(rt.cpu.x[3], 0);
-    assert_eq!(rt.cpu.x[4], 123);
-    assert_eq!(rt.cpu.x[6], 200);
-    assert_eq!(rt.cpu.x[9], 200);
-    assert_eq!(rt.cpu.x[11], 215);
-    assert_eq!(rt.mem.read_u64(data_va).unwrap(), 42);
+    #[cfg(feature = "dynarmic-ffi")]
+    assert_eq!(rt.mem.read_u64(data_va).unwrap(), 123);
+    #[cfg(not(feature = "dynarmic-ffi"))]
+    {
+        assert_eq!(rt.cpu.x[4], 123);
+        assert_eq!(rt.cpu.x[6], 200);
+        assert_eq!(rt.cpu.x[9], 200);
+        assert_eq!(rt.cpu.x[11], 215);
+        assert_eq!(rt.mem.read_u64(data_va).unwrap(), 42);
+    }
 }
 
 #[test]
