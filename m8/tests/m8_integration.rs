@@ -1967,3 +1967,274 @@ fn bionic_sandboxed_host_fs_create_write_seek_read_stat() {
     assert!(!tmp_dir.join("save.bin").exists(), "unlinkat should remove file");
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn native_activity_looper_and_configuration_lifecycle() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    rt.install_jni().unwrap();
+    let act_va = rt
+        .hle
+        .activity
+        .install_native_activity(
+            &mut rt.mem,
+            minidex_m8::jni_bridge::JAVA_VM_VA,
+            minidex_m8::jni_bridge::JNI_ENV_VA,
+            0x0060_0000,
+        )
+        .unwrap();
+    assert_eq!(rt.mem.read_u64(act_va + 8).unwrap(), minidex_m8::jni_bridge::JAVA_VM_VA);
+    assert_eq!(rt.mem.read_u64(act_va + 16).unwrap(), minidex_m8::jni_bridge::JNI_ENV_VA);
+    assert_eq!(rt.mem.read_u64(act_va + 32).unwrap(), 0x0060_0000);
+
+    let s_prep = rt.mem.allocate_hle_slot("ALooper_prepare").unwrap();
+    let s_wake = rt.mem.allocate_hle_slot("ALooper_wake").unwrap();
+    let s_poll = rt.mem.allocate_hle_slot("ALooper_pollOnce").unwrap();
+    let s_cnew = rt.mem.allocate_hle_slot("AConfiguration_new").unwrap();
+    let s_cdens = rt.mem.allocate_hle_slot("AConfiguration_getDensity").unwrap();
+    let s_csdk = rt.mem.allocate_hle_slot("AConfiguration_getSdkVersion").unwrap();
+    let s_cdel = rt.mem.allocate_hle_slot("AConfiguration_delete").unwrap();
+    let s_fin = rt.mem.allocate_hle_slot("ANativeActivity_finish").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // X19 = ALooper_prepare(0)
+    c.push(movz64(0, 0, 0)); push_u64_imm(&mut c, 9, s_prep); c.push(blr(9));
+    c.push(orr_mov(19, 0));
+    // ALooper_wake(looper)
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 9, s_wake); c.push(blr(9));
+    // X20 = ALooper_pollOnce(100, 0, 0, 0) -> ALOOPER_POLL_WAKE (-1)
+    c.push(movz64(0, 100, 0)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 9, s_poll); c.push(blr(9));
+    c.push(orr_mov(20, 0));
+    // X21 = AConfiguration_new()
+    push_u64_imm(&mut c, 9, s_cnew); c.push(blr(9));
+    c.push(orr_mov(21, 0));
+    // X22 = AConfiguration_getDensity(cfg)
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 9, s_cdens); c.push(blr(9));
+    c.push(orr_mov(22, 0));
+    // X23 = AConfiguration_getSdkVersion(cfg)
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 9, s_csdk); c.push(blr(9));
+    c.push(orr_mov(23, 0));
+    // AConfiguration_delete(cfg)
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 9, s_cdel); c.push(blr(9));
+    // ANativeActivity_finish(act_va)
+    push_u64_imm(&mut c, 0, act_va); push_u64_imm(&mut c, 9, s_fin); c.push(blr(9));
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_B000, &c);
+    rt.call(0x0040_B000, 10_000).unwrap();
+
+    assert_ne!(rt.cpu.x[19], 0, "ALooper_prepare should return non-null handle");
+    assert_eq!(rt.cpu.x[20] as i64, minidex_m8::native_activity::ALOOPER_POLL_WAKE as i64);
+    assert_eq!(rt.cpu.x[22] as i32, 320);
+    assert_eq!(rt.cpu.x[23] as i32, 36);
+    assert!(rt.hle.activity.finished, "ANativeActivity_finish should set finished");
+}
+
+#[test]
+fn bionic_tcp_loopback_socket_and_audio_ring_output() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let mut buf = [0u8; 64];
+            if let Ok(n) = sock.read(&mut buf) {
+                let _ = sock.write_all(&buf[..n]);
+            }
+        }
+    });
+
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let addr_va = data_va;
+    let send_va = data_va + 0x40;
+    let recv_va = data_va + 0x80;
+    let builder_va = data_va + 0x100;
+    let stream_va = data_va + 0x110;
+    let pcm_va = data_va + 0x200;
+
+    // AArch64 sockaddr_in: AF_INET=2 (u16 LE), port (u16 BE), 127.0.0.1
+    let mut sa = [0u8; 16];
+    sa[0..2].copy_from_slice(&2u16.to_le_bytes());
+    sa[2..4].copy_from_slice(&port.to_be_bytes());
+    sa[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    rt.mem.write_bytes(addr_va, &sa).unwrap();
+
+    let msg = b"minidex-m8-echo";
+    rt.mem.write_bytes(send_va, msg).unwrap();
+
+    // 256 stereo frames of i16 sine wave
+    let mut pcm_bytes = Vec::with_capacity(256 * 2 * 2);
+    for i in 0..256 {
+        let s = ((i as f32 * 0.25).sin() * 16000.0) as i16;
+        pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        pcm_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    rt.mem.write_bytes(pcm_va, &pcm_bytes).unwrap();
+
+    let s_bldr = rt.mem.allocate_hle_slot("AAudio_createStreamBuilder").unwrap();
+    let s_open = rt.mem.allocate_hle_slot("AAudioStreamBuilder_openStream").unwrap();
+    let s_start = rt.mem.allocate_hle_slot("AAudioStream_requestStart").unwrap();
+    let s_write = rt.mem.allocate_hle_slot("AAudioStream_write").unwrap();
+    let s_close = rt.mem.allocate_hle_slot("AAudioStream_close").unwrap();
+
+    let svc0 = 0xD400_0001u32;
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // socket(AF_INET=2, SOCK_STREAM=1, 0)
+    c.push(movz64(0, 2, 0)); c.push(movz64(1, 1, 0)); c.push(movz64(2, 0, 0)); c.push(movz64(8, 198, 0)); c.push(svc0);
+    c.push(orr_mov(19, 0)); // X19 = fd
+    // connect(fd, addr_va, 16)
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, addr_va); c.push(movz64(2, 16, 0)); c.push(movz64(8, 203, 0)); c.push(svc0);
+    c.push(orr_mov(20, 0)); // X20 = connect rc
+    // sendto(fd, send_va, msg.len(), 0, 0, 0)
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, send_va); c.push(movz64(2, msg.len() as u16, 0));
+    c.push(movz64(3, 0, 0)); c.push(movz64(4, 0, 0)); c.push(movz64(5, 0, 0)); c.push(movz64(8, 206, 0)); c.push(svc0);
+    c.push(orr_mov(21, 0)); // X21 = bytes sent
+    // recvfrom(fd, recv_va, msg.len(), 0, 0, 0)
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, recv_va); c.push(movz64(2, msg.len() as u16, 0));
+    c.push(movz64(3, 0, 0)); c.push(movz64(4, 0, 0)); c.push(movz64(5, 0, 0)); c.push(movz64(8, 207, 0)); c.push(svc0);
+    c.push(orr_mov(22, 0)); // X22 = bytes recv
+    // close(fd)
+    c.push(orr_mov(0, 19)); c.push(movz64(8, 57, 0)); c.push(svc0);
+
+    // AAudio open -> start -> write 256 frames -> close
+    push_u64_imm(&mut c, 0, builder_va); push_u64_imm(&mut c, 9, s_bldr); c.push(blr(9));
+    push_u64_imm(&mut c, 10, builder_va); c.push(ldr_u64(0, 10, 0));
+    push_u64_imm(&mut c, 1, stream_va); push_u64_imm(&mut c, 9, s_open); c.push(blr(9));
+    push_u64_imm(&mut c, 10, stream_va); c.push(ldr_u64(23, 10, 0)); // X23 = stream
+    c.push(orr_mov(0, 23)); push_u64_imm(&mut c, 9, s_start); c.push(blr(9));
+    c.push(orr_mov(0, 23)); push_u64_imm(&mut c, 1, pcm_va); c.push(movz64(2, 256, 0)); c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 9, s_write); c.push(blr(9));
+    c.push(orr_mov(0, 23)); push_u64_imm(&mut c, 9, s_close); c.push(blr(9));
+
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_C000, &c);
+    rt.call(0x0040_C000, 10_000).unwrap();
+    srv.join().unwrap();
+
+    assert_eq!(rt.cpu.x[20], 0, "connect should succeed");
+    assert_eq!(rt.cpu.x[21], msg.len() as u64);
+    assert_eq!(rt.cpu.x[22], msg.len() as u64);
+    let mut echoed = vec![0u8; msg.len()];
+    rt.mem.read_bytes(recv_va, &mut echoed).unwrap();
+    assert_eq!(echoed.as_slice(), msg);
+    assert_eq!(rt.hle.host_audio.total_frames(), 256);
+    assert!(rt.hle.host_audio.peak_amplitude() > 0.1);
+}
+
+#[test]
+fn vulkan_logical_device_queue_and_gles32_compute_thunks() {
+    let mut rt = match M8Runtime::new_with_angle(128, 128) {
+        Ok(r) => r,
+        Err(_) => {
+            eprintln!("skipping ANGLE part of Stage 9 test: libEGL/libGLESv2 unavailable");
+            M8Runtime::new(None).unwrap()
+        }
+    };
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let inst_va = data_va;
+    let count_va = data_va + 0x10;
+    let devs_va = data_va + 0x20;
+    let qcount_va = data_va + 0x40;
+    let qprops_va = data_va + 0x50;
+    let ldev_va = data_va + 0x200;
+    let queue_va = data_va + 0x210;
+
+    let s_ci = rt.mem.allocate_hle_slot("vkCreateInstance").unwrap();
+    let s_enum = rt.mem.allocate_hle_slot("vkEnumeratePhysicalDevices").unwrap();
+    let s_qfp = rt.mem.allocate_hle_slot("vkGetPhysicalDeviceQueueFamilyProperties").unwrap();
+    let s_cdev = rt.mem.allocate_hle_slot("vkCreateDevice").unwrap();
+    let s_gq = rt.mem.allocate_hle_slot("vkGetDeviceQueue").unwrap();
+    let s_ddev = rt.mem.allocate_hle_slot("vkDestroyDevice").unwrap();
+    let s_di = rt.mem.allocate_hle_slot("vkDestroyInstance").unwrap();
+    let s_bbr = rt.mem.allocate_hle_slot("glBindBufferRange").unwrap();
+    let s_mb = rt.mem.allocate_hle_slot("glMemoryBarrier").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // vkCreateInstance
+    c.push(movz64(0, 0, 0)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 2, inst_va);
+    push_u64_imm(&mut c, 9, s_ci); c.push(blr(9));
+    push_u64_imm(&mut c, 10, inst_va); c.push(ldr_u64(19, 10, 0)); // X19 = VkInstance
+    // vkEnumeratePhysicalDevices (count + list)
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, count_va); c.push(movz64(2, 0, 0));
+    push_u64_imm(&mut c, 9, s_enum); c.push(blr(9));
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, count_va); push_u64_imm(&mut c, 2, devs_va);
+    push_u64_imm(&mut c, 9, s_enum); c.push(blr(9));
+    push_u64_imm(&mut c, 10, devs_va); c.push(ldr_u64(20, 10, 0)); // X20 = VkPhysicalDevice
+    // vkGetPhysicalDeviceQueueFamilyProperties (count + props)
+    c.push(orr_mov(0, 20)); push_u64_imm(&mut c, 1, qcount_va); c.push(movz64(2, 0, 0));
+    push_u64_imm(&mut c, 9, s_qfp); c.push(blr(9));
+    c.push(orr_mov(0, 20)); push_u64_imm(&mut c, 1, qcount_va); push_u64_imm(&mut c, 2, qprops_va);
+    push_u64_imm(&mut c, 9, s_qfp); c.push(blr(9));
+    // vkCreateDevice(phys, NULL, NULL, &ldev)
+    c.push(orr_mov(0, 20)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, ldev_va);
+    push_u64_imm(&mut c, 9, s_cdev); c.push(blr(9));
+    push_u64_imm(&mut c, 10, ldev_va); c.push(ldr_u64(21, 10, 0)); // X21 = VkDevice
+    // vkGetDeviceQueue(ldev, 0, 0, &queue)
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, queue_va);
+    push_u64_imm(&mut c, 9, s_gq); c.push(blr(9));
+    // vkDestroyDevice(ldev, NULL)
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_ddev); c.push(blr(9));
+    // vkDestroyInstance(inst, NULL)
+    c.push(orr_mov(0, 19)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_di); c.push(blr(9));
+
+    if let Some(a) = rt.angle_gles.as_mut() {
+        let ubo = a.gl_gen_buffers(1)[0];
+        a.gl_bind_buffer(0x8A11, ubo);
+        a.gl_buffer_data(0x8A11, &[0u8; 64], 0x88E8);
+        // glBindBufferRange(GL_UNIFORM_BUFFER=0x8A11, 0, ubo, 0, 64)
+        c.push(movz64(0, 0x8A11, 0)); c.push(movz64(1, 0, 0)); c.push(movz64(2, ubo as u16, 0));
+        c.push(movz64(3, 0, 0)); c.push(movz64(4, 64, 0));
+        push_u64_imm(&mut c, 9, s_bbr); c.push(blr(9));
+        // glMemoryBarrier requires OpenGL ES 3.1+; skip on ES 3.0 contexts to avoid GL_INVALID_OPERATION (1282).
+        let ver = a.gl_get_string_value(0x1F02);
+        if ver.contains("3.1") || ver.contains("3.2") {
+            // glMemoryBarrier(GL_ALL_BARRIER_BITS=0xFFFFFFFF)
+            c.push(movz64(0, 0xFFFF, 0)); c.push(movk64(0, 0xFFFF, 1));
+            push_u64_imm(&mut c, 9, s_mb); c.push(blr(9));
+        } else {
+            eprintln!("[GLES] context is '{ver}', skipping glMemoryBarrier (requires ES 3.1+)");
+        }
+    }
+
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_D000, &c);
+    rt.call(0x0040_D000, 10_000).unwrap();
+
+    assert!(rt.mem.read_u32(qcount_va).unwrap() >= 1);
+    assert_ne!(rt.mem.read_u64(ldev_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(queue_va).unwrap(), 0);
+    if let Some(a) = rt.angle_gles.as_ref() {
+        assert_eq!(a.gl_get_error(), 0);
+    }
+}

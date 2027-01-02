@@ -6,6 +6,7 @@ use crate::memory::{GuestMemory, PROT_READ, PROT_WRITE};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpStream};
 use std::path::{Component, Path, PathBuf};
 
 pub const SYS_UNLINKAT: u64 = 35;
@@ -22,15 +23,25 @@ pub const SYS_CLOCK_GETTIME: u64 = 113;
 pub const SYS_UNAME: u64 = 160;
 pub const SYS_GETPID: u64 = 172;
 pub const SYS_GETTID: u64 = 178;
+pub const SYS_SOCKET: u64 = 198;
+pub const SYS_CONNECT: u64 = 203;
+pub const SYS_SENDTO: u64 = 206;
+pub const SYS_RECVFROM: u64 = 207;
+pub const SYS_SETSOCKOPT: u64 = 208;
+pub const SYS_SHUTDOWN: u64 = 210;
 pub const SYS_BRK: u64 = 214;
 pub const SYS_MUNMAP: u64 = 215;
 pub const SYS_MMAP: u64 = 222;
 pub const SYS_MPROTECT: u64 = 226;
 pub const SYS_GETRANDOM: u64 = 278;
 
+const AF_INET: u64 = 2;
+const SOCK_STREAM: u64 = 1;
+
 enum OpenFd {
     Memory(String, usize),
     HostFile(File),
+    TcpSocket(Option<TcpStream>),
 }
 
 #[derive(Default)]
@@ -148,6 +159,20 @@ impl BionicSyscalls {
                             Err(_) => -5, // EIO
                         }
                     }
+                    Some(OpenFd::TcpSocket(Some(stream))) => {
+                        let mut tmp = vec![0u8; count];
+                        match stream.read(&mut tmp) {
+                            Ok(n) => {
+                                if n > 0 && mem.write_bytes(buf_va, &tmp[..n]).is_err() {
+                                    -14
+                                } else {
+                                    n as i64
+                                }
+                            }
+                            Err(_) => -5, // EIO
+                        }
+                    }
+                    Some(OpenFd::TcpSocket(None)) => -107, // ENOTCONN
                     None => -9, // EBADF
                 }
             }
@@ -186,6 +211,7 @@ impl BionicSyscalls {
                             Err(_) => -22,
                         }
                     }
+                    Some(OpenFd::TcpSocket(_)) => -29, // ESPIPE
                     None => -9,
                 }
             }
@@ -199,6 +225,7 @@ impl BionicSyscalls {
                     Some(OpenFd::HostFile(file)) => {
                         file.metadata().map(|m| m.len()).unwrap_or(0)
                     }
+                    Some(OpenFd::TcpSocket(_)) => 0,
                     None => {
                         cpu.x[0] = (-9i64) as u64;
                         return;
@@ -226,6 +253,14 @@ impl BionicSyscalls {
                     match file.write_all(&tmp) {
                         Ok(()) => len as i64,
                         Err(_) => -5,
+                    }
+                } else if let Some(OpenFd::TcpSocket(sock)) = self.open_fds.get_mut(&fd) {
+                    match sock {
+                        Some(stream) => match stream.write(&tmp) {
+                            Ok(n) => n as i64,
+                            Err(_) => -32, // EPIPE
+                        },
+                        None => -107, // ENOTCONN
                     }
                 } else {
                     -9
@@ -297,6 +332,119 @@ impl BionicSyscalls {
             SYS_CLOSE => {
                 self.open_fds.remove(&a0);
                 0
+            }
+            SYS_SOCKET => {
+                let domain = a0;
+                let sock_type = a1 & 0xf;
+                if domain == AF_INET && sock_type == SOCK_STREAM {
+                    let fd = self.next_fd.max(10);
+                    self.next_fd = fd + 1;
+                    self.open_fds.insert(fd, OpenFd::TcpSocket(None));
+                    fd as i64
+                } else if domain != AF_INET {
+                    -97 // EAFNOSUPPORT
+                } else {
+                    -94 // ESOCKTNOSUPPORT
+                }
+            }
+            SYS_CONNECT => {
+                let fd = a0;
+                let addr_va = a1;
+                let addr_len = a2 as usize;
+                if !matches!(self.open_fds.get(&fd), Some(OpenFd::TcpSocket(_))) {
+                    cpu.x[0] = (if self.open_fds.contains_key(&fd) {
+                        -88i64 // ENOTSOCK
+                    } else {
+                        -9i64 // EBADF
+                    }) as u64;
+                    return;
+                }
+                if addr_len < 16 {
+                    cpu.x[0] = (-22i64) as u64; // EINVAL
+                    return;
+                }
+                let mut sa = [0u8; 16];
+                if mem.read_bytes(addr_va, &mut sa).is_err() {
+                    cpu.x[0] = (-14i64) as u64; // EFAULT
+                    return;
+                }
+                let sin_family = u16::from_le_bytes([sa[0], sa[1]]);
+                if sin_family != AF_INET as u16 {
+                    cpu.x[0] = (-97i64) as u64; // EAFNOSUPPORT
+                    return;
+                }
+                let sin_port = u16::from_be_bytes([sa[2], sa[3]]);
+                let sin_addr = [sa[4], sa[5], sa[6], sa[7]];
+                let addr = SocketAddrV4::new(Ipv4Addr::from(sin_addr), sin_port);
+                match TcpStream::connect(addr) {
+                    Ok(stream) => {
+                        if let Some(OpenFd::TcpSocket(slot)) = self.open_fds.get_mut(&fd) {
+                            *slot = Some(stream);
+                        }
+                        0
+                    }
+                    Err(_) => -111, // ECONNREFUSED
+                }
+            }
+            SYS_SENDTO => {
+                let fd = a0;
+                let buf_va = a1;
+                let len = (a2 as usize).min(64 * 1024 * 1024);
+                let mut tmp = vec![0u8; len];
+                if mem.read_bytes(buf_va, &mut tmp).is_err() {
+                    -14 // EFAULT
+                } else {
+                    match self.open_fds.get_mut(&fd) {
+                        Some(OpenFd::TcpSocket(Some(stream))) => match stream.write(&tmp) {
+                            Ok(n) => n as i64,
+                            Err(_) => -32, // EPIPE
+                        },
+                        Some(OpenFd::TcpSocket(None)) => -107, // ENOTCONN
+                        Some(_) => -88,                        // ENOTSOCK
+                        None => -9,                            // EBADF
+                    }
+                }
+            }
+            SYS_RECVFROM => {
+                let fd = a0;
+                let buf_va = a1;
+                let len = (a2 as usize).min(64 * 1024 * 1024);
+                match self.open_fds.get_mut(&fd) {
+                    Some(OpenFd::TcpSocket(Some(stream))) => {
+                        let mut tmp = vec![0u8; len];
+                        match stream.read(&mut tmp) {
+                            Ok(n) => {
+                                if n > 0 && mem.write_bytes(buf_va, &tmp[..n]).is_err() {
+                                    -14 // EFAULT
+                                } else {
+                                    n as i64
+                                }
+                            }
+                            Err(_) => -5, // EIO
+                        }
+                    }
+                    Some(OpenFd::TcpSocket(None)) => -107, // ENOTCONN
+                    Some(_) => -88,                        // ENOTSOCK
+                    None => -9,                            // EBADF
+                }
+            }
+            SYS_SETSOCKOPT => 0,
+            SYS_SHUTDOWN => {
+                let fd = a0;
+                let how = match a1 {
+                    0 => Shutdown::Read,
+                    1 => Shutdown::Write,
+                    _ => Shutdown::Both,
+                };
+                match self.open_fds.get_mut(&fd) {
+                    Some(OpenFd::TcpSocket(Some(stream))) => {
+                        let _ = stream.shutdown(how);
+                        0
+                    }
+                    Some(OpenFd::TcpSocket(None)) => -107, // ENOTCONN
+                    Some(_) => -88,                        // ENOTSOCK
+                    None => -9,                            // EBADF
+                }
             }
             SYS_GETRANDOM => {
                 let buf_va = a0;

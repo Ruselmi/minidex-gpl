@@ -162,6 +162,11 @@ type GlDrawBuffersFn = unsafe extern "C" fn(c_int, *const c_uint);
 type GlTexStorage2DFn = unsafe extern "C" fn(c_uint, c_int, c_uint, c_int, c_int);
 type GlCompressedTexImage2DFn =
     unsafe extern "C" fn(c_uint, c_int, c_uint, c_int, c_int, c_int, c_int, *const c_void);
+type GlDispatchComputeFn = unsafe extern "C" fn(c_uint, c_uint, c_uint);
+type GlMemoryBarrierFn = unsafe extern "C" fn(c_uint);
+type GlBindBufferRangeFn = unsafe extern "C" fn(c_uint, c_uint, c_uint, isize, isize);
+type GlMapBufferRangeFn = unsafe extern "C" fn(c_uint, isize, isize, c_uint) -> *mut c_void;
+type GlUnmapBufferFn = unsafe extern "C" fn(c_uint) -> u8;
 type GlFlushFn = unsafe extern "C" fn();
 type GlFinishFn = unsafe extern "C" fn();
 type GlReadPixelsFn =
@@ -280,6 +285,13 @@ pub struct AngleGles {
     gl_draw_buffers: Option<GlDrawBuffersFn>,
     gl_tex_storage_2d: Option<GlTexStorage2DFn>,
     gl_compressed_tex_image_2d: Option<GlCompressedTexImage2DFn>,
+    gl_dispatch_compute: Option<GlDispatchComputeFn>,
+    gl_memory_barrier: Option<GlMemoryBarrierFn>,
+    gl_bind_buffer_range: Option<GlBindBufferRangeFn>,
+    #[allow(dead_code)]
+    gl_map_buffer_range: Option<GlMapBufferRangeFn>,
+    #[allow(dead_code)]
+    gl_unmap_buffer: Option<GlUnmapBufferFn>,
     gl_flush: GlFlushFn,
     gl_finish: GlFinishFn,
     gl_read_pixels: GlReadPixelsFn,
@@ -546,6 +558,16 @@ impl AngleGles {
                 load_sym(&gles_lib, b"glTexStorage2D\0").ok();
             let gl_compressed_tex_image_2d: Option<GlCompressedTexImage2DFn> =
                 load_sym(&gles_lib, b"glCompressedTexImage2D\0").ok();
+            let gl_dispatch_compute: Option<GlDispatchComputeFn> =
+                load_sym(&gles_lib, b"glDispatchCompute\0").ok();
+            let gl_memory_barrier: Option<GlMemoryBarrierFn> =
+                load_sym(&gles_lib, b"glMemoryBarrier\0").ok();
+            let gl_bind_buffer_range: Option<GlBindBufferRangeFn> =
+                load_sym(&gles_lib, b"glBindBufferRange\0").ok();
+            let gl_map_buffer_range: Option<GlMapBufferRangeFn> =
+                load_sym(&gles_lib, b"glMapBufferRange\0").ok();
+            let gl_unmap_buffer: Option<GlUnmapBufferFn> =
+                load_sym(&gles_lib, b"glUnmapBuffer\0").ok();
             let gl_flush: GlFlushFn = load_sym(&gles_lib, b"glFlush\0")?;
             let gl_finish: GlFinishFn = load_sym(&gles_lib, b"glFinish\0")?;
             let gl_read_pixels: GlReadPixelsFn = load_sym(&gles_lib, b"glReadPixels\0")?;
@@ -650,6 +672,11 @@ impl AngleGles {
                 gl_draw_buffers,
                 gl_tex_storage_2d,
                 gl_compressed_tex_image_2d,
+                gl_dispatch_compute,
+                gl_memory_barrier,
+                gl_bind_buffer_range,
+                gl_map_buffer_range,
+                gl_unmap_buffer,
                 gl_flush,
                 gl_finish,
                 gl_read_pixels,
@@ -1068,6 +1095,31 @@ impl AngleGles {
                     data.as_ptr() as *const c_void,
                 )
             };
+        }
+    }
+    pub fn gl_has_compute(&self) -> bool {
+        self.gl_dispatch_compute.is_some()
+    }
+    pub fn gl_dispatch_compute(&mut self, num_groups_x: u32, num_groups_y: u32, num_groups_z: u32) {
+        if let Some(f) = self.gl_dispatch_compute {
+            unsafe { f(num_groups_x, num_groups_y, num_groups_z) };
+        }
+    }
+    pub fn gl_memory_barrier(&mut self, barriers: u32) {
+        if let Some(f) = self.gl_memory_barrier {
+            unsafe { f(barriers) };
+        }
+    }
+    pub fn gl_bind_buffer_range(
+        &mut self,
+        target: u32,
+        index: u32,
+        buffer: u32,
+        offset: isize,
+        size: isize,
+    ) {
+        if let Some(f) = self.gl_bind_buffer_range {
+            unsafe { f(target, index, buffer, offset, size) };
         }
     }
     pub fn gl_flush(&mut self) {
