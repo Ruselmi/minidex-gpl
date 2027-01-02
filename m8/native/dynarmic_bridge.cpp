@@ -11,9 +11,23 @@
 
 namespace {
 
+constexpr uint64_t HLE_TRAMPOLINE_BASE = 0x7FFF00000000ULL;
+constexpr uint64_t HLE_TRAMPOLINE_END = 0x7FFF00100000ULL;
+constexpr uint64_t EXIT_SENTINEL_VA = 0x7FFFFFFFF000ULL;
+
 class M8Callbacks final : public Dynarmic::A64::UserCallbacks {
 public:
     explicit M8Callbacks(M8MemoryCallbacks cb) : cb_(cb) {}
+    void SetJit(Dynarmic::A64::Jit* jit) { jit_ = jit; }
+
+    std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A64::VAddr vaddr) override {
+        if ((vaddr >= HLE_TRAMPOLINE_BASE && vaddr < HLE_TRAMPOLINE_END) ||
+            vaddr == EXIT_SENTINEL_VA) {
+            if (jit_) jit_->HaltExecution();
+            return 0xD503201Fu; // NOP while halting back to Rust
+        }
+        return MemoryRead32(vaddr);
+    }
 
     std::uint8_t MemoryRead8(Dynarmic::A64::VAddr vaddr) override {
         return cb_.read_u8 ? cb_.read_u8(cb_.ctx, vaddr) : 0;
@@ -53,6 +67,7 @@ public:
     void InterpreterFallback(Dynarmic::A64::VAddr, std::size_t) override {}
     void CallSVC(std::uint32_t swi) override {
         if (cb_.call_svc) cb_.call_svc(cb_.ctx, swi);
+        if (jit_) jit_->HaltExecution();
     }
     void ExceptionRaised(Dynarmic::A64::VAddr, Dynarmic::A64::Exception) override {}
     void AddTicks(std::uint64_t ticks) override { ticks_ += ticks; }
@@ -60,6 +75,7 @@ public:
 
 private:
     M8MemoryCallbacks cb_;
+    Dynarmic::A64::Jit* jit_ = nullptr;
     std::uint64_t ticks_ = 0;
 };
 
@@ -76,6 +92,7 @@ struct M8DynarmicHandle {
         cfg.callbacks = &callbacks;
         cfg.global_monitor = &monitor;
         jit = std::make_unique<Dynarmic::A64::Jit>(cfg);
+        callbacks.SetJit(jit.get());
     }
 };
 

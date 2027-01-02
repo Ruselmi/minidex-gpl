@@ -791,3 +791,73 @@ fn jni_guest_bridge_onload_register_natives_and_strings() {
         Some(&minidex_m8::jni_bridge::JniObject::String("hello-from-arm64-jni".to_string()))
     );
 }
+
+#[test]
+fn cranelift_jit_arm64_ndk_isa_bytes_div_csel_ubfm() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let str_va = 0x0050_0000u64;
+    rt.mem.alloc_at(str_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    rt.mem.write_cstr(str_va, "minidex-m8-arm64").unwrap();
+
+    // 1) strlen using LDRB + CBZ + ADD
+    let strlen_code = vec![
+        movz64(1, 0, 0),            // X1 = len = 0
+        // loop (offset 4):
+        0x3940_0002,                // LDRB W2, [X0]
+        0x3400_0082,                // CBZ W2, done (+4 insns -> idx 6)
+        0x9100_0400,                // ADD X0, X0, #1
+        0x9100_0421,                // ADD X1, X1, #1
+        0x17FF_FFFC,                // B loop (-4 insns)
+        // done:
+        orr_mov(0, 1),              // X0 = len
+        0xD65F_03C0,                // RET
+    ];
+    emit_code(&mut rt, 0x0040_0000, &strlen_code);
+    rt.cpu.x[0] = str_va;
+    rt.call(0x0040_0000, 1000).unwrap();
+    assert_eq!(rt.cpu.x[0], 16);
+
+    // 2) UDIV / UDIV-by-0 / SDIV / CSET / UBFM(LSL #3 + UXTB)
+    let alu_code = vec![
+        0x9AC1_0802, // UDIV X2, X0, X1  (100 / 7 = 14)
+        0x9ADF_0803, // UDIV X3, X0, XZR (100 / 0 = 0)
+        0x9AC5_0C84, // SDIV X4, X4, X5  (-42 / 6 = -7)
+        0xEB01_001F, // CMP X0, X1 (100 > 7)
+        0x9A9F_D7E6, // CSET X6, GT (CSINC X6, XZR, XZR, LE=0xD -> invert GT=0xC)
+        0xD37D_F047, // LSL X7, X2, #3  (UBFM X7, X2, #61, #60 -> 14 << 3 = 112)
+        0x5300_1CE8, // UXTB W8, W7     (112)
+        0xD65F_03C0, // RET
+    ];
+    emit_code(&mut rt, 0x0040_1000, &alu_code);
+    rt.cpu.x[0] = 100;
+    rt.cpu.x[1] = 7;
+    rt.cpu.x[4] = (-42i64) as u64;
+    rt.cpu.x[5] = 6;
+    rt.call(0x0040_1000, 1000).unwrap();
+    assert_eq!(rt.cpu.x[2], 14);
+    assert_eq!(rt.cpu.x[3], 0);
+    assert_eq!(rt.cpu.x[4] as i64, -7);
+    assert_eq!(rt.cpu.x[6], 1);
+    assert_eq!(rt.cpu.x[7], 112);
+    assert_eq!(rt.cpu.x[8], 112);
+}
+
+#[test]
+fn cranelift_jit_arm64_fp32_math() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    // S0 = W0 (2.5f), S1 = W1 (1.5f) -> S2 = S0 + S1 (4.0f) -> S0 = S2 * S1 (6.0f) -> W0 = S0
+    let fp_code = vec![
+        0x1E27_0000, // FMOV S0, W0
+        0x1E27_0021, // FMOV S1, W1
+        0x1E21_2802, // FADD S2, S0, S1
+        0x1E21_0840, // FMUL S0, S2, S1
+        0x1E26_0000, // FMOV W0, S0
+        0xD65F_03C0, // RET
+    ];
+    emit_code(&mut rt, 0x0040_2000, &fp_code);
+    rt.cpu.x[0] = 2.5f32.to_bits() as u64;
+    rt.cpu.x[1] = 1.5f32.to_bits() as u64;
+    rt.call(0x0040_2000, 1000).unwrap();
+    let out = f32::from_bits(rt.cpu.x[0] as u32);
+    assert!((out - 6.0f32).abs() < 1e-6, "expected 6.0f, got {out}");
+}

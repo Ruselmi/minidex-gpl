@@ -59,6 +59,15 @@ const OFF_SP: i32 = 31 * 8;
 const OFF_PC: i32 = OFF_SP + 8;
 const OFF_NZCV: i32 = OFF_PC + 8;
 const OFF_HALTED: i32 = OFF_NZCV + 4;
+const OFF_V: i32 = std::mem::offset_of!(Arm64CpuState, v) as i32;
+
+pub fn active_backend_name() -> &'static str {
+    if cfg!(feature = "dynarmic-ffi") {
+        "dynarmic-cpp"
+    } else {
+        "cranelift-rust"
+    }
+}
 
 type CompiledBlockFn = unsafe extern "C" fn(*mut Arm64CpuState, *mut GuestMemory) -> u64;
 
@@ -68,11 +77,28 @@ unsafe extern "C" fn host_mem_read_u64(mem: *mut GuestMemory, va: u64) -> u64 {
 unsafe extern "C" fn host_mem_read_u32(mem: *mut GuestMemory, va: u64) -> u64 {
     (*mem).read_u32(va).unwrap_or(0) as u64
 }
+unsafe extern "C" fn host_mem_read_u16(mem: *mut GuestMemory, va: u64) -> u64 {
+    let mut b = [0u8; 2];
+    if (*mem).read_bytes(va, &mut b).is_ok() {
+        u16::from_le_bytes(b) as u64
+    } else {
+        0
+    }
+}
+unsafe extern "C" fn host_mem_read_u8(mem: *mut GuestMemory, va: u64) -> u64 {
+    (*mem).read_u8(va).unwrap_or(0) as u64
+}
 unsafe extern "C" fn host_mem_write_u64(mem: *mut GuestMemory, va: u64, val: u64) {
     let _ = (*mem).write_u64(va, val);
 }
 unsafe extern "C" fn host_mem_write_u32(mem: *mut GuestMemory, va: u64, val: u64) {
     let _ = (*mem).write_u32(va, val as u32);
+}
+unsafe extern "C" fn host_mem_write_u16(mem: *mut GuestMemory, va: u64, val: u64) {
+    let _ = (*mem).write_bytes(va, &(val as u16).to_le_bytes());
+}
+unsafe extern "C" fn host_mem_write_u8(mem: *mut GuestMemory, va: u64, val: u64) {
+    let _ = (*mem).write_u8(va, val as u8);
 }
 
 #[derive(Debug, Clone)]
@@ -114,8 +140,12 @@ impl CraneliftArm64Jit {
         let mut builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
         builder.symbol("host_mem_read_u64", host_mem_read_u64 as *const u8);
         builder.symbol("host_mem_read_u32", host_mem_read_u32 as *const u8);
+        builder.symbol("host_mem_read_u16", host_mem_read_u16 as *const u8);
+        builder.symbol("host_mem_read_u8", host_mem_read_u8 as *const u8);
         builder.symbol("host_mem_write_u64", host_mem_write_u64 as *const u8);
         builder.symbol("host_mem_write_u32", host_mem_write_u32 as *const u8);
+        builder.symbol("host_mem_write_u16", host_mem_write_u16 as *const u8);
+        builder.symbol("host_mem_write_u8", host_mem_write_u8 as *const u8);
         let module = JITModule::new(builder);
         Ok(Self {
             module,
@@ -145,6 +175,12 @@ impl CraneliftArm64Jit {
         let fn_read32 = self
             .module
             .declare_function("host_mem_read_u32", Linkage::Import, &sig_r)?;
+        let fn_read16 = self
+            .module
+            .declare_function("host_mem_read_u16", Linkage::Import, &sig_r)?;
+        let fn_read8 = self
+            .module
+            .declare_function("host_mem_read_u8", Linkage::Import, &sig_r)?;
 
         let mut sig_w = self.module.make_signature();
         sig_w.params.push(AbiParam::new(ptr_ty));
@@ -156,11 +192,21 @@ impl CraneliftArm64Jit {
         let fn_write32 = self
             .module
             .declare_function("host_mem_write_u32", Linkage::Import, &sig_w)?;
+        let fn_write16 = self
+            .module
+            .declare_function("host_mem_write_u16", Linkage::Import, &sig_w)?;
+        let fn_write8 = self
+            .module
+            .declare_function("host_mem_write_u8", Linkage::Import, &sig_w)?;
 
         let r64_ref = self.module.declare_func_in_func(fn_read64, &mut ctx.func);
         let r32_ref = self.module.declare_func_in_func(fn_read32, &mut ctx.func);
+        let r16_ref = self.module.declare_func_in_func(fn_read16, &mut ctx.func);
+        let r8_ref = self.module.declare_func_in_func(fn_read8, &mut ctx.func);
         let w64_ref = self.module.declare_func_in_func(fn_write64, &mut ctx.func);
         let w32_ref = self.module.declare_func_in_func(fn_write32, &mut ctx.func);
+        let w16_ref = self.module.declare_func_in_func(fn_write16, &mut ctx.func);
+        let w8_ref = self.module.declare_func_in_func(fn_write8, &mut ctx.func);
 
         let mut fb_ctx = FunctionBuilderContext::new();
         {
@@ -441,35 +487,263 @@ impl CraneliftArm64Jit {
                     continue;
                 }
 
-                // LDR/STR (unsigned offset, 32-bit & 64-bit)
+                // LDR/STR (unsigned offset: byte=0, half=1, word=2, xword=3)
                 if (insn & 0x3B00_0000) == 0x3900_0000 {
                     let size = (insn >> 30) & 3;
                     let is_load = ((insn >> 22) & 1) != 0;
                     let imm12 = ((insn >> 10) & 0xFFF) as i64;
                     let rn = ((insn >> 5) & 31) as usize;
                     let rt = (insn & 31) as usize;
-                    if size == 2 || size == 3 {
-                        let scale = if size == 3 { 8 } else { 4 };
-                        let base = if rn == 31 {
-                            b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
-                        } else {
-                            load_reg(&mut b, cpu_ptr, rn, true)
+                    let scale = 1i64 << size;
+                    let base = if rn == 31 {
+                        b.ins().load(types::I64, MemFlags::trusted(), cpu_ptr, OFF_SP)
+                    } else {
+                        load_reg(&mut b, cpu_ptr, rn, true)
+                    };
+                    let off = b.ins().iconst(types::I64, imm12 * scale);
+                    let addr = b.ins().iadd(base, off);
+                    if is_load {
+                        let f = match size {
+                            0 => r8_ref,
+                            1 => r16_ref,
+                            2 => r32_ref,
+                            _ => r64_ref,
                         };
-                        let off = b.ins().iconst(types::I64, imm12 * scale);
-                        let addr = b.ins().iadd(base, off);
-                        if is_load {
-                            let f = if size == 3 { r64_ref } else { r32_ref };
-                            let call = b.ins().call(f, &[mem_ptr, addr]);
-                            let val = b.inst_results(call)[0];
-                            store_reg(&mut b, cpu_ptr, rt, val, size == 3);
-                        } else {
-                            let val = load_reg(&mut b, cpu_ptr, rt, size == 3);
-                            let f = if size == 3 { w64_ref } else { w32_ref };
-                            b.ins().call(f, &[mem_ptr, addr, val]);
-                        }
-                        cur_pc = next_pc;
-                        continue;
+                        let call = b.ins().call(f, &[mem_ptr, addr]);
+                        let val = b.inst_results(call)[0];
+                        store_reg(&mut b, cpu_ptr, rt, val, size == 3);
+                    } else {
+                        let val = load_reg(&mut b, cpu_ptr, rt, size == 3);
+                        let f = match size {
+                            0 => w8_ref,
+                            1 => w16_ref,
+                            2 => w32_ref,
+                            _ => w64_ref,
+                        };
+                        b.ins().call(f, &[mem_ptr, addr, val]);
                     }
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // LDR literal (32-bit 0x1800_0000, 64-bit 0x5800_0000)
+                if (insn & 0xBF00_0000) == 0x1800_0000 {
+                    let is_64 = ((insn >> 30) & 1) != 0;
+                    let imm19 = sign_extend(((insn >> 5) & 0x7_FFFF) as i64, 19) << 2;
+                    let rt = (insn & 31) as usize;
+                    let addr_va = (cur_pc as i64).wrapping_add(imm19) as u64;
+                    let addr = b.ins().iconst(types::I64, addr_va as i64);
+                    let f = if is_64 { r64_ref } else { r32_ref };
+                    let call = b.ins().call(f, &[mem_ptr, addr]);
+                    let val = b.inst_results(call)[0];
+                    store_reg(&mut b, cpu_ptr, rt, val, is_64);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // Data-processing (2 source): UDIV/SDIV/LSLV/LSRV/ASRV
+                if (insn & 0x1FE0_0000) == 0x1AC0_0000 {
+                    let is_64 = (insn >> 31) != 0;
+                    let rm = ((insn >> 16) & 31) as usize;
+                    let opcode = (insn >> 10) & 0x3F;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rd = (insn & 31) as usize;
+                    let lhs = load_reg(&mut b, cpu_ptr, rn, is_64);
+                    let rhs = load_reg(&mut b, cpu_ptr, rm, is_64);
+                    let res = match opcode {
+                        0x02 => {
+                            // UDIV (divide by zero yields 0 per ARMv8)
+                            let zero = b.ins().iconst(types::I64, 0);
+                            let one = b.ins().iconst(types::I64, 1);
+                            let is_zero = b.ins().icmp(IntCC::Equal, rhs, zero);
+                            let safe_rhs = b.ins().select(is_zero, one, rhs);
+                            let q = b.ins().udiv(lhs, safe_rhs);
+                            b.ins().select(is_zero, zero, q)
+                        }
+                        0x03 => {
+                            // SDIV (divide by zero yields 0 per ARMv8)
+                            let lhs_s = if is_64 {
+                                lhs
+                            } else {
+                                let l32 = b.ins().ireduce(types::I32, lhs);
+                                b.ins().sextend(types::I64, l32)
+                            };
+                            let rhs_s = if is_64 {
+                                rhs
+                            } else {
+                                let r32 = b.ins().ireduce(types::I32, rhs);
+                                b.ins().sextend(types::I64, r32)
+                            };
+                            let zero = b.ins().iconst(types::I64, 0);
+                            let one = b.ins().iconst(types::I64, 1);
+                            let is_zero = b.ins().icmp(IntCC::Equal, rhs_s, zero);
+                            let safe_rhs = b.ins().select(is_zero, one, rhs_s);
+                            let q = b.ins().sdiv(lhs_s, safe_rhs);
+                            b.ins().select(is_zero, zero, q)
+                        }
+                        0x08 => {
+                            let mask = if is_64 { 63 } else { 31 };
+                            let sh = b.ins().band_imm(rhs, mask);
+                            b.ins().ishl(lhs, sh)
+                        }
+                        0x09 => {
+                            let mask = if is_64 { 63 } else { 31 };
+                            let sh = b.ins().band_imm(rhs, mask);
+                            b.ins().ushr(lhs, sh)
+                        }
+                        0x0A => {
+                            let mask = if is_64 { 63 } else { 31 };
+                            let sh = b.ins().band_imm(rhs, mask);
+                            let lhs_s = if is_64 {
+                                lhs
+                            } else {
+                                let l32 = b.ins().ireduce(types::I32, lhs);
+                                b.ins().sextend(types::I64, l32)
+                            };
+                            b.ins().sshr(lhs_s, sh)
+                        }
+                        _ => {
+                            let npc = b.ins().iconst(types::I64, cur_pc as i64);
+                            b.ins().store(MemFlags::trusted(), npc, cpu_ptr, OFF_PC);
+                            let trap = b.ins().iconst(types::I64, (TRAP_UNIMPL | (insn as u64)) as i64);
+                            b.ins().return_(&[trap]);
+                            terminated = true;
+                            break;
+                        }
+                    };
+                    store_reg(&mut b, cpu_ptr, rd, res, is_64);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // Bitfield: UBFM (0x5300_0000) & SBFM (0x1300_0000)
+                if (insn & 0x3F80_0000) == 0x1300_0000 {
+                    let is_64 = (insn >> 31) != 0;
+                    let is_unsigned = ((insn >> 30) & 1) != 0;
+                    let immr = (insn >> 16) & 0x3F;
+                    let imms = (insn >> 10) & 0x3F;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rd = (insn & 31) as usize;
+                    let width = if is_64 { 64 } else { 32 };
+                    let src = load_reg(&mut b, cpu_ptr, rn, is_64);
+                    let res = if is_unsigned && imms + 1 == immr {
+                        // LSL #(width - immr)
+                        let sh = (width - immr) as i64;
+                        b.ins().ishl_imm(src, sh)
+                    } else if is_unsigned && imms == width - 1 {
+                        // LSR #immr
+                        b.ins().ushr_imm(src, immr as i64)
+                    } else if is_unsigned && immr == 0 && imms == 7 {
+                        // UXTB
+                        b.ins().band_imm(src, 0xFF)
+                    } else if is_unsigned && immr == 0 && imms == 15 {
+                        // UXTH
+                        b.ins().band_imm(src, 0xFFFF)
+                    } else if !is_unsigned && imms == width - 1 {
+                        // ASR #immr
+                        let s = if is_64 {
+                            src
+                        } else {
+                            let s32 = b.ins().ireduce(types::I32, src);
+                            b.ins().sextend(types::I64, s32)
+                        };
+                        b.ins().sshr_imm(s, immr as i64)
+                    } else if !is_unsigned && immr == 0 && imms == 7 {
+                        // SXTB
+                        let s8 = b.ins().ireduce(types::I8, src);
+                        b.ins().sextend(types::I64, s8)
+                    } else if !is_unsigned && immr == 0 && imms == 15 {
+                        // SXTH
+                        let s16 = b.ins().ireduce(types::I16, src);
+                        b.ins().sextend(types::I64, s16)
+                    } else if !is_unsigned && immr == 0 && imms == 31 {
+                        // SXTW
+                        let s32 = b.ins().ireduce(types::I32, src);
+                        b.ins().sextend(types::I64, s32)
+                    } else {
+                        let sh = b.ins().iconst(types::I64, immr as i64);
+                        b.ins().ushr(src, sh)
+                    };
+                    store_reg(&mut b, cpu_ptr, rd, res, is_64);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // Conditional select: CSEL / CSINC / CSINV / CSNEG (0x1A80_0000)
+                if (insn & 0x1FE0_0000) == 0x1A80_0000 {
+                    let is_64 = (insn >> 31) != 0;
+                    let op = (insn >> 30) & 1;
+                    let o2 = (insn >> 10) & 1;
+                    let rm = ((insn >> 16) & 31) as usize;
+                    let cond = ((insn >> 12) & 0xF) as u8;
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rd = (insn & 31) as usize;
+                    let nzcv = b.ins().load(types::I32, MemFlags::trusted(), cpu_ptr, OFF_NZCV);
+                    let pred = eval_cond(&mut b, nzcv, cond);
+                    let t_val = load_reg(&mut b, cpu_ptr, rn, is_64);
+                    let m_raw = load_reg(&mut b, cpu_ptr, rm, is_64);
+                    let f_val = match (op, o2) {
+                        (0, 0) => m_raw,                      // CSEL
+                        (0, 1) => b.ins().iadd_imm(m_raw, 1), // CSINC (CSET = CSINC Xd, XZR, XZR, invert(cond))
+                        (1, 0) => b.ins().bnot(m_raw),        // CSINV
+                        _ => {
+                            let inv = b.ins().bnot(m_raw);
+                            b.ins().iadd_imm(inv, 1)          // CSNEG
+                        }
+                    };
+                    let chosen = b.ins().select(pred, t_val, f_val);
+                    store_reg(&mut b, cpu_ptr, rd, chosen, is_64);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // FP32 FMOV Sd, Wn (0x1E27_0000)
+                if (insn & 0xFFFF_FC00) == 0x1E27_0000 {
+                    let rn = ((insn >> 5) & 31) as usize;
+                    let rd = (insn & 7) as usize;
+                    let val64 = load_reg(&mut b, cpu_ptr, rn, false);
+                    let val32 = b.ins().ireduce(types::I32, val64);
+                    b.ins().store(MemFlags::trusted(), val32, cpu_ptr, OFF_V + (rd as i32) * 16);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // FP32 FMOV Wd, Sn (0x1E26_0000)
+                if (insn & 0xFFFF_FC00) == 0x1E26_0000 {
+                    let rn = ((insn >> 5) & 7) as usize;
+                    let rd = (insn & 31) as usize;
+                    let val32 = b.ins().load(types::I32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
+                    let val64 = b.ins().uextend(types::I64, val32);
+                    store_reg(&mut b, cpu_ptr, rd, val64, false);
+                    cur_pc = next_pc;
+                    continue;
+                }
+
+                // FP32 scalar FADD/FSUB/FMUL/FDIV (0x1E20_0800)
+                if (insn & 0xFFE0_0C00) == 0x1E20_0800 {
+                    let rm = ((insn >> 16) & 7) as usize;
+                    let opcode = (insn >> 12) & 0xF;
+                    let rn = ((insn >> 5) & 7) as usize;
+                    let rd = (insn & 7) as usize;
+                    let a = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rn as i32) * 16);
+                    let c = b.ins().load(types::F32, MemFlags::trusted(), cpu_ptr, OFF_V + (rm as i32) * 16);
+                    let res = match opcode {
+                        0x0 => b.ins().fmul(a, c),
+                        0x1 => b.ins().fdiv(a, c),
+                        0x2 => b.ins().fadd(a, c),
+                        0x3 => b.ins().fsub(a, c),
+                        _ => {
+                            let npc = b.ins().iconst(types::I64, cur_pc as i64);
+                            b.ins().store(MemFlags::trusted(), npc, cpu_ptr, OFF_PC);
+                            let trap = b.ins().iconst(types::I64, (TRAP_UNIMPL | (insn as u64)) as i64);
+                            b.ins().return_(&[trap]);
+                            terminated = true;
+                            break;
+                        }
+                    };
+                    b.ins().store(MemFlags::trusted(), res, cpu_ptr, OFF_V + (rd as i32) * 16);
+                    cur_pc = next_pc;
+                    continue;
                 }
 
                 // STP / LDP (64-bit signed offset / pre-index / post-index)
@@ -773,19 +1047,149 @@ fn eval_cond(
 /// Optional C++ Dynarmic hybrid backend (enabled via `--features dynarmic-ffi`).
 #[cfg(feature = "dynarmic-ffi")]
 pub mod dynarmic {
-    use super::Arm64CpuState;
+    use super::{Arm64Backend, Arm64CpuState, RunStats};
+    use crate::angle_gles::AngleGles;
+    use crate::gpu_hw::HardwareGpu;
+    use crate::hle_thunks::HleRegistry;
+    use crate::memory::{GuestMemory, EXIT_SENTINEL_VA};
+    use crate::syscall_bionic::BionicSyscalls;
+    use anyhow::Result;
     use std::ffi::c_void;
 
     #[repr(C)]
     pub struct M8DynarmicHandle(c_void);
 
+    #[repr(C)]
+    pub struct M8MemoryCallbacks {
+        pub ctx: *mut c_void,
+        pub read_u8: extern "C" fn(*mut c_void, u64) -> u8,
+        pub read_u32: extern "C" fn(*mut c_void, u64) -> u32,
+        pub read_u64: extern "C" fn(*mut c_void, u64) -> u64,
+        pub write_u8: extern "C" fn(*mut c_void, u64, u8),
+        pub write_u32: extern "C" fn(*mut c_void, u64, u32),
+        pub write_u64: extern "C" fn(*mut c_void, u64, u64),
+        pub call_svc: extern "C" fn(*mut c_void, u32),
+    }
+
     extern "C" {
-        pub fn m8_dynarmic_create(mem_ctx: *mut c_void) -> *mut M8DynarmicHandle;
+        pub fn m8_dynarmic_create(callbacks: *const M8MemoryCallbacks) -> *mut M8DynarmicHandle;
         pub fn m8_dynarmic_destroy(handle: *mut M8DynarmicHandle);
         pub fn m8_dynarmic_run(
             handle: *mut M8DynarmicHandle,
             cpu: *mut Arm64CpuState,
             max_cycles: u64,
         ) -> u64;
+    }
+
+    struct CallbackCtx {
+        mem: *mut GuestMemory,
+        svc_pending: bool,
+    }
+
+    extern "C" fn cb_read_u8(ctx: *mut c_void, va: u64) -> u8 {
+        unsafe { (*(*(ctx as *mut CallbackCtx)).mem).read_u8(va).unwrap_or(0) }
+    }
+    extern "C" fn cb_read_u32(ctx: *mut c_void, va: u64) -> u32 {
+        unsafe { (*(*(ctx as *mut CallbackCtx)).mem).read_u32(va).unwrap_or(0) }
+    }
+    extern "C" fn cb_read_u64(ctx: *mut c_void, va: u64) -> u64 {
+        unsafe { (*(*(ctx as *mut CallbackCtx)).mem).read_u64(va).unwrap_or(0) }
+    }
+    extern "C" fn cb_write_u8(ctx: *mut c_void, va: u64, val: u8) {
+        unsafe {
+            let _ = (*(*(ctx as *mut CallbackCtx)).mem).write_u8(va, val);
+        }
+    }
+    extern "C" fn cb_write_u32(ctx: *mut c_void, va: u64, val: u32) {
+        unsafe {
+            let _ = (*(*(ctx as *mut CallbackCtx)).mem).write_u32(va, val);
+        }
+    }
+    extern "C" fn cb_write_u64(ctx: *mut c_void, va: u64, val: u64) {
+        unsafe {
+            let _ = (*(*(ctx as *mut CallbackCtx)).mem).write_u64(va, val);
+        }
+    }
+    extern "C" fn cb_svc(ctx: *mut c_void, _swi: u32) {
+        unsafe {
+            (*(ctx as *mut CallbackCtx)).svc_pending = true;
+        }
+    }
+
+    pub struct DynarmicBackend {
+        ctx: Box<CallbackCtx>,
+        handle: *mut M8DynarmicHandle,
+    }
+
+    impl DynarmicBackend {
+        pub fn new() -> Result<Self> {
+            let mut ctx = Box::new(CallbackCtx {
+                mem: std::ptr::null_mut(),
+                svc_pending: false,
+            });
+            let cbs = M8MemoryCallbacks {
+                ctx: (&mut *ctx as *mut CallbackCtx) as *mut c_void,
+                read_u8: cb_read_u8,
+                read_u32: cb_read_u32,
+                read_u64: cb_read_u64,
+                write_u8: cb_write_u8,
+                write_u32: cb_write_u32,
+                write_u64: cb_write_u64,
+                call_svc: cb_svc,
+            };
+            let handle = unsafe { m8_dynarmic_create(&cbs) };
+            anyhow::ensure!(!handle.is_null(), "m8_dynarmic_create returned null");
+            Ok(Self { ctx, handle })
+        }
+    }
+
+    impl Drop for DynarmicBackend {
+        fn drop(&mut self) {
+            unsafe { m8_dynarmic_destroy(self.handle) };
+        }
+    }
+
+    impl Arm64Backend for DynarmicBackend {
+        fn run(
+            &mut self,
+            cpu: &mut Arm64CpuState,
+            mem: &mut GuestMemory,
+            syscalls: &mut BionicSyscalls,
+            hle: &mut HleRegistry,
+            mut gpu: Option<&mut HardwareGpu>,
+            mut angle: Option<&mut AngleGles>,
+            max_blocks: u64,
+        ) -> Result<RunStats> {
+            let mut steps = 0u64;
+            let start_svc = syscalls.syscall_count;
+            let start_hle = hle.call_count;
+            self.ctx.mem = mem as *mut GuestMemory;
+
+            while cpu.halted == 0 && cpu.pc != EXIT_SENTINEL_VA && steps < max_blocks {
+                if GuestMemory::is_hle_trampoline(cpu.pc) {
+                    let sym = mem
+                        .lookup_hle_symbol(cpu.pc)
+                        .map(|s| s.to_string())
+                        .ok_or_else(|| anyhow::anyhow!("unknown HLE trampoline at {:#x}", cpu.pc))?;
+                    hle.dispatch(&sym, cpu, mem, gpu.as_deref_mut(), angle.as_deref_mut());
+                    cpu.pc = cpu.x[30];
+                    steps += 1;
+                    continue;
+                }
+                self.ctx.svc_pending = false;
+                let _ = unsafe { m8_dynarmic_run(self.handle, cpu as *mut Arm64CpuState, 100_000) };
+                steps += 1;
+                if self.ctx.svc_pending {
+                    syscalls.handle(cpu, mem);
+                }
+            }
+            self.ctx.mem = std::ptr::null_mut();
+            Ok(RunStats {
+                blocks_executed: steps,
+                blocks_compiled: 0,
+                syscalls: syscalls.syscall_count - start_svc,
+                hle_calls: hle.call_count - start_hle,
+            })
+        }
     }
 }

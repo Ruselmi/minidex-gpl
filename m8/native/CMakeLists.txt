@@ -15,6 +15,7 @@ if(NOT dynarmic_FOUND AND M8_FETCH_DYNARMIC)
     GIT_TAG        master
     GIT_SHALLOW    TRUE
   )
+  set(DYNARMIC_FRONTENDS "A64" CACHE STRING "" FORCE)
   set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
   set(DYNARMIC_EXAMPLES OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(dynarmic)

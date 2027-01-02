@@ -3,9 +3,9 @@ name: M8 Hybrid CI
 on:
   push:
     branches: [m8-hw-jit-gpu]
-    paths: ["m8/**", ".github/workflows/m8-hybrid-ci.yml"]
+    paths: ["m8/**", "runtime/src/m8_bridge.rs", "runtime/tests/m8_vm_bridge.rs", ".github/workflows/m8-hybrid-ci.yml"]
   pull_request:
-    paths: ["m8/**", ".github/workflows/m8-hybrid-ci.yml"]
+    paths: ["m8/**", "runtime/src/m8_bridge.rs", "runtime/tests/m8_vm_bridge.rs", ".github/workflows/m8-hybrid-ci.yml"]
 
 jobs:
   rust-m8:
@@ -23,6 +23,9 @@ jobs:
       - name: Test minidex-m8
         working-directory: m8
         run: cargo test --no-fail-fast -- --test-threads=1
+      - name: Test runtime m8-native VM bridge
+        working-directory: runtime
+        run: cargo test --features m8-native --test m8_vm_bridge -- --test-threads=1
       - name: Probe m8run
         working-directory: m8
         run: cargo run --bin m8run -- --probe --out m8_probe.png
@@ -30,5 +33,22 @@ jobs:
         if: always()
         with:
           name: m8-probe-${{ matrix.os }}
-          path: m8/m8_probe.png
+          path: m8/m8_probe*.png
           if-no-files-found: ignore
+
+  dynarmic-cpp-hybrid:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install CMake, Ninja, g++, and Vulkan deps
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ libboost-dev libfmt-dev libvulkan1 mesa-vulkan-drivers
+      - name: Build C++ Dynarmic A64 bridge
+        run: |
+          cmake -S m8/native -B m8/native/build -G Ninja -DM8_FETCH_DYNARMIC=ON
+          cmake --build m8/native/build -j
+      - name: Build and check minidex-m8 with dynarmic-ffi
+        env:
+          M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build
+        working-directory: m8
+        run: cargo check --features dynarmic-ffi
