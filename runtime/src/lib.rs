@@ -36,3 +36,6 @@ pub mod notify_ipc;
 
 pub mod gles_dispatch;
 pub mod media_dispatch;
+
+#[cfg(feature = "m8-native")]
+pub mod m8_bridge;

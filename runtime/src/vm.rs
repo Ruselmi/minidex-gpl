@@ -575,6 +575,8 @@ pub struct Vm<'w> {
     jni_libs: Vec<(String, crate::jni::HostLibrary)>,
     jni_registry: crate::jni::NativeRegistry,
     jni_load_error: Option<String>,
+    #[cfg(feature = "m8-native")]
+    m8_bridge: Option<crate::m8_bridge::M8VmBridge>,
     class_cache: RefCell<HashMap<String, ClassCacheEntry>>,
     method_cache: RefCell<HashMap<MethodCacheKey, MethodCacheEntry>>,
     field_cache: RefCell<HashMap<FieldCacheKey, (String, String)>>,
@@ -611,6 +613,8 @@ impl<'w> Vm<'w> {
             jni_libs: Vec::new(),
             jni_registry: crate::jni::new_native_registry(),
             jni_load_error: None,
+            #[cfg(feature = "m8-native")]
+            m8_bridge: None,
             class_cache: RefCell::new(HashMap::new()),
             method_cache: RefCell::new(HashMap::new()),
             field_cache: RefCell::new(HashMap::new()),
@@ -3346,6 +3350,38 @@ impl<'w> Vm<'w> {
         self.jni_libs.iter().map(|(name, _)| name.clone()).collect()
     }
 
+    #[cfg(feature = "m8-native")]
+    pub fn attach_m8_bridge(&mut self, with_angle: bool) -> Result<(), String> {
+        if self.m8_bridge.is_none() {
+            self.m8_bridge = Some(crate::m8_bridge::M8VmBridge::new(with_angle)?);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "m8-native")]
+    pub fn m8_bridge(&self) -> Option<&crate::m8_bridge::M8VmBridge> {
+        self.m8_bridge.as_ref()
+    }
+
+    #[cfg(feature = "m8-native")]
+    fn m8_after_system_load(&mut self, name: &str) {
+        if let Some(apk) = self.apk.take() {
+            if crate::m8_bridge::M8VmBridge::has_arm64_lib(&apk, name) {
+                if self.m8_bridge.is_none() {
+                    if let Ok(bridge) = crate::m8_bridge::M8VmBridge::new(true) {
+                        self.m8_bridge = Some(bridge);
+                    }
+                }
+                if let Some(bridge) = self.m8_bridge.as_mut() {
+                    if let Err(e) = bridge.load_from_apk(&apk, name) {
+                        self.jni_load_error = Some(e);
+                    }
+                }
+            }
+            self.apk = Some(apk);
+        }
+    }
+
     /// Walk `class_desc` and its superclasses looking for a DEX method with
     /// no code and `ACC_NATIVE`. Returns the declaring class and whether it
     /// is static.
@@ -3382,6 +3418,8 @@ impl<'w> Vm<'w> {
                     && !name.contains('\\')
                     && !name.contains('\0')
                 {
+                    #[cfg(feature = "m8-native")]
+                    self.m8_after_system_load(&name);
                     self.jni_host_load(&name, None);
                 }
             }
@@ -3397,7 +3435,21 @@ impl<'w> Vm<'w> {
     }
 
     #[cfg(not(unix))]
-    fn jni_after_system_load(&mut self, _key: &str, _args: &[Value]) {}
+    fn jni_after_system_load(&mut self, key: &str, args: &[Value]) {
+        #[cfg(feature = "m8-native")]
+        if key == "Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V" {
+            let name = args.first().map(|v| self.as_text(v)).unwrap_or_default();
+            if !name.is_empty()
+                && !name.contains('/')
+                && !name.contains('\\')
+                && !name.contains('\0')
+            {
+                self.m8_after_system_load(&name);
+            }
+        }
+        #[cfg(not(feature = "m8-native"))]
+        let _ = (key, args);
+    }
 
     #[cfg(unix)]
     fn jni_find_library(&self, name: &str) -> Option<std::path::PathBuf> {
@@ -3483,6 +3535,27 @@ impl<'w> Vm<'w> {
         let Some((params, ret)) = split_jni_proto(proto) else {
             return Err(format!("bad proto for JNI native {decl}->{name}{proto}").into());
         };
+        #[cfg(feature = "m8-native")]
+        {
+            if let Some(mut bridge) = self.m8_bridge.take() {
+                let res = bridge.try_call_native(
+                    &decl,
+                    is_static,
+                    name,
+                    proto,
+                    &params,
+                    &ret,
+                    args,
+                    &|v| self.as_text(v),
+                );
+                self.m8_bridge = Some(bridge);
+                match res {
+                    Ok(Some(v)) => return Ok(Some(Some(v))),
+                    Ok(None) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
         if ret == "F"
             || ret == "D"
             || params.iter().any(|p| p == "F" || p == "D")
@@ -3582,11 +3655,38 @@ impl<'w> Vm<'w> {
     #[cfg(not(unix))]
     fn try_jni_native(
         &mut self,
-        _class: &str,
-        _name: &str,
-        _proto: &str,
-        _args: &[Value],
+        class: &str,
+        name: &str,
+        proto: &str,
+        args: &[Value],
     ) -> VRes<Option<Option<Value>>> {
+        #[cfg(feature = "m8-native")]
+        {
+            if let Some((decl, is_static)) = self.jni_native_decl(class, name, proto) {
+                if let Some((params, ret)) = split_jni_proto(proto) {
+                    if let Some(mut bridge) = self.m8_bridge.take() {
+                        let res = bridge.try_call_native(
+                            &decl,
+                            is_static,
+                            name,
+                            proto,
+                            &params,
+                            &ret,
+                            args,
+                            &|v| self.as_text(v),
+                        );
+                        self.m8_bridge = Some(bridge);
+                        match res {
+                            Ok(Some(v)) => return Ok(Some(Some(v))),
+                            Ok(None) => {}
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "m8-native"))]
+        let _ = (class, name, proto, args);
         Ok(None)
     }
 
