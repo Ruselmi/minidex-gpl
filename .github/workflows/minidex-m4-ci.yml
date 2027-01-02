@@ -139,22 +139,7 @@ jobs:
             adb shell am force-stop com.example.glprobe || true
             adb logcat -d | grep -E "M6Present|M6GL" > runtime/m6-logcat.txt || true
             cat runtime/m6-logcat.txt
-            if [ ! -s runtime/m6-presenter.png ]; then
-              echo "missing or empty runtime/m6-presenter.png"
-              exit 1
-            fi
-            if [ ! -s runtime/m6-gles.png ]; then
-              echo "missing or empty runtime/m6-gles.png"
-              exit 1
-            fi
-            if ! grep -q "M6Present" runtime/m6-logcat.txt; then
-              echo "missing M6Present log marker"
-              exit 1
-            fi
-            if ! grep -q "M6GL" runtime/m6-logcat.txt; then
-              echo "missing M6GL log marker"
-              exit 1
-            fi
+            test -s runtime/m6-presenter.png && test -s runtime/m6-gles.png && grep -q "M6Present" runtime/m6-logcat.txt && grep -q "M6GL" runtime/m6-logcat.txt
 
       - name: Upload M5 snapshot artifact
         uses: actions/upload-artifact@v4
