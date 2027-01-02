@@ -23,6 +23,7 @@ wgpu = "24"
 pollster = "0.4"
 png = "0.17"
 libloading = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [lib]
 name = "minidex_m8"

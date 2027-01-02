@@ -4,6 +4,7 @@
 //!   to native host x86_64 machine code via Cranelift.
 //! - `DynarmicBackend` (feature `dynarmic-ffi`): C++ hybrid bridge to Dynarmic.
 
+use crate::angle_gles::AngleGles;
 use crate::gpu_hw::HardwareGpu;
 use crate::hle_thunks::HleRegistry;
 use crate::memory::{GuestMemory, EXIT_SENTINEL_VA};
@@ -90,6 +91,7 @@ pub trait Arm64Backend {
         syscalls: &mut BionicSyscalls,
         hle: &mut HleRegistry,
         gpu: Option<&mut HardwareGpu>,
+        angle: Option<&mut AngleGles>,
         max_blocks: u64,
     ) -> Result<RunStats>;
 }
@@ -558,6 +560,7 @@ impl Arm64Backend for CraneliftArm64Jit {
         syscalls: &mut BionicSyscalls,
         hle: &mut HleRegistry,
         mut gpu: Option<&mut HardwareGpu>,
+        mut angle: Option<&mut AngleGles>,
         max_blocks: u64,
     ) -> Result<RunStats> {
         let mut blocks_executed = 0u64;
@@ -573,7 +576,7 @@ impl Arm64Backend for CraneliftArm64Jit {
                     .lookup_hle_symbol(pc)
                     .map(|s| s.to_string())
                     .ok_or_else(|| anyhow::anyhow!("unknown HLE trampoline at {pc:#x}"))?;
-                hle.dispatch(&sym, cpu, mem, gpu.as_deref_mut());
+                hle.dispatch(&sym, cpu, mem, gpu.as_deref_mut(), angle.as_deref_mut());
                 cpu.pc = cpu.x[30]; // return to caller LR
                 blocks_executed += 1;
                 continue;

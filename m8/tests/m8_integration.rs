@@ -302,3 +302,236 @@ fn hardware_gpu_wgpu_renders_triangle_png() {
     assert_eq!(&data[0..8], b"\x89PNG\r\n\x1a\n");
     let _ = std::fs::remove_file(&out);
 }
+
+#[test]
+fn angle_gles3_shader_vbo_draw_and_readback() {
+    let Ok(mut angle) = minidex_m8::angle_gles::AngleGles::new(320, 240) else {
+        eprintln!("skipping ANGLE test: libEGL/libGLESv2 unavailable");
+        return;
+    };
+    let vs = angle.gl_create_shader(0x8B31);
+    angle.gl_shader_source(
+        vs,
+        "attribute vec2 aPos; attribute vec3 aCol; varying vec3 vCol; void main(){ vCol=aCol; gl_Position=vec4(aPos,0.0,1.0); }",
+    );
+    angle.gl_compile_shader(vs).unwrap();
+
+    let fs = angle.gl_create_shader(0x8B30);
+    angle.gl_shader_source(
+        fs,
+        "precision mediump float; varying vec3 vCol; void main(){ gl_FragColor=vec4(vCol,1.0); }",
+    );
+    angle.gl_compile_shader(fs).unwrap();
+
+    let prog = angle.gl_create_program();
+    angle.gl_attach_shader(prog, vs);
+    angle.gl_attach_shader(prog, fs);
+    angle.gl_link_program(prog).unwrap();
+    angle.gl_use_program(prog);
+
+    let verts: [f32; 15] = [
+         0.0,  0.7, 0.2, 0.9, 0.5,
+        -0.7, -0.6, 0.2, 0.5, 1.0,
+         0.7, -0.6, 1.0, 0.4, 0.2,
+    ];
+    let vbytes: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let vbo = angle.gl_gen_buffers(1)[0];
+    angle.gl_bind_buffer(0x8892, vbo);
+    angle.gl_buffer_data(0x8892, &vbytes, 0x88E4);
+
+    let pos_loc = angle.gl_get_attrib_location(prog, "aPos") as u32;
+    let col_loc = angle.gl_get_attrib_location(prog, "aCol") as u32;
+    angle.gl_enable_vertex_attrib_array(pos_loc);
+    angle.gl_vertex_attrib_pointer(pos_loc, 2, 0x1406, false, 20, 0);
+    angle.gl_enable_vertex_attrib_array(col_loc);
+    angle.gl_vertex_attrib_pointer(col_loc, 3, 0x1406, false, 20, 8);
+
+    angle.gl_clear_color(0.0, 0.0, 0.0, 1.0);
+    angle.gl_clear(0x4000);
+    angle.gl_draw_arrays(4, 0, 3);
+    angle.egl_swap_buffers();
+
+    let rgba = angle.readback_rgba();
+    let non_black = rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] > 4 || px[1] > 4 || px[2] > 4)
+        .count();
+    assert!(non_black > (320 * 240) / 10, "expected >10% lit pixels on ANGLE, got {non_black}");
+}
+
+#[test]
+fn arm64_jit_guest_drives_real_angle_gles3_shader() {
+    let Ok(mut rt) = M8Runtime::new_with_angle(320, 240) else {
+        eprintln!("skipping ANGLE+JIT test: libEGL/libGLESv2 unavailable");
+        return;
+    };
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let vs_va = data_va;
+    let fs_va = data_va + 0x0200;
+    let vs_ptr = data_va + 0x0400;
+    let fs_ptr = data_va + 0x0410;
+    let vbo_va = data_va + 0x0600;
+    let id_va = data_va + 0x0800;
+    let pos_va = data_va + 0x0820;
+    let col_va = data_va + 0x0840;
+
+    rt.mem.write_cstr(vs_va, "attribute vec2 p; void main(){ gl_Position=vec4(p,0.0,1.0); }").unwrap();
+    rt.mem.write_cstr(fs_va, "precision mediump float; void main(){ gl_FragColor=vec4(0.1,0.9,0.4,1.0); }").unwrap();
+    rt.mem.write_u64(vs_ptr, vs_va).unwrap();
+    rt.mem.write_u64(fs_ptr, fs_va).unwrap();
+    rt.mem.write_cstr(pos_va, "p").unwrap();
+    let _ = col_va;
+
+    let verts: [f32; 6] = [0.0, 0.7, -0.7, -0.6, 0.7, -0.6];
+    let vbytes: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    rt.mem.write_bytes(vbo_va, &vbytes).unwrap();
+
+    let s_clear = rt.mem.allocate_hle_slot("glClear").unwrap();
+    let s_sh = rt.mem.allocate_hle_slot("glCreateShader").unwrap();
+    let s_src = rt.mem.allocate_hle_slot("glShaderSource").unwrap();
+    let s_cmp = rt.mem.allocate_hle_slot("glCompileShader").unwrap();
+    let s_prg = rt.mem.allocate_hle_slot("glCreateProgram").unwrap();
+    let s_att = rt.mem.allocate_hle_slot("glAttachShader").unwrap();
+    let s_lnk = rt.mem.allocate_hle_slot("glLinkProgram").unwrap();
+    let s_use = rt.mem.allocate_hle_slot("glUseProgram").unwrap();
+    let s_gen = rt.mem.allocate_hle_slot("glGenBuffers").unwrap();
+    let s_bnd = rt.mem.allocate_hle_slot("glBindBuffer").unwrap();
+    let s_dat = rt.mem.allocate_hle_slot("glBufferData").unwrap();
+    let s_loc = rt.mem.allocate_hle_slot("glGetAttribLocation").unwrap();
+    let s_en = rt.mem.allocate_hle_slot("glEnableVertexAttribArray").unwrap();
+    let s_ptr = rt.mem.allocate_hle_slot("glVertexAttribPointer").unwrap();
+    let s_drw = rt.mem.allocate_hle_slot("glDrawArrays").unwrap();
+    let s_swp = rt.mem.allocate_hle_slot("eglSwapBuffers").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    c.push(movz64(0, 0x4000, 0));
+    push_u64_imm(&mut c, 9, s_clear); c.push(blr(9));
+
+    c.push(movz64(0, 0x8B31, 0));
+    push_u64_imm(&mut c, 9, s_sh); c.push(blr(9));
+    c.push(orr_mov(19, 0));
+    c.push(orr_mov(0, 19)); c.push(movz64(1, 1, 0)); push_u64_imm(&mut c, 2, vs_ptr); c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 9, s_src); c.push(blr(9));
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 9, s_cmp); c.push(blr(9));
+
+    c.push(movz64(0, 0x8B30, 0));
+    push_u64_imm(&mut c, 9, s_sh); c.push(blr(9));
+    c.push(orr_mov(20, 0));
+    c.push(orr_mov(0, 20)); c.push(movz64(1, 1, 0)); push_u64_imm(&mut c, 2, fs_ptr); c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 9, s_src); c.push(blr(9));
+    c.push(orr_mov(0, 20)); push_u64_imm(&mut c, 9, s_cmp); c.push(blr(9));
+
+    push_u64_imm(&mut c, 9, s_prg); c.push(blr(9));
+    c.push(orr_mov(21, 0));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 19)); push_u64_imm(&mut c, 9, s_att); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 20)); push_u64_imm(&mut c, 9, s_att); c.push(blr(9));
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 9, s_lnk); c.push(blr(9));
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 9, s_use); c.push(blr(9));
+
+    c.push(movz64(0, 1, 0)); push_u64_imm(&mut c, 1, id_va); push_u64_imm(&mut c, 9, s_gen); c.push(blr(9));
+    c.push(movz64(0, 0x8892, 0)); push_u64_imm(&mut c, 10, id_va); c.push(0xB940_0141); push_u64_imm(&mut c, 9, s_bnd); c.push(blr(9));
+    c.push(movz64(0, 0x8892, 0)); c.push(movz64(1, vbytes.len() as u16, 0)); push_u64_imm(&mut c, 2, vbo_va); c.push(movz64(3, 0x88E4, 0));
+    push_u64_imm(&mut c, 9, s_dat); c.push(blr(9));
+
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 1, pos_va); push_u64_imm(&mut c, 9, s_loc); c.push(blr(9));
+    c.push(orr_mov(22, 0));
+    c.push(orr_mov(0, 22)); push_u64_imm(&mut c, 9, s_en); c.push(blr(9));
+    c.push(orr_mov(0, 22)); c.push(movz64(1, 2, 0)); c.push(movz64(2, 0x1406, 0)); c.push(movz64(3, 0, 0)); c.push(movz64(4, 8, 0)); c.push(movz64(5, 0, 0));
+    push_u64_imm(&mut c, 9, s_ptr); c.push(blr(9));
+
+    c.push(movz64(0, 4, 0)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 3, 0)); push_u64_imm(&mut c, 9, s_drw); c.push(blr(9));
+    c.push(movz64(0, 0, 0)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_swp); c.push(blr(9));
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_0000, &c);
+    let stats = rt.call(0x0040_0000, 10_000).unwrap();
+    assert!(stats.hle_calls >= 15);
+    assert!(rt.hle.android_logs.is_empty(), "unexpected GL errors: {:?}", rt.hle.android_logs);
+
+    let rgba = rt.angle_gles.as_ref().unwrap().readback_rgba();
+    let green_pixels = rgba
+        .chunks_exact(4)
+        .filter(|px| px[1] > 180 && px[0] < 60)
+        .count();
+    assert!(green_pixels > (320 * 240) / 10, "expected green triangle from guest JIT, got {green_pixels}");
+}
+
+#[test]
+fn apk_native_bundle_loads_arm64_so_and_assets() {
+    use std::io::Write;
+    let elf_bytes = build_minimal_elf64_gles();
+    let mut apk_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut apk_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("lib/arm64-v8a/libdemo.so", opts).unwrap();
+        zw.write_all(&elf_bytes).unwrap();
+        zw.start_file("assets/hello.txt", opts).unwrap();
+        zw.write_all(b"asset-ok-17").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let bundle = minidex_m8::apk_native::ApkNativeBundle::from_bytes(apk_buf.get_ref()).unwrap();
+    assert!(bundle.arm64_libs.contains_key("libdemo.so"));
+    assert_eq!(bundle.get_asset("hello.txt"), Some(&b"asset-ok-17"[..]));
+
+    let mut rt = M8Runtime::new(None).unwrap();
+    rt.load_apk_bundle(&bundle);
+    let _img = bundle.load_library("libdemo.so", &mut rt.mem, 0x1000_0000).unwrap();
+
+    // Guest code calls AAssetManager_open(0, "hello.txt", 0) -> AAsset_read -> AAsset_close
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    rt.mem.write_cstr(data_va, "hello.txt").unwrap();
+    let out_va = data_va + 0x100;
+
+    let s_open = rt.mem.allocate_hle_slot("AAssetManager_open").unwrap();
+    let s_read = rt.mem.allocate_hle_slot("AAsset_read").unwrap();
+    let s_close = rt.mem.allocate_hle_slot("AAsset_close").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let c = vec![
+        stp_pre(29, 30, -2),
+        movz64(0, 0, 0),
+        movz64(1, (data_va & 0xFFFF) as u16, 0),
+        movk64(1, ((data_va >> 16) & 0xFFFF) as u16, 1),
+        movz64(2, 0, 0),
+        movz64(9, 0, 0),
+    ];
+    let mut code = c;
+    code.pop();
+    push_u64_imm(&mut code, 9, s_open); code.push(blr(9));
+    code.push(orr_mov(19, 0));
+    code.push(orr_mov(0, 19));
+    push_u64_imm(&mut code, 1, out_va);
+    code.push(movz64(2, 32, 0));
+    push_u64_imm(&mut code, 9, s_read); code.push(blr(9));
+    code.push(orr_mov(20, 0));
+    code.push(orr_mov(0, 19));
+    push_u64_imm(&mut code, 9, s_close); code.push(blr(9));
+    code.push(orr_mov(0, 20));
+    code.push(ldp_post(29, 30, 2));
+    code.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_0000, &code);
+    rt.call(0x0040_0000, 1000).unwrap();
+    assert_eq!(rt.cpu.x[0], 11);
+    let mut read_back = [0u8; 11];
+    rt.mem.read_bytes(out_va, &mut read_back).unwrap();
+    assert_eq!(&read_back, b"asset-ok-17");
+}

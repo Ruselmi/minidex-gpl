@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! MiniDeX M8: Rust-dominated C++ hybrid ARM64 JIT + Hardware GPU runtime.
 
+pub mod angle_gles;
+pub mod apk_native;
 pub mod arm64_jit;
 pub mod elf64;
 pub mod gpu_hw;
@@ -8,6 +10,8 @@ pub mod hle_thunks;
 pub mod memory;
 pub mod syscall_bionic;
 
+use crate::angle_gles::AngleGles;
+use crate::apk_native::ApkNativeBundle;
 use crate::arm64_jit::{Arm64Backend, Arm64CpuState, CraneliftArm64Jit, RunStats};
 use crate::gpu_hw::{AngleProbe, HardwareGpu};
 use crate::hle_thunks::HleRegistry;
@@ -25,6 +29,7 @@ pub struct M8Runtime {
     pub syscalls: BionicSyscalls,
     pub hle: HleRegistry,
     pub gpu: Option<HardwareGpu>,
+    pub angle_gles: Option<AngleGles>,
     pub angle: AngleProbe,
 }
 
@@ -51,8 +56,19 @@ impl M8Runtime {
             syscalls: BionicSyscalls::new(),
             hle: HleRegistry::new(),
             gpu,
+            angle_gles: None,
             angle,
         })
+    }
+
+    pub fn new_with_angle(width: u32, height: u32) -> Result<Self> {
+        let mut rt = Self::new(None)?;
+        rt.angle_gles = Some(AngleGles::new(width, height)?);
+        Ok(rt)
+    }
+
+    pub fn load_apk_bundle(&mut self, bundle: &ApkNativeBundle) {
+        self.hle.load_assets(&bundle.assets);
     }
 
     pub fn call(&mut self, entry_va: u64, max_blocks: u64) -> Result<RunStats> {
@@ -65,6 +81,7 @@ impl M8Runtime {
             &mut self.syscalls,
             &mut self.hle,
             self.gpu.as_mut(),
+            self.angle_gles.as_mut(),
             max_blocks,
         )
     }
