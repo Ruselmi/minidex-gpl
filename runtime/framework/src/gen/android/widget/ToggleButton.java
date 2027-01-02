@@ -1,12 +1,59 @@
 package android.widget;
 
-public class ToggleButton {
-    public ToggleButton(android.content.Context p0, android.util.AttributeSet p1, int p2) {}
-    public void drawableStateChanged() {}
-    public void setAllCaps(boolean p0) {}
-    public void setBackgroundDrawable(android.graphics.drawable.Drawable p0) {}
-    public void setBackgroundResource(int p0) {}
-    public void setCompoundDrawables(android.graphics.drawable.Drawable p0, android.graphics.drawable.Drawable p1, android.graphics.drawable.Drawable p2, android.graphics.drawable.Drawable p3) {}
-    public void setCompoundDrawablesRelative(android.graphics.drawable.Drawable p0, android.graphics.drawable.Drawable p1, android.graphics.drawable.Drawable p2, android.graphics.drawable.Drawable p3) {}
-    public void setFilters(android.text.InputFilter[] p0) {}
+import android.content.Context;
+
+public class ToggleButton extends CompoundButton {
+    private CharSequence textOn = "ON";
+    private CharSequence textOff = "OFF";
+
+    public ToggleButton() {
+        this(null);
+    }
+
+    public ToggleButton(Context context) {
+        super(context);
+        syncText();
+    }
+
+    public ToggleButton(Context context, int style) {
+        super(context, style);
+        syncText();
+    }
+
+    public ToggleButton(Context context, android.util.AttributeSet attrs, int defStyleAttr) {
+        super(context);
+        syncText();
+    }
+
+    public void setTextOn(CharSequence textOn) {
+        this.textOn = textOn;
+        syncText();
+    }
+
+    public void setTextOff(CharSequence textOff) {
+        this.textOff = textOff;
+        syncText();
+    }
+
+    public CharSequence getTextOn() {
+        return textOn;
+    }
+
+    public CharSequence getTextOff() {
+        return textOff;
+    }
+
+    public void setChecked(boolean checked) {
+        super.setChecked(checked);
+        syncText();
+    }
+
+    public void toggle() {
+        setChecked(!isChecked());
+    }
+
+    private void syncText() {
+        CharSequence state = isChecked() ? textOn : textOff;
+        setText(state != null ? state : "");
+    }
 }

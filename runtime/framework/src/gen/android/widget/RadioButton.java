@@ -1,15 +1,44 @@
 package android.widget;
 
-public class RadioButton {
-    public RadioButton(android.content.Context p0, android.util.AttributeSet p1, int p2) {}
-    public void drawableStateChanged() {}
-    public int getCompoundPaddingLeft() { return 0; }
-    public void onAttachedToWindow() {}
-    public void setAllCaps(boolean p0) {}
-    public void setBackgroundDrawable(android.graphics.drawable.Drawable p0) {}
-    public void setBackgroundResource(int p0) {}
-    public void setButtonDrawable(android.graphics.drawable.Drawable p0) {}
-    public void setCompoundDrawables(android.graphics.drawable.Drawable p0, android.graphics.drawable.Drawable p1, android.graphics.drawable.Drawable p2, android.graphics.drawable.Drawable p3) {}
-    public void setCompoundDrawablesRelative(android.graphics.drawable.Drawable p0, android.graphics.drawable.Drawable p1, android.graphics.drawable.Drawable p2, android.graphics.drawable.Drawable p3) {}
-    public void setFilters(android.text.InputFilter[] p0) {}
+import android.content.Context;
+
+public class RadioButton extends CompoundButton {
+    public RadioButton() {
+        this(null);
+    }
+
+    public RadioButton(Context context) {
+        super(context);
+    }
+
+    public RadioButton(Context context, int style) {
+        super(context, style);
+    }
+
+    public RadioButton(Context context, android.util.AttributeSet attrs, int defStyleAttr) {
+        super(context);
+    }
+
+    public void toggle() {}
+
+    public void setChecked(boolean checked) {
+        if (isChecked() == checked) {
+            return;
+        }
+        super.setChecked(checked);
+        if (checked) {
+            Object parent = getParent();
+            if (parent instanceof RadioGroup) {
+                ((RadioGroup) parent).onRadioButtonChecked(this);
+            }
+        }
+    }
+
+    public boolean performClick() {
+        boolean handled = super.performClick();
+        if (!isChecked()) {
+            setChecked(true);
+        }
+        return handled;
+    }
 }

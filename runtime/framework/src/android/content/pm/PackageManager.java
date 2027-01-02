@@ -91,7 +91,15 @@ public class PackageManager {
         return PERMISSION_GRANTED;
     }
 
+    public int checkSelfPermission(String permName) {
+        return PERMISSION_GRANTED;
+    }
+
     public boolean hasSystemFeature(String name) {
+        return false;
+    }
+
+    public boolean hasSystemFeature(String name, int version) {
         return false;
     }
 

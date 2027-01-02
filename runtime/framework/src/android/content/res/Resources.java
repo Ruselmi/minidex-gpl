@@ -115,15 +115,15 @@ public class Resources {
     }
 
     public android.graphics.drawable.Drawable getDrawable(int id) {
-        return null;
+        return new android.graphics.drawable.ColorDrawable(0xff000000);
     }
 
     public android.graphics.drawable.Drawable getDrawable(int id, Theme theme) {
-        return null;
+        return getDrawable(id);
     }
 
     public android.graphics.drawable.Drawable getDrawableForDensity(int id, int density, Theme theme) {
-        return null;
+        return getDrawable(id);
     }
 
     public int getColor(int id, Theme theme) {
@@ -237,7 +237,7 @@ public class Resources {
         }
 
         public android.graphics.drawable.Drawable getDrawable(int resId) {
-            return null;
+            return new android.graphics.drawable.ColorDrawable(0xff000000);
         }
 
         public int getColor(int resId, int defaultColor) {

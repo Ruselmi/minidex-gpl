@@ -1,5 +1,5 @@
 package android.webkit;
 
-public class ValueCallback {
-    public void onReceiveValue(java.lang.Object p0) {}
+public interface ValueCallback<T> {
+    void onReceiveValue(T value);
 }

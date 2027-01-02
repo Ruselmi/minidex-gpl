@@ -10,7 +10,23 @@ public class CompoundButton extends android.widget.Button {
     private boolean checked;
     private OnCheckedChangeListener listener;
 
+    public CompoundButton() {
+        super((Context) null);
+    }
+
     public CompoundButton(Context context) {
+        super(context);
+    }
+
+    public CompoundButton(Context context, int style) {
+        super(context, style);
+    }
+
+    public CompoundButton(Context context, android.util.AttributeSet attrs) {
+        super(context);
+    }
+
+    public CompoundButton(Context context, android.util.AttributeSet attrs, int defStyleAttr) {
         super(context);
     }
 
@@ -33,6 +49,15 @@ public class CompoundButton extends android.widget.Button {
 
     public void toggle() {
         setChecked(!checked);
+    }
+
+    public boolean performClick() {
+        boolean before = checked;
+        boolean handled = super.performClick();
+        if (checked == before) {
+            toggle();
+        }
+        return handled;
     }
 
     public void drawableHotspotChanged(float p0, float p1) {}

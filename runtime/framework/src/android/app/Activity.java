@@ -172,7 +172,7 @@ public class Activity extends Context implements Window.Callback {
         if (name != null && name.equals(LOCATION_SERVICE)) {
             return new android.location.LocationManager();
         }
-        return null;
+        return super.getSystemService(name);
     }
 
     public Window getWindow() {

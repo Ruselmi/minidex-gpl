@@ -4,11 +4,13 @@
 //! invoke-custom for `StringConcatFactory`, and cooperative green threads.
 
 use crate::apk::{Apk, ComponentKind, Manifest};
+use crate::binder_client::{AndroidServices, PLATFORM_BIN_ENV};
 use crate::dex::{CodeItem, Dex, EncodedValue, MethodHandleItem};
 use crate::res::Resources;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 const JAVA_LANG_OBJECT: &str = "Ljava/lang/Object;";
@@ -23,6 +25,11 @@ const HOST_DISPLAY_DENSITY_DPI: i32 = 160;
 const HOST_TOTAL_MEM: i64 = 4_294_967_296;
 const HOST_AVAIL_MEM: i64 = 2_147_483_648;
 const HOST_MEM_THRESHOLD: i64 = 268_435_456;
+
+/// Opt-in for real Android system-service calls through `binder_client`.
+/// Set to `1`/`true`/`yes`/`on` to enable; off by default so host tests and
+/// manifest-backed service answers stay unchanged.
+pub const PLATFORM_SERVICES_ENV: &str = "MINIDEX_PLATFORM_SERVICES";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Native {
@@ -515,6 +522,39 @@ type MethodCacheKey = (String, String, String);
 type MethodCacheEntry = Option<(usize, u32, u32, String)>;
 type FieldCacheKey = (String, String, String, bool);
 
+#[derive(Clone, Debug)]
+enum M7PrefOp {
+    PutString(String, Option<String>),
+    PutInt(String, i32),
+    PutLong(String, i64),
+    PutFloat(String, f32),
+    PutBoolean(String, bool),
+    Remove(String),
+    Clear,
+}
+
+#[derive(Clone)]
+struct M7Editor {
+    package: String,
+    name: String,
+    ops: Vec<M7PrefOp>,
+}
+
+#[derive(Default)]
+struct M7Host {
+    controller: Option<crate::permissions::PermissionController>,
+    manifest: Option<crate::permissions::ManifestPermissions>,
+    declared_override: Option<crate::permissions::ManifestPermissions>,
+    request_codes: HashMap<i32, u64>,
+    pending_receivers: HashMap<i32, Value>,
+    permission_results: HashMap<i32, Vec<(String, i32)>>,
+    notifications: HashMap<String, crate::permissions::NotificationManager>,
+    prefs: HashMap<(String, String), crate::storage::SharedPreferences>,
+    editors: HashMap<usize, M7Editor>,
+    data_dir: Option<PathBuf>,
+    json: HashMap<usize, crate::storage::JsonValue>,
+}
+
 pub struct Vm<'w> {
     dexs: Vec<Dex>,
     out: &'w mut dyn Write,
@@ -529,6 +569,7 @@ pub struct Vm<'w> {
     apk: Option<Apk>,
     resources: Option<Resources>,
     manifest: Option<Manifest>,
+    platform_services: Option<AndroidServices>,
     jni_libs: Vec<(String, crate::jni::HostLibrary)>,
     jni_registry: crate::jni::NativeRegistry,
     jni_load_error: Option<String>,
@@ -541,6 +582,7 @@ pub struct Vm<'w> {
     method_misses: Cell<u64>,
     field_hits: Cell<u64>,
     field_misses: Cell<u64>,
+    m7: M7Host,
 }
 
 impl<'w> Vm<'w> {
@@ -559,6 +601,11 @@ impl<'w> Vm<'w> {
             apk: None,
             resources: None,
             manifest: None,
+            platform_services: if env_flag(PLATFORM_SERVICES_ENV) {
+                Some(AndroidServices::new())
+            } else {
+                None
+            },
             jni_libs: Vec::new(),
             jni_registry: crate::jni::new_native_registry(),
             jni_load_error: None,
@@ -571,6 +618,7 @@ impl<'w> Vm<'w> {
             method_misses: Cell::new(0),
             field_hits: Cell::new(0),
             field_misses: Cell::new(0),
+            m7: M7Host::default(),
         }
     }
 
@@ -612,6 +660,28 @@ impl<'w> Vm<'w> {
 
     pub fn manifest(&self) -> Option<&Manifest> {
         self.manifest.as_ref()
+    }
+
+    /// Opt in or out of real Android system-service calls (`binder_client`).
+    /// Off by default; also enabled by `MINIDEX_PLATFORM_SERVICES=1`. The
+    /// platform path only runs on Android or when `MINIDEX_PLATFORM_BIN` names
+    /// an override directory, and any platform failure falls back to the
+    /// manifest-backed service answers.
+    pub fn set_platform_services(&mut self, enabled: bool) {
+        self.platform_services = if enabled {
+            Some(AndroidServices::new())
+        } else {
+            None
+        };
+    }
+
+    pub fn platform_services_enabled(&self) -> bool {
+        self.platform_services.is_some()
+    }
+
+    fn platform_services_active(&self) -> bool {
+        self.platform_services.is_some()
+            && (cfg!(target_os = "android") || std::env::var_os(PLATFORM_BIN_ENV).is_some())
     }
 
     pub fn run_main(&mut self, class_descriptor: &str) -> VRes<()> {
@@ -661,6 +731,9 @@ impl<'w> Vm<'w> {
     ) -> VRes<Option<Value>> {
         let desc = normalize_desc(class_desc);
         self.init_class(&desc)?;
+        if let Some(r) = self.try_m7_host_native(&desc, name, proto, args)? {
+            return Ok(r);
+        }
         if let Some(r) = self.try_services_native(&desc, name, proto, args)? {
             return Ok(r);
         }
@@ -847,6 +920,11 @@ impl<'w> Vm<'w> {
 
     pub(crate) fn make_string(&self, s: String) -> Value {
         string_value(s)
+    }
+
+    /// Allocate a Java `String` value for host-side tests and tooling.
+    pub fn new_string(&self, s: &str) -> Value {
+        string_value(s.to_string())
     }
 
     pub(crate) fn make_exception(&self, class: &str) -> Fault {
@@ -2785,7 +2863,11 @@ impl<'w> Vm<'w> {
         let decl_key = format!("{decl_class}->{name}{proto}");
         let is_static = kind == 3;
 
-        if !is_static {
+        if is_static {
+            if let Some(r) = self.try_services_native(&decl_class, &name, &proto, args)? {
+                return Ok(InvokeOutcome::Done(r));
+            }
+        } else {
             if let Some(r) = self.try_services_native(&decl_class, &name, &proto, args)? {
                 return Ok(InvokeOutcome::Done(r));
             }
@@ -2816,6 +2898,9 @@ impl<'w> Vm<'w> {
             }
         };
 
+        if let Some(r) = self.try_m7_host_native(&decl_class, &name, &proto, args)? {
+            return Ok(InvokeOutcome::Done(r));
+        }
         if let Some(outcome) = self.monitor_native(th, tid, &decl_key, args)? {
             return Ok(outcome);
         }
@@ -3812,6 +3897,1440 @@ impl<'w> Vm<'w> {
         Ok(None)
     }
 
+    // ---- M7 host services: permissions, notifications, SharedPreferences, JSON ----
+
+    /// Declare the app's `uses-permission` entries directly (equivalent to
+    /// parsing the APK manifest). Resets the permission controller so the
+    /// next check installs the new manifest on top of persisted grants.
+    pub fn set_manifest_permissions(&mut self, permissions: &[&str]) {
+        self.m7.declared_override = Some(
+            crate::permissions::ManifestPermissions::from_permissions(permissions),
+        );
+        self.m7.controller = None;
+        self.m7.manifest = None;
+    }
+
+    /// Declare permissions from an XML manifest snippet.
+    pub fn set_manifest_permission_xml(&mut self, xml: &str) {
+        self.m7.declared_override = Some(crate::permissions::ManifestPermissions::parse(xml));
+        self.m7.controller = None;
+        self.m7.manifest = None;
+    }
+
+    /// Override the base directory under which app data (`shared_prefs/`,
+    /// `permissions.json`) is persisted. Defaults to `MINIDEX_DATA_DIR` when
+    /// set, otherwise `<temp>/minidex-data`.
+    pub fn set_host_data_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.m7.data_dir = Some(dir.into());
+        self.m7.prefs.clear();
+        self.m7.editors.clear();
+        self.m7.notifications.clear();
+        self.m7.controller = None;
+        self.m7.manifest = None;
+    }
+
+    /// Result recorded for the last `requestPermissions` with `request_code`
+    /// (normalized permission name, 0/-1 grant code), consumed once.
+    pub fn take_permission_result(&mut self, request_code: i32) -> Option<Vec<(String, i32)>> {
+        self.m7.permission_results.remove(&request_code)
+    }
+
+    /// Active host-posted notification count for `package`.
+    pub fn host_notification_count(&self, package: &str) -> usize {
+        self.m7
+            .notifications
+            .get(package)
+            .map(|m| m.active_count())
+            .unwrap_or(0)
+    }
+
+    /// Deliver a host-side user decision for a pending `requestPermissions`
+    /// call, invoking `onRequestPermissionsResult` when the requesting
+    /// Activity is still known.
+    pub fn deliver_permission_decision(
+        &mut self,
+        request_code: i32,
+        decisions: &[bool],
+    ) -> VRes<Option<Vec<i32>>> {
+        let Some(request_id) = self.m7.request_codes.remove(&request_code) else {
+            return Ok(None);
+        };
+        let package = self
+            .m7
+            .controller
+            .as_ref()
+            .map(|c| c.self_package.clone())
+            .unwrap_or_default();
+        let mut results: Vec<(String, i32)> = Vec::new();
+        if let Some(ctrl) = self.m7.controller.as_mut() {
+            if let Ok(res) = ctrl.deliver_decision(request_id, decisions) {
+                results = res.results.clone();
+            }
+            let _ = ctrl.take_result(request_id);
+        }
+        if results.is_empty() {
+            return Ok(None);
+        }
+        self.m7_save_permissions(&package);
+        let codes: Vec<i32> = results.iter().map(|(_, c)| *c).collect();
+        self.m7.permission_results.insert(request_code, results.clone());
+        if let Some(receiver) = self.m7.pending_receivers.remove(&request_code) {
+            self.m7_invoke_permission_callback(&receiver, request_code, &results);
+        }
+        Ok(Some(codes))
+    }
+
+    fn m7_data_base(&self) -> PathBuf {
+        if let Some(dir) = &self.m7.data_dir {
+            return dir.clone();
+        }
+        std::env::var_os("MINIDEX_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("minidex-data"))
+    }
+
+    fn m7_dirs(&self, package: &str) -> Option<crate::storage::AppDirs> {
+        crate::storage::AppDirs::new(self.m7_data_base(), package).ok()
+    }
+
+    fn m7_field(&self, obj: &Value, name: &str) -> Option<Value> {
+        if let Value::Object(o) = obj {
+            let b = o.borrow();
+            if let Some(v) = b.fields.get(name) {
+                return Some(v.clone());
+            }
+            for (k, v) in b.fields.iter() {
+                if let Some(rest) = k.rsplit("->").next() {
+                    if rest.split(':').next() == Some(name) {
+                        return Some(v.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn m7_field_str(&self, obj: &Value, name: &str) -> Option<String> {
+        let v = self.m7_field(obj, name)?;
+        match v {
+            Value::Null => None,
+            _ => Some(self.as_text(&v)),
+        }
+    }
+
+    fn m7_field_i32(&self, obj: &Value, name: &str) -> Option<i32> {
+        match self.m7_field(obj, name)? {
+            Value::Int(i) => Some(i),
+            Value::Long(l) => Some(l as i32),
+            _ => None,
+        }
+    }
+
+    fn m7_field_i64(&self, obj: &Value, name: &str) -> Option<i64> {
+        match self.m7_field(obj, name)? {
+            Value::Int(i) => Some(i as i64),
+            Value::Long(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    fn m7_field_bool(&self, obj: &Value, name: &str) -> Option<bool> {
+        match self.m7_field(obj, name)? {
+            Value::Int(i) => Some(i != 0),
+            Value::Long(l) => Some(l != 0),
+            _ => None,
+        }
+    }
+
+    fn m7_package(&self, receiver: Option<&Value>) -> String {
+        if let Some(m) = &self.manifest {
+            if !m.package.is_empty() {
+                return m.package.clone();
+            }
+        }
+        if let Some(v) = receiver {
+            if let Some(p) = self.m7_field_str(v, "packageName") {
+                if !p.is_empty() {
+                    return p;
+                }
+            }
+        }
+        "minidex.app".to_string()
+    }
+
+    fn m7_declared_permissions(&self) -> crate::permissions::ManifestPermissions {
+        if let Some(m) = &self.m7.declared_override {
+            return m.clone();
+        }
+        if let Some(apk) = &self.apk {
+            if let Ok(bytes) = apk.read("AndroidManifest.xml") {
+                let perms = axml_uses_permissions(&bytes);
+                if !perms.is_empty() {
+                    let refs: Vec<&str> = perms.iter().map(|s| s.as_str()).collect();
+                    return crate::permissions::ManifestPermissions::from_permissions(&refs);
+                }
+            }
+        }
+        crate::permissions::ManifestPermissions::from_permissions(&[])
+    }
+
+    fn m7_ensure_permissions(&mut self, package: &str) {
+        let matches = self
+            .m7
+            .controller
+            .as_ref()
+            .map(|c| c.self_package == package)
+            .unwrap_or(false);
+        if matches {
+            return;
+        }
+        let manifest = self.m7_declared_permissions();
+        let mut ctrl = crate::permissions::PermissionController::for_package(package);
+        if let Some(dirs) = self.m7_dirs(package) {
+            let path = dirs.data_dir().join("permissions.json");
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if let Ok(store) = crate::permissions::PermissionStore::from_json(&text) {
+                    ctrl.store = store;
+                }
+            }
+        }
+        ctrl.install_package(package, &manifest);
+        self.m7.controller = Some(ctrl);
+        self.m7.manifest = Some(manifest);
+    }
+
+    fn m7_save_permissions(&self, package: &str) {
+        let Some(ctrl) = &self.m7.controller else {
+            return;
+        };
+        let Some(dirs) = self.m7_dirs(package) else {
+            return;
+        };
+        let path = dirs.data_dir().join("permissions.json");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, ctrl.store.to_json());
+    }
+
+    fn m7_check_permission(&mut self, package: &str, permission: &str, self_ctx: bool) -> i32 {
+        let normalized = crate::permissions::normalize_permission(permission);
+        if normalized.is_empty() {
+            return crate::permissions::PERMISSION_DENIED;
+        }
+        if crate::permissions::is_normal_permission(&normalized) {
+            return crate::permissions::PERMISSION_GRANTED;
+        }
+        self.m7_ensure_permissions(package);
+        self.m7
+            .controller
+            .as_ref()
+            .map(|c| {
+                if self_ctx {
+                    c.check_self_permission(&normalized)
+                } else {
+                    c.check_permission(package, &normalized)
+                }
+            })
+            .unwrap_or(crate::permissions::PERMISSION_DENIED)
+    }
+
+    fn m7_array_strings(&self, v: Option<&Value>) -> Vec<String> {
+        if let Some(Value::Object(o)) = v {
+            if let Some(arr) = &o.borrow().array {
+                return arr
+                    .iter()
+                    .filter_map(|x| match x {
+                        Value::Null => None,
+                        _ => Some(self.as_text(x)),
+                    })
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    fn m7_invoke_permission_callback(
+        &mut self,
+        receiver: &Value,
+        request_code: i32,
+        results: &[(String, i32)],
+    ) {
+        let perm_vals: Vec<Value> = results
+            .iter()
+            .map(|(p, _)| self.make_string(p.clone()))
+            .collect();
+        let perm_arr = alloc_obj(Object {
+            class: "[Ljava/lang/String;".into(),
+            array: Some(perm_vals),
+            ..Default::default()
+        });
+        let res_vals: Vec<Value> = results.iter().map(|(_, r)| Value::Int(*r)).collect();
+        let res_arr = alloc_obj(Object {
+            class: "[I".into(),
+            array: Some(res_vals),
+            ..Default::default()
+        });
+        let cls = match receiver {
+            Value::Object(o) => o.borrow().class.clone(),
+            _ => return,
+        };
+        let call = self.call_method(
+            &cls,
+            "onRequestPermissionsResult",
+            "(I[Ljava/lang/String;[I)V",
+            &[
+                receiver.clone(),
+                Value::Int(request_code),
+                perm_arr,
+                res_arr,
+            ],
+        );
+        match call {
+            Ok(_) => {
+                let _ = writeln!(
+                    self.out,
+                    "I/Permissions: onRequestPermissionsResult requestCode={request_code}"
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(
+                    self.out,
+                    "W/Permissions: onRequestPermissionsResult failed: {e}"
+                );
+            }
+        }
+    }
+
+    fn m7_request_permissions(
+        &mut self,
+        receiver: &Value,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        let package = self.m7_package(Some(receiver));
+        self.m7_ensure_permissions(&package);
+        let request_code = m7_arg_i32(args, 2);
+        let perms = self.m7_array_strings(args.get(1));
+        let declared = self.m7.manifest.clone().unwrap_or_default();
+        let manifest = if declared.requested().is_empty() {
+            let refs: Vec<&str> = perms.iter().map(|p| p.as_str()).collect();
+            crate::permissions::ManifestPermissions::from_permissions(&refs)
+        } else {
+            declared
+        };
+        let started = self
+            .m7
+            .controller
+            .as_mut()
+            .map(|c| c.start_request(&package, &perms, &manifest));
+        let pending = match started {
+            Some(Ok(p)) => p,
+            Some(Err(e)) => {
+                let _ = writeln!(self.out, "W/Permissions: request rejected: {e}");
+                let denied: Vec<(String, i32)> = perms
+                    .iter()
+                    .map(|p| {
+                        (
+                            crate::permissions::normalize_permission(p),
+                            crate::permissions::PERMISSION_DENIED,
+                        )
+                    })
+                    .collect();
+                self.m7
+                    .permission_results
+                    .insert(request_code, denied.clone());
+                self.m7
+                    .pending_receivers
+                    .insert(request_code, receiver.clone());
+                self.add_root(receiver);
+                self.m7_invoke_permission_callback(receiver, request_code, &denied);
+                return Ok(Some(Some(Value::Null)));
+            }
+            None => return Ok(Some(Some(Value::Null))),
+        };
+        let request_id = pending.request_id;
+        let perm_names = pending.permissions.clone();
+        self.m7.request_codes.insert(request_code, request_id);
+        let decisions: Vec<bool> = vec![true; perm_names.len()];
+        let mut results: Vec<(String, i32)> = Vec::new();
+        if let Some(ctrl) = self.m7.controller.as_mut() {
+            if let Ok(res) = ctrl.deliver_decision(request_id, &decisions) {
+                results = res.results.clone();
+            }
+            let _ = ctrl.take_result(request_id);
+        }
+        if results.is_empty() {
+            results = perm_names
+                .iter()
+                .map(|p| (p.clone(), crate::permissions::PERMISSION_DENIED))
+                .collect();
+        }
+        self.m7_save_permissions(&package);
+        for (p, r) in &results {
+            let _ = writeln!(
+                self.out,
+                "I/Permissions: requestCode={request_code} {p}={r}"
+            );
+        }
+        self.m7
+            .permission_results
+            .insert(request_code, results.clone());
+        self.m7
+            .pending_receivers
+            .insert(request_code, receiver.clone());
+        self.add_root(receiver);
+        self.m7_invoke_permission_callback(receiver, request_code, &results);
+        Ok(Some(Some(Value::Null)))
+    }
+
+    fn m7_prefs_get(&mut self, package: &str, name: &str) {
+        let key = (package.to_string(), name.to_string());
+        if self.m7.prefs.contains_key(&key) {
+            return;
+        }
+        let prefs = self
+            .m7_dirs(package)
+            .and_then(|d| d.shared_prefs(name).ok())
+            .unwrap_or_else(crate::storage::SharedPreferences::in_memory);
+        self.m7.prefs.insert(key, prefs);
+    }
+
+    fn m7_pref_target(&self, receiver: &Value) -> Option<(String, String)> {
+        let pkg = self.get_string_field(receiver, "_m7_pkg")?;
+        let name = self.get_string_field(receiver, "_m7_name")?;
+        Some((pkg, name))
+    }
+
+    fn m7_context_shared_prefs(
+        &mut self,
+        receiver: &Value,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        let mut name = self.arg_text(args, 1);
+        if name.is_empty() {
+            name = "default".to_string();
+        }
+        let package = self.m7_package(Some(receiver));
+        let obj = alloc_obj(Object {
+            class: "Landroid/content/SharedPreferencesImpl;".into(),
+            ..Default::default()
+        });
+        let pkg_val = self.make_string(package);
+        let name_val = self.make_string(name);
+        self.field_set(&obj, "_m7_pkg", pkg_val);
+        self.field_set(&obj, "_m7_name", name_val);
+        Ok(Some(Some(obj)))
+    }
+
+    fn m7_shared_pref_native(
+        &mut self,
+        receiver: &Value,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        let Some((pkg, pref_name)) = self.m7_pref_target(receiver) else {
+            return Ok(None);
+        };
+        match (name, proto) {
+            ("getString", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") => {
+                self.m7_prefs_get(&pkg, &pref_name);
+                let key = self.arg_text(args, 1);
+                let value = self
+                    .m7
+                    .prefs
+                    .get(&(pkg, pref_name))
+                    .and_then(|p| p.get_string(&key).map(|s| s.to_string()));
+                Ok(Some(Some(match value {
+                    Some(s) => self.make_string(s),
+                    None => args.get(2).cloned().unwrap_or(Value::Null),
+                })))
+            }
+            ("getInt", "(Ljava/lang/String;I)I") => {
+                self.m7_prefs_get(&pkg, &pref_name);
+                let key = self.arg_text(args, 1);
+                let value = self
+                    .m7
+                    .prefs
+                    .get(&(pkg, pref_name))
+                    .and_then(|p| p.get_int(&key));
+                Ok(Some(Some(Value::Int(
+                    value.unwrap_or_else(|| m7_arg_i32(args, 2)),
+                ))))
+            }
+            ("getLong", "(Ljava/lang/String;J)J") => {
+                self.m7_prefs_get(&pkg, &pref_name);
+                let key = self.arg_text(args, 1);
+                let value = self
+                    .m7
+                    .prefs
+                    .get(&(pkg, pref_name))
+                    .and_then(|p| p.get_long(&key));
+                Ok(Some(Some(Value::Long(
+                    value.unwrap_or_else(|| m7_arg_i64(args, 2)),
+                ))))
+            }
+            ("getFloat", "(Ljava/lang/String;F)F") => {
+                self.m7_prefs_get(&pkg, &pref_name);
+                let key = self.arg_text(args, 1);
+                let value = self
+                    .m7
+                    .prefs
+                    .get(&(pkg, pref_name))
+                    .and_then(|p| p.get_float(&key));
+                Ok(Some(Some(Value::Float(
+                    value.unwrap_or_else(|| m7_arg_f32(args, 2)),
+                ))))
+            }
+            ("getBoolean", "(Ljava/lang/String;Z)Z") => {
+                self.m7_prefs_get(&pkg, &pref_name);
+                let key = self.arg_text(args, 1);
+                let value = self
+                    .m7
+                    .prefs
+                    .get(&(pkg, pref_name))
+                    .and_then(|p| p.get_bool(&key));
+                let default = m7_arg_i32(args, 2) != 0;
+                Ok(Some(Some(Value::Int(
+                    value.unwrap_or(default) as i32,
+                ))))
+            }
+            ("contains", "(Ljava/lang/String;)Z") => {
+                self.m7_prefs_get(&pkg, &pref_name);
+                let key = self.arg_text(args, 1);
+                let found = self
+                    .m7
+                    .prefs
+                    .get(&(pkg, pref_name))
+                    .map(|p| p.contains(&key))
+                    .unwrap_or(false);
+                Ok(Some(Some(Value::Int(found as i32))))
+            }
+            ("edit", "()Landroid/content/SharedPreferences$Editor;") => {
+                let obj = alloc_obj(Object {
+                    class: "Landroid/content/SharedPreferencesImpl$EditorImpl;".into(),
+                    ..Default::default()
+                });
+                let pkg_val = self.make_string(pkg.clone());
+                let name_val = self.make_string(pref_name.clone());
+                self.field_set(&obj, "_m7_pkg", pkg_val);
+                self.field_set(&obj, "_m7_name", name_val);
+                if let Value::Object(o) = &obj {
+                    let ptr = Rc::as_ptr(o) as usize;
+                    self.m7.editors.insert(
+                        ptr,
+                        M7Editor {
+                            package: pkg,
+                            name: pref_name,
+                            ops: Vec::new(),
+                        },
+                    );
+                }
+                Ok(Some(Some(obj)))
+            }
+            ("registerOnSharedPreferenceChangeListener", _)
+            | ("unregisterOnSharedPreferenceChangeListener", _) => {
+                Ok(Some(Some(Value::Null)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn m7_editor_native(
+        &mut self,
+        receiver: &Value,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        let Value::Object(o) = receiver else {
+            return Ok(None);
+        };
+        let ptr = Rc::as_ptr(o) as usize;
+        if !self.m7.editors.contains_key(&ptr) {
+            return Ok(None);
+        }
+        let key = self.arg_text(args, 1);
+        let editor_proto = "(Ljava/lang/String;";
+        match (name, proto) {
+            ("putString", p)
+                if p == "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;" =>
+            {
+                let val = match args.get(2) {
+                    Some(v) if !matches!(v, Value::Null) => Some(self.as_text(v)),
+                    _ => None,
+                };
+                self.m7
+                    .editors
+                    .get_mut(&ptr)
+                    .unwrap()
+                    .ops
+                    .push(M7PrefOp::PutString(key, val));
+                Ok(Some(Some(receiver.clone())))
+            }
+            ("putInt", p) if p == "(Ljava/lang/String;I)Landroid/content/SharedPreferences$Editor;" => {
+                let v = m7_arg_i32(args, 2);
+                self.m7
+                    .editors
+                    .get_mut(&ptr)
+                    .unwrap()
+                    .ops
+                    .push(M7PrefOp::PutInt(key, v));
+                Ok(Some(Some(receiver.clone())))
+            }
+            ("putLong", p)
+                if p == "(Ljava/lang/String;J)Landroid/content/SharedPreferences$Editor;" =>
+            {
+                let v = m7_arg_i64(args, 2);
+                self.m7
+                    .editors
+                    .get_mut(&ptr)
+                    .unwrap()
+                    .ops
+                    .push(M7PrefOp::PutLong(key, v));
+                Ok(Some(Some(receiver.clone())))
+            }
+            ("putFloat", p)
+                if p == "(Ljava/lang/String;F)Landroid/content/SharedPreferences$Editor;" =>
+            {
+                let v = m7_arg_f32(args, 2);
+                self.m7
+                    .editors
+                    .get_mut(&ptr)
+                    .unwrap()
+                    .ops
+                    .push(M7PrefOp::PutFloat(key, v));
+                Ok(Some(Some(receiver.clone())))
+            }
+            ("putBoolean", p)
+                if p == "(Ljava/lang/String;Z)Landroid/content/SharedPreferences$Editor;" =>
+            {
+                let v = m7_arg_i32(args, 2) != 0;
+                self.m7
+                    .editors
+                    .get_mut(&ptr)
+                    .unwrap()
+                    .ops
+                    .push(M7PrefOp::PutBoolean(key, v));
+                Ok(Some(Some(receiver.clone())))
+            }
+            ("remove", p)
+                if p == "(Ljava/lang/String;)Landroid/content/SharedPreferences$Editor;" =>
+            {
+                self.m7
+                    .editors
+                    .get_mut(&ptr)
+                    .unwrap()
+                    .ops
+                    .push(M7PrefOp::Remove(key));
+                Ok(Some(Some(receiver.clone())))
+            }
+            ("clear", "()Landroid/content/SharedPreferences$Editor;") => {
+                self.m7
+                    .editors
+                    .get_mut(&ptr)
+                    .unwrap()
+                    .ops
+                    .push(M7PrefOp::Clear);
+                Ok(Some(Some(receiver.clone())))
+            }
+            ("commit", "()Z") => {
+                self.m7_apply_editor(receiver);
+                Ok(Some(Some(Value::Int(1))))
+            }
+            ("apply", "()V") => {
+                self.m7_apply_editor(receiver);
+                Ok(Some(Some(Value::Null)))
+            }
+            _ => {
+                let _ = editor_proto;
+                Ok(None)
+            }
+        }
+    }
+
+    fn m7_apply_editor(&mut self, receiver: &Value) {
+        let Value::Object(o) = receiver else {
+            return;
+        };
+        let ptr = Rc::as_ptr(o) as usize;
+        let Some(ed) = self.m7.editors.get(&ptr).cloned() else {
+            return;
+        };
+        let (pkg, pref_name) = (ed.package.clone(), ed.name.clone());
+        self.m7_prefs_get(&pkg, &pref_name);
+        if let Some(prefs) = self.m7.prefs.get_mut(&(pkg, pref_name)) {
+            for op in &ed.ops {
+                match op {
+                    M7PrefOp::PutString(k, Some(v)) => prefs.put_string(k, v),
+                    M7PrefOp::PutString(k, None) => {
+                        prefs.remove(k);
+                    }
+                    M7PrefOp::PutInt(k, v) => prefs.put_int(k, *v),
+                    M7PrefOp::PutLong(k, v) => prefs.put_long(k, *v),
+                    M7PrefOp::PutFloat(k, v) => prefs.put_float(k, *v),
+                    M7PrefOp::PutBoolean(k, v) => prefs.put_bool(k, *v),
+                    M7PrefOp::Remove(k) => {
+                        prefs.remove(k);
+                    }
+                    M7PrefOp::Clear => prefs.clear(),
+                }
+            }
+            if let Err(e) = prefs.commit() {
+                let _ = writeln!(self.out, "W/SharedPreferences: save failed: {e}");
+            }
+        }
+        if let Some(ed_mut) = self.m7.editors.get_mut(&ptr) {
+            ed_mut.ops.clear();
+        }
+    }
+
+    fn m7_notification_package(&self, receiver: &Value) -> String {
+        self.m7_field_str(receiver, "packageName")
+            .unwrap_or_else(|| self.m7_package(None))
+    }
+
+    fn m7_java_channel(&self, ch: &Value) -> Option<crate::permissions::NotificationChannel> {
+        let id = self.m7_field_str(ch, "id")?;
+        if id.is_empty() {
+            return None;
+        }
+        let name = self
+            .m7_field_str(ch, "name")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| id.clone());
+        let importance = self.m7_field_i32(ch, "importance").unwrap_or(3);
+        let mut channel = crate::permissions::NotificationChannel::new(&id, &name, importance).ok()?;
+        if let Some(desc) = self.m7_field_str(ch, "description") {
+            if !desc.is_empty() {
+                channel = channel.with_description(&desc);
+            }
+        }
+        if let Some(badge) = self.m7_field_bool(ch, "showBadge") {
+            channel = channel.with_badge(badge);
+        }
+        Some(channel)
+    }
+
+    fn m7_java_notification(
+        &self,
+        id: i32,
+        notif: &Value,
+    ) -> Option<crate::permissions::Notification> {
+        let channel = self.m7_field_str(notif, "channelId")?;
+        if channel.is_empty() {
+            return None;
+        }
+        let title = self.m7_field_str(notif, "contentTitle").unwrap_or_default();
+        let text = self.m7_field_str(notif, "contentText").unwrap_or_default();
+        let priority = self.m7_field_i32(notif, "priority").unwrap_or(0);
+        let when = self.m7_field_i64(notif, "when").unwrap_or(0).max(0) as u64;
+        let ongoing = self.m7_field_bool(notif, "ongoing").unwrap_or(false);
+        let auto_cancel = self.m7_field_bool(notif, "autoCancel").unwrap_or(false);
+        let builder = crate::permissions::Notification::builder(&channel)
+            .id(id.max(0) as u32)
+            .title(&title)
+            .text(&text)
+            .priority(priority)
+            .when(when)
+            .ongoing(ongoing)
+            .auto_cancel(auto_cancel);
+        builder.build().ok()
+    }
+
+    fn m7_notification_native(
+        &mut self,
+        receiver: &Value,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        let package = self.m7_notification_package(receiver);
+        if !self.m7.notifications.contains_key(&package) {
+            self.m7.notifications.insert(
+                package.clone(),
+                crate::permissions::NotificationManager::new(&package),
+            );
+        }
+        match (name, proto) {
+            ("createNotificationChannel", "(Landroid/app/NotificationChannel;)V") => {
+                let Some(ch_val) = args.get(1) else {
+                    return Ok(None);
+                };
+                let Some(channel) = self.m7_java_channel(ch_val) else {
+                    return Ok(None);
+                };
+                let id = channel.id.clone();
+                let res = self
+                    .m7
+                    .notifications
+                    .get_mut(&package)
+                    .unwrap()
+                    .create_notification_channel(channel);
+                match res {
+                    Ok(()) => {
+                        let _ = writeln!(self.out, "I/NotificationManager: channel {id}");
+                        Ok(Some(Some(Value::Null)))
+                    }
+                    Err(e) => {
+                        let _ = writeln!(self.out, "W/NotificationManager: channel {id}: {e}");
+                        Ok(None)
+                    }
+                }
+            }
+            ("notify", "(ILandroid/app/Notification;)V")
+            | ("notify", "(Ljava/lang/String;ILandroid/app/Notification;)V") => {
+                let (tag, id, notif_val) = if proto.starts_with("(I") {
+                    (String::new(), m7_arg_i32(args, 1), args.get(2))
+                } else {
+                    (
+                        self.arg_text(args, 1),
+                        m7_arg_i32(args, 2),
+                        args.get(3),
+                    )
+                };
+                let Some(notif_val) = notif_val else {
+                    return Ok(None);
+                };
+                let Some(notification) = self.m7_java_notification(id, notif_val) else {
+                    return Ok(None);
+                };
+                let channel = notification.channel.clone();
+                match self.m7.notifications.get_mut(&package).unwrap().notify(notification) {
+                    Ok(()) => {
+                        let _ = writeln!(
+                            self.out,
+                            "I/NotificationManager: notify id={id} tag={tag:?} channel={channel}"
+                        );
+                        Ok(Some(Some(Value::Null)))
+                    }
+                    Err(e) => {
+                        let _ = writeln!(self.out, "W/NotificationManager: notify id={id}: {e}");
+                        Ok(None)
+                    }
+                }
+            }
+            ("cancel", "(I)V") | ("cancel", "(Ljava/lang/String;I)V") => {
+                let id = if proto == "(I)V" {
+                    m7_arg_i32(args, 1)
+                } else {
+                    m7_arg_i32(args, 2)
+                };
+                let removed = self
+                    .m7
+                    .notifications
+                    .get_mut(&package)
+                    .unwrap()
+                    .cancel(id.max(0) as u32);
+                let _ = writeln!(self.out, "I/NotificationManager: cancel id={id} removed={removed}");
+                Ok(Some(Some(Value::Null)))
+            }
+            ("cancelAll", "()V") => {
+                let n = self.m7.notifications.get_mut(&package).unwrap().cancel_all();
+                let _ = writeln!(self.out, "I/NotificationManager: cancelAll removed={n}");
+                Ok(Some(Some(Value::Null)))
+            }
+            ("deleteNotificationChannel", "(Ljava/lang/String;)V") => {
+                let id = self.arg_text(args, 1);
+                let removed = self
+                    .m7
+                    .notifications
+                    .get_mut(&package)
+                    .unwrap()
+                    .delete_notification_channel(&id);
+                let _ = writeln!(
+                    self.out,
+                    "I/NotificationManager: deleteChannel {id} removed={removed}"
+                );
+                Ok(Some(Some(Value::Null)))
+            }
+            ("areNotificationsEnabled", "()Z") => {
+                let enabled = self
+                    .m7
+                    .notifications
+                    .get(&package)
+                    .map(|m| m.notifications_enabled())
+                    .unwrap_or(true);
+                Ok(Some(Some(Value::Int(enabled as i32))))
+            }
+            ("setNotificationsEnabled", "(Z)V") => {
+                let enabled = m7_arg_i32(args, 1) != 0;
+                self.m7
+                    .notifications
+                    .get_mut(&package)
+                    .unwrap()
+                    .set_notifications_enabled(enabled);
+                Ok(Some(Some(Value::Null)))
+            }
+            ("getActiveNotificationCount", "()I") => {
+                let n = self
+                    .m7
+                    .notifications
+                    .get(&package)
+                    .map(|m| m.active_count() as i32)
+                    .unwrap_or(0);
+                Ok(Some(Some(Value::Int(n))))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn m7_json_obj(&mut self, value: crate::storage::JsonValue) -> Value {
+        let class = if matches!(value, crate::storage::JsonValue::Array(_)) {
+            "Lorg/json/JSONArray;"
+        } else {
+            "Lorg/json/JSONObject;"
+        };
+        let obj = alloc_obj(Object {
+            class: class.into(),
+            ..Default::default()
+        });
+        if let Value::Object(o) = &obj {
+            self.m7.json.insert(Rc::as_ptr(o) as usize, value);
+        }
+        obj
+    }
+
+    fn m7_json_from_java(&self, v: &Value) -> crate::storage::JsonValue {
+        use crate::storage::JsonValue as J;
+        match v {
+            Value::Null => J::Null,
+            Value::Int(i) => J::int(*i as i64),
+            Value::Long(l) => J::int(*l),
+            Value::Float(f) => J::float(*f as f64),
+            Value::Double(d) => J::float(*d),
+            Value::Object(o) => {
+                let b = o.borrow();
+                if let Some(s) = &b.string {
+                    return J::string(s.clone());
+                }
+                let ptr = Rc::as_ptr(o) as usize;
+                if let Some(j) = self.m7.json.get(&ptr) {
+                    return j.clone();
+                }
+                let raw = b.fields.get("value").cloned();
+                match b.class.as_str() {
+                    "Ljava/lang/Boolean;" => J::Bool(match raw {
+                        Some(Value::Int(i)) => i != 0,
+                        _ => false,
+                    }),
+                    "Ljava/lang/Integer;" | "Ljava/lang/Long;" => J::int(match raw {
+                        Some(Value::Int(i)) => i as i64,
+                        Some(Value::Long(l)) => l,
+                        _ => 0,
+                    }),
+                    "Ljava/lang/Float;" | "Ljava/lang/Double;" => J::float(match raw {
+                        Some(Value::Float(f)) => f as f64,
+                        Some(Value::Double(d)) => d,
+                        Some(Value::Int(i)) => i as f64,
+                        Some(Value::Long(l)) => l as f64,
+                        _ => 0.0,
+                    }),
+                    _ => J::Null,
+                }
+            }
+        }
+    }
+
+    fn m7_json_to_java_value(&mut self, v: &crate::storage::JsonValue) -> VRes<Value> {
+        use crate::storage::JsonValue as J;
+        match v {
+            J::Null => Ok(Value::Null),
+            J::Bool(b) => {
+                let obj = self.new_object("Ljava/lang/Boolean;")?;
+                self.field_set(&obj, "value", Value::Int(*b as i32));
+                Ok(obj)
+            }
+            J::Number(crate::storage::JsonNumber::Int(i)) => {
+                let obj = self.new_object("Ljava/lang/Integer;")?;
+                self.field_set(&obj, "value", Value::Int(*i as i32));
+                Ok(obj)
+            }
+            J::Number(crate::storage::JsonNumber::Float(f)) => {
+                let obj = self.new_object("Ljava/lang/Double;")?;
+                self.field_set(&obj, "value", Value::Double(*f));
+                Ok(obj)
+            }
+            J::String(s) => Ok(self.make_string(s.clone())),
+            J::Array(_) | J::Object(_) => Ok(self.m7_json_obj(v.clone())),
+        }
+    }
+
+    fn m7_json_exception(&self, message: &str) -> Fault {
+        Fault::Exc(throwable_with("Lorg/json/JSONException;", message))
+    }
+
+    fn m7_json_native(
+        &mut self,
+        receiver: &Value,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        use crate::storage::JsonValue as J;
+        let Value::Object(o) = receiver else {
+            return Ok(None);
+        };
+        let ptr = Rc::as_ptr(o) as usize;
+        let class = o.borrow().class.clone();
+        let is_object = class == "Lorg/json/JSONObject;";
+        let is_array = class == "Lorg/json/JSONArray;";
+        if !is_object && !is_array {
+            return Ok(None);
+        }
+        if name == "<init>" {
+            let state = match proto {
+                "()V" => {
+                    if is_object {
+                        J::Object(Vec::new())
+                    } else {
+                        J::Array(Vec::new())
+                    }
+                }
+                "(Ljava/lang/String;)V" => {
+                    let text = self.arg_text(args, 1);
+                    match J::parse(&text) {
+                        Ok(v) => {
+                            if is_array && !matches!(v, J::Array(_)) {
+                                return Err(self.m7_json_exception("Not a JSONArray"));
+                            }
+                            if is_object && !matches!(v, J::Object(_)) {
+                                return Err(self.m7_json_exception("Not a JSONObject"));
+                            }
+                            v
+                        }
+                        Err(e) => return Err(self.m7_json_exception(&e.message)),
+                    }
+                }
+                _ => return Ok(None),
+            };
+            self.m7.json.insert(ptr, state);
+            return Ok(Some(Some(Value::Null)));
+        }
+        if !self.m7.json.contains_key(&ptr) {
+            return Ok(None);
+        }
+
+        if is_object {
+            let key = self.arg_text(args, 1);
+            match name {
+                "put" if proto.starts_with("(Ljava/lang/String;") => {
+                    let val = self.m7_json_from_java(args.get(2).unwrap_or(&Value::Null));
+                    if let Some(J::Object(entries)) = self.m7.json.get_mut(&ptr) {
+                        if let Some(slot) = entries.iter_mut().find(|(k, _)| *k == key) {
+                            slot.1 = val;
+                        } else {
+                            entries.push((key, val));
+                        }
+                    }
+                    return Ok(Some(Some(receiver.clone())));
+                }
+                "get" | "opt" if proto == "(Ljava/lang/String;)Ljava/lang/Object;" => {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.get(&key).cloned());
+                    let v = match found {
+                        Some(v) => self.m7_json_to_java_value(&v)?,
+                        None if name == "get" => {
+                            return Err(self.m7_json_exception(&format!("No value for {key}")))
+                        }
+                        None => Value::Null,
+                    };
+                    return Ok(Some(Some(v)));
+                }
+                "getString" if proto == "(Ljava/lang/String;)Ljava/lang/String;" => {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.get(&key).cloned());
+                    return match found {
+                        Some(J::String(s)) => Ok(Some(Some(self.make_string(s)))),
+                        Some(J::Null) | None => {
+                            Err(self.m7_json_exception(&format!("No value for {key}")))
+                        }
+                        _ => Err(self.m7_json_exception(&format!("Value for {key} is not a String"))),
+                    };
+                }
+                "optString" if proto == "(Ljava/lang/String;)Ljava/lang/String;"
+                    || proto == "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;" =>
+                {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.get(&key).cloned());
+                    let fallback = if proto.contains(';') && args.len() > 2 {
+                        args.get(2).cloned().unwrap_or(Value::Null)
+                    } else {
+                        self.make_string(String::new())
+                    };
+                    return Ok(Some(Some(match found {
+                        Some(J::String(s)) => self.make_string(s),
+                        Some(J::Number(crate::storage::JsonNumber::Int(i))) => {
+                            self.make_string(i.to_string())
+                        }
+                        Some(J::Number(crate::storage::JsonNumber::Float(f))) => {
+                            self.make_string(f.to_string())
+                        }
+                        Some(J::Bool(b)) => self.make_string(b.to_string()),
+                        _ => fallback,
+                    })));
+                }
+                "getInt" | "optInt" | "getLong" | "optLong" | "getDouble" | "optDouble" => {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.get(&key).cloned());
+                    let is_opt = name.starts_with("opt");
+                    let v = match found {
+                        Some(J::Number(n)) => n,
+                        Some(J::String(s)) => {
+                            if name.contains("Double") {
+                                match s.trim().parse::<f64>() {
+                                    Ok(f) => crate::storage::JsonNumber::Float(f),
+                                    Err(_) => return Err(self.m7_json_exception("not a number")),
+                                }
+                            } else {
+                                match s.trim().parse::<i64>() {
+                                    Ok(i) => crate::storage::JsonNumber::Int(i),
+                                    Err(_) => return Err(self.m7_json_exception("not a number")),
+                                }
+                            }
+                        }
+                        Some(J::Bool(b)) => crate::storage::JsonNumber::Int(b as i64),
+                        None if is_opt => {
+                            let default = match args.get(2) {
+                                Some(v) => self.m7_json_from_java(v),
+                                None => J::Null,
+                            };
+                            return Ok(Some(Some(match name {
+                                "optInt" => Value::Int(
+                                    default.as_i64().unwrap_or(0) as i32,
+                                ),
+                                "optLong" => Value::Long(default.as_i64().unwrap_or(0)),
+                                "optDouble" => {
+                                    Value::Double(default.as_f64().unwrap_or(0.0))
+                                }
+                                _ => Value::Int(0),
+                            })));
+                        }
+                        _ => return Err(self.m7_json_exception(&format!("No value for {key}"))),
+                    };
+                    let out = match name {
+                        "getInt" => Value::Int(v.as_i64().unwrap_or(0) as i32),
+                        "optInt" => Value::Int(v.as_i64().unwrap_or(0) as i32),
+                        "getLong" => Value::Long(v.as_i64().unwrap_or(0)),
+                        "optLong" => Value::Long(v.as_i64().unwrap_or(0)),
+                        _ => Value::Double(v.as_f64()),
+                    };
+                    return Ok(Some(Some(out)));
+                }
+                "getBoolean" | "optBoolean" => {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.get(&key).cloned());
+                    let value = match found {
+                        Some(J::Bool(b)) => Some(b),
+                        Some(J::String(s)) => Some(s.eq_ignore_ascii_case("true")),
+                        Some(J::Number(n)) => Some(n.as_f64() != 0.0),
+                        _ => None,
+                    };
+                    return Ok(Some(Some(Value::Int(match value {
+                        Some(b) => b as i32,
+                        None if name == "optBoolean" => {
+                            if proto.contains(';') && args.len() > 2 {
+                                m7_arg_i32(args, 2)
+                            } else {
+                                0
+                            }
+                        }
+                        None => return Err(self.m7_json_exception(&format!("No value for {key}"))),
+                    }))));
+                }
+                "getJSONObject" | "optJSONObject" | "getJSONArray" | "optJSONArray" => {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.get(&key).cloned());
+                    return match found {
+                        Some(v @ J::Object(_)) if name.ends_with("JSONObject") => {
+                            Ok(Some(Some(self.m7_json_obj(v))))
+                        }
+                        Some(v @ J::Array(_)) if name.ends_with("JSONArray") => {
+                            Ok(Some(Some(self.m7_json_obj(v))))
+                        }
+                        _ if name.starts_with("opt") => Ok(Some(Some(Value::Null))),
+                        _ => Err(self.m7_json_exception(&format!("No value for {key}"))),
+                    };
+                }
+                "has" if proto == "(Ljava/lang/String;)Z" => {
+                    let has = self.m7.json.get(&ptr).and_then(|j| j.get(&key)).is_some();
+                    return Ok(Some(Some(Value::Int(has as i32))));
+                }
+                "isNull" if proto == "(Ljava/lang/String;)Z" => {
+                    let is_null = matches!(
+                        self.m7.json.get(&ptr).and_then(|j| j.get(&key)),
+                        None | Some(J::Null)
+                    );
+                    return Ok(Some(Some(Value::Int(is_null as i32))));
+                }
+                "remove" if proto == "(Ljava/lang/String;)Ljava/lang/Object;" => {
+                    let old = match self.m7.json.get_mut(&ptr) {
+                        Some(J::Object(entries)) => entries
+                            .iter()
+                            .position(|(k, _)| *k == key)
+                            .map(|idx| entries.remove(idx).1),
+                        _ => None,
+                    };
+                    let v = match old {
+                        Some(v) => self.m7_json_to_java_value(&v)?,
+                        None => Value::Null,
+                    };
+                    return Ok(Some(Some(v)));
+                }
+                "length" if proto == "()I" => {
+                    let n = self.m7.json.get(&ptr).map(|j| j.len()).unwrap_or(0) as i32;
+                    return Ok(Some(Some(Value::Int(n))));
+                }
+                "toString" if proto == "()Ljava/lang/String;" => {
+                    let text = self
+                        .m7
+                        .json
+                        .get(&ptr)
+                        .map(|j| j.to_json_string())
+                        .unwrap_or_else(|| "{}".to_string());
+                    return Ok(Some(Some(self.make_string(text))));
+                }
+                _ => {}
+            }
+        } else {
+            let index = m7_arg_i32(args, 1).max(0) as usize;
+            match name {
+                "put" if proto == "(ILjava/lang/Object;)Lorg/json/JSONArray;" => {
+                    let val = self.m7_json_from_java(args.get(2).unwrap_or(&Value::Null));
+                    if let Some(J::Array(items)) = self.m7.json.get_mut(&ptr) {
+                        if index < items.len() {
+                            items[index] = val;
+                        } else {
+                            items.push(val);
+                        }
+                    }
+                    return Ok(Some(Some(receiver.clone())));
+                }
+                "put" => {
+                    let val = self.m7_json_from_java(args.get(1).unwrap_or(&Value::Null));
+                    if let Some(J::Array(items)) = self.m7.json.get_mut(&ptr) {
+                        items.push(val);
+                    }
+                    return Ok(Some(Some(receiver.clone())));
+                }
+                "get" | "opt" if proto == "(I)Ljava/lang/Object;" => {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.index(index)).cloned();
+                    let v = match found {
+                        Some(v) => self.m7_json_to_java_value(&v)?,
+                        None if name == "get" => {
+                            return Err(self.m7_json_exception(&format!("Index {index} out of range")))
+                        }
+                        None => Value::Null,
+                    };
+                    return Ok(Some(Some(v)));
+                }
+                "getString" if proto == "(I)Ljava/lang/String;" => {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.index(index)).cloned();
+                    return match found {
+                        Some(J::String(s)) => Ok(Some(Some(self.make_string(s)))),
+                        _ => Err(self.m7_json_exception(&format!("No value for index {index}"))),
+                    };
+                }
+                "optString" if proto == "(I)Ljava/lang/String;"
+                    || proto == "(ILjava/lang/String;)Ljava/lang/String;" =>
+                {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.index(index)).cloned();
+                    let fallback = if args.len() > 2 {
+                        args.get(2).cloned().unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
+                    return Ok(Some(Some(match found {
+                        Some(J::String(s)) => self.make_string(s),
+                        Some(J::Number(n)) => self.make_string(n.as_f64().to_string()),
+                        Some(J::Bool(b)) => self.make_string(b.to_string()),
+                        _ => fallback,
+                    })));
+                }
+                "getInt" | "optInt" | "getLong" | "optLong" | "getDouble" | "optDouble" => {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.index(index)).cloned();
+                    let v = match found {
+                        Some(J::Number(n)) => n,
+                        Some(J::String(s)) => {
+                            if name.contains("Double") {
+                                s.trim()
+                                    .parse::<f64>()
+                                    .map(crate::storage::JsonNumber::Float)
+                                    .unwrap_or(crate::storage::JsonNumber::Float(0.0))
+                            } else {
+                                s.trim()
+                                    .parse::<i64>()
+                                    .map(crate::storage::JsonNumber::Int)
+                                    .unwrap_or(crate::storage::JsonNumber::Int(0))
+                            }
+                        }
+                        Some(J::Bool(b)) => crate::storage::JsonNumber::Int(b as i64),
+                        None if name.starts_with("opt") => crate::storage::JsonNumber::Int(0),
+                        _ => return Err(self.m7_json_exception(&format!("No value for index {index}"))),
+                    };
+                    let out = match name {
+                        "getInt" | "optInt" => Value::Int(v.as_i64().unwrap_or(0) as i32),
+                        "getLong" | "optLong" => Value::Long(v.as_i64().unwrap_or(0)),
+                        _ => Value::Double(v.as_f64()),
+                    };
+                    return Ok(Some(Some(out)));
+                }
+                "getBoolean" | "optBoolean" | "isNull" => {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.index(index)).cloned();
+                    let out = match name {
+                        "isNull" => Value::Int(matches!(found, None | Some(J::Null)) as i32),
+                        _ => Value::Int(match found {
+                            Some(J::Bool(b)) => b as i32,
+                            Some(J::String(s)) => s.eq_ignore_ascii_case("true") as i32,
+                            Some(J::Number(n)) => (n.as_f64() != 0.0) as i32,
+                            _ => 0,
+                        }),
+                    };
+                    return Ok(Some(Some(out)));
+                }
+                "getJSONObject" | "optJSONObject" | "getJSONArray" | "optJSONArray" => {
+                    let found = self.m7.json.get(&ptr).and_then(|j| j.index(index)).cloned();
+                    return match found {
+                        Some(v @ J::Object(_)) if name.ends_with("JSONObject") => {
+                            Ok(Some(Some(self.m7_json_obj(v))))
+                        }
+                        Some(v @ J::Array(_)) if name.ends_with("JSONArray") => {
+                            Ok(Some(Some(self.m7_json_obj(v))))
+                        }
+                        _ if name.starts_with("opt") => Ok(Some(Some(Value::Null))),
+                        _ => Err(self.m7_json_exception(&format!("No value for index {index}"))),
+                    };
+                }
+                "length" if proto == "()I" => {
+                    let n = self.m7.json.get(&ptr).map(|j| j.len()).unwrap_or(0) as i32;
+                    return Ok(Some(Some(Value::Int(n))));
+                }
+                "toString" if proto == "()Ljava/lang/String;" => {
+                    let text = self
+                        .m7
+                        .json
+                        .get(&ptr)
+                        .map(|j| j.to_json_string())
+                        .unwrap_or_else(|| "[]".to_string());
+                    return Ok(Some(Some(self.make_string(text))));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    /// M7 host-backed Android methods: permissions, notifications,
+    /// SharedPreferences, and org.json. Runs before Java stub resolution so
+    /// real framework behaviour replaces the bundled stubs; returns `None`
+    /// for anything unrecognized so the stub body stays in charge.
+    fn try_m7_host_native(
+        &mut self,
+        decl_class: &str,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        let receiver = match args.first() {
+            Some(Value::Object(o)) => {
+                let rc = o.borrow().class.clone();
+                let _ = decl_class;
+                rc
+            }
+            _ => return Ok(None),
+        };
+        if receiver == "Lorg/json/JSONObject;" || receiver == "Lorg/json/JSONArray;" {
+            return self.m7_json_native(&args[0], name, proto, args);
+        }
+        if receiver == "Landroid/content/SharedPreferencesImpl;" {
+            return self.m7_shared_pref_native(&args[0], name, proto, args);
+        }
+        if receiver == "Landroid/content/SharedPreferencesImpl$EditorImpl;"
+            || receiver == "Landroid/content/SharedPreferences$Editor;"
+        {
+            return self.m7_editor_native(&args[0], name, proto, args);
+        }
+        if self.is_assignable(&receiver, "Landroid/app/NotificationManager;") {
+            return self.m7_notification_native(&args[0], name, proto, args);
+        }
+        if self.is_assignable(&receiver, "Landroid/content/Context;") {
+            match (name, proto) {
+                ("checkSelfPermission", "(Ljava/lang/String;)I")
+                | ("checkCallingOrSelfPermission", "(Ljava/lang/String;)I") => {
+                    let pkg = self.m7_package(Some(&args[0]));
+                    let perm = self.arg_text(args, 1);
+                    let code = self.m7_check_permission(&pkg, &perm, true);
+                    let _ = writeln!(self.out, "I/Permissions: checkSelfPermission {perm} -> {code}");
+                    return Ok(Some(Some(Value::Int(code))));
+                }
+                ("checkPermission", "(Ljava/lang/String;II)I") => {
+                    let pkg = self.m7_package(Some(&args[0]));
+                    let perm = self.arg_text(args, 1);
+                    let code = self.m7_check_permission(&pkg, &perm, true);
+                    let _ = writeln!(self.out, "I/Permissions: checkPermission {perm} -> {code}");
+                    return Ok(Some(Some(Value::Int(code))));
+                }
+                (
+                    "getSharedPreferences",
+                    "(Ljava/lang/String;I)Landroid/content/SharedPreferences;",
+                ) => {
+                    return self.m7_context_shared_prefs(&args[0], args);
+                }
+                (
+                    "requestPermissions",
+                    "([Ljava/lang/String;I)V",
+                ) if self.is_assignable(&receiver, "Landroid/app/Activity;") => {
+                    return self.m7_request_permissions(&args[0], args);
+                }
+                ("shouldShowRequestPermissionRationale", "(Ljava/lang/String;)Z")
+                    if self.is_assignable(&receiver, "Landroid/app/Activity;") =>
+                {
+                    let pkg = self.m7_package(Some(&args[0]));
+                    self.m7_ensure_permissions(&pkg);
+                    let perm = self.arg_text(args, 1);
+                    let norm = crate::permissions::normalize_permission(&perm);
+                    let show = self
+                        .m7
+                        .controller
+                        .as_ref()
+                        .map(|c| c.should_show_request_permission_rationale(&pkg, &norm))
+                        .unwrap_or(false);
+                    let _ = writeln!(
+                        self.out,
+                        "I/Permissions: rationale {norm} -> {show}"
+                    );
+                    return Ok(Some(Some(Value::Int(show as i32))));
+                }
+                _ => {}
+            }
+        }
+        if self.is_assignable(&receiver, "Landroid/content/pm/PackageManager;") {
+            match (name, proto) {
+                ("checkPermission", "(Ljava/lang/String;Ljava/lang/String;)I") => {
+                    let perm = self.arg_text(args, 1);
+                    let pkg = self.arg_text(args, 2);
+                    let pkg = if pkg.is_empty() {
+                        self.m7_package(Some(&args[0]))
+                    } else {
+                        pkg
+                    };
+                    let code = self.m7_check_permission(&pkg, &perm, false);
+                    let _ = writeln!(
+                        self.out,
+                        "I/Permissions: PackageManager.checkPermission {pkg} {perm} -> {code}"
+                    );
+                    return Ok(Some(Some(Value::Int(code))));
+                }
+                ("checkSelfPermission", "(Ljava/lang/String;)I") => {
+                    let pkg = self.m7_package(Some(&args[0]));
+                    let perm = self.arg_text(args, 1);
+                    let code = self.m7_check_permission(&pkg, &perm, true);
+                    let _ = writeln!(
+                        self.out,
+                        "I/Permissions: PackageManager.checkSelfPermission {perm} -> {code}"
+                    );
+                    return Ok(Some(Some(Value::Int(code))));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// Host-backed Android service stubs (`PackageManager`, `ActivityManager`,
     /// `WindowManager`/`Display`). They answer from the manifest attached via
     /// [`Vm::attach_manifest`]; without one they return `Ok(None)` so bare-DEX
@@ -3823,6 +5342,9 @@ impl<'w> Vm<'w> {
         proto: &str,
         args: &[Value],
     ) -> VRes<Option<Option<Value>>> {
+        if let Some(r) = self.try_platform_services_native(class, name, proto, args)? {
+            return Ok(Some(r));
+        }
         if self.manifest.is_none() {
             return Ok(None);
         }
@@ -4011,6 +5533,258 @@ impl<'w> Vm<'w> {
             }
             _ => Ok(None),
         }
+    }
+
+    /// Platform-backed service calls layered ahead of the manifest answers.
+    /// Only runs when the opt-in flag is set and the platform is reachable
+    /// (Android, or `MINIDEX_PLATFORM_BIN` pointing at a mock dir); every
+    /// failure falls back to the manifest arm or the Java stub.
+    fn try_platform_services_native(
+        &mut self,
+        class: &str,
+        name: &str,
+        proto: &str,
+        args: &[Value],
+    ) -> VRes<Option<Option<Value>>> {
+        if !self.platform_services_active() {
+            return Ok(None);
+        }
+        let services = match self.platform_services {
+            Some(s) => s,
+            None => return Ok(None),
+        };
+        match (name, proto) {
+            (
+                "getPackageInfo",
+                "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;",
+            )
+            | (
+                "getPackageInfo",
+                "(Ljava/lang/String;Landroid/content/pm/PackageManager$PackageInfoFlags;)Landroid/content/pm/PackageInfo;",
+            ) => {
+                if !self.service_receiver_ok(class, args, "Landroid/content/pm/PackageManager;") {
+                    return Ok(None);
+                }
+                let pkg = self.arg_text(args, 1);
+                if pkg.is_empty() || pkg == self.manifest_package() {
+                    return Ok(None);
+                }
+                match services.package_path(&pkg) {
+                    Ok(paths) => {
+                        let base = paths.lines().next().unwrap_or_default().to_string();
+                        let info = self.build_platform_package_info(&pkg, &base)?;
+                        Ok(Some(Some(info)))
+                    }
+                    Err(_) => Err(self.name_not_found(&pkg)),
+                }
+            }
+            (
+                "getApplicationInfo",
+                "(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;",
+            )
+            | (
+                "getApplicationInfo",
+                "(Ljava/lang/String;Landroid/content/pm/PackageManager$ApplicationInfoFlags;)Landroid/content/pm/ApplicationInfo;",
+            ) => {
+                if !self.service_receiver_ok(class, args, "Landroid/content/pm/PackageManager;") {
+                    return Ok(None);
+                }
+                let pkg = self.arg_text(args, 1);
+                if pkg.is_empty() || pkg == self.manifest_package() {
+                    return Ok(None);
+                }
+                match services.package_path(&pkg) {
+                    Ok(paths) => {
+                        let base = paths.lines().next().unwrap_or_default().to_string();
+                        let info = self.build_platform_application_info(&pkg, &base)?;
+                        Ok(Some(Some(info)))
+                    }
+                    Err(_) => Err(self.name_not_found(&pkg)),
+                }
+            }
+            ("getInstalledPackages", "(I)Ljava/util/List;")
+            | (
+                "getInstalledPackages",
+                "(Landroid/content/pm/PackageManager$PackageInfoFlags;)Ljava/util/List;",
+            ) => {
+                if !self.service_receiver_ok(class, args, "Landroid/content/pm/PackageManager;") {
+                    return Ok(None);
+                }
+                let names = match services.package_list("") {
+                    Ok(names) => names,
+                    Err(_) => return Ok(None),
+                };
+                let list = self.new_service_instance("Ljava/util/ArrayList;", "()V", &[])?;
+                for pkg in names {
+                    let info = self.build_platform_package_info(&pkg, "")?;
+                    self.call_method(
+                        "Ljava/util/ArrayList;",
+                        "add",
+                        "(Ljava/lang/Object;)Z",
+                        &[list.clone(), info],
+                    )?;
+                }
+                Ok(Some(Some(list)))
+            }
+            ("getInstalledApplications", "(I)Ljava/util/List;") => {
+                if !self.service_receiver_ok(class, args, "Landroid/content/pm/PackageManager;") {
+                    return Ok(None);
+                }
+                let names = match services.package_list("") {
+                    Ok(names) => names,
+                    Err(_) => return Ok(None),
+                };
+                let list = self.new_service_instance("Ljava/util/ArrayList;", "()V", &[])?;
+                for pkg in names {
+                    let info = self.build_platform_application_info(&pkg, "")?;
+                    self.call_method(
+                        "Ljava/util/ArrayList;",
+                        "add",
+                        "(Ljava/lang/Object;)Z",
+                        &[list.clone(), info],
+                    )?;
+                }
+                Ok(Some(Some(list)))
+            }
+            (
+                "startActivity",
+                "(Landroid/content/Intent;)V",
+            )
+            | (
+                "startActivity",
+                "(Landroid/content/Intent;Landroid/os/Bundle;)V",
+            ) => {
+                if !self.service_receiver_ok(class, args, "Landroid/content/Context;") {
+                    return Ok(None);
+                }
+                let Some(intent) = args.get(1) else {
+                    return Ok(None);
+                };
+                let Some(component) = self.explicit_intent_component(intent) else {
+                    return Ok(None);
+                };
+                if let Err(e) = services.start_activity(&component) {
+                    let _ = writeln!(
+                        self.out,
+                        "W/MINIDEX: startActivity {component}: {e}; using stub no-op"
+                    );
+                }
+                Ok(Some(Some(Value::Null)))
+            }
+            ("get", "(Ljava/lang/String;)Ljava/lang/String;")
+            | ("get", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+                if self.is_assignable(class, "Landroid/os/SystemProperties;") =>
+            {
+                let prop = self.arg_text(args, 0);
+                let fallback = args.get(1).map(|v| self.as_text(v)).unwrap_or_default();
+                let value = services.getprop(&prop).unwrap_or_else(|e| {
+                    let _ = writeln!(self.out, "W/MINIDEX: SystemProperties.get({prop}): {e}");
+                    fallback
+                });
+                Ok(Some(Some(self.make_string(value))))
+            }
+            ("listServices", "()[Ljava/lang/String;")
+            | ("listServices", "(I)[Ljava/lang/String;")
+                if self.is_assignable(class, "Landroid/os/ServiceManager;") =>
+            {
+                let names = match services.service_list() {
+                    Ok(names) => names,
+                    Err(e) => {
+                        let _ = writeln!(
+                            self.out,
+                            "W/MINIDEX: ServiceManager.listServices: {e}; using stub"
+                        );
+                        return Ok(None);
+                    }
+                };
+                let items: Vec<Value> = names
+                    .into_iter()
+                    .map(|n| self.make_string(n))
+                    .collect();
+                let arr = alloc_obj(Object {
+                    class: "[Ljava/lang/String;".into(),
+                    array: Some(items),
+                    ..Default::default()
+                });
+                Ok(Some(Some(arr)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Start component string (`pkg/cls`) for an Intent with an explicit
+    /// non-null `ComponentName`; `None` keeps the host stub's no-op behavior.
+    fn explicit_intent_component(&self, intent: &Value) -> Option<String> {
+        let comp = self.get_object_field(
+            intent,
+            "Landroid/content/Intent;->component:Landroid/content/ComponentName;",
+        )?;
+        if !matches!(comp, Value::Object(_)) {
+            return None;
+        }
+        let pkg = self.get_string_field(
+            &comp,
+            "Landroid/content/ComponentName;->packageName:Ljava/lang/String;",
+        )?;
+        let cls = self.get_string_field(
+            &comp,
+            "Landroid/content/ComponentName;->className:Ljava/lang/String;",
+        )?;
+        if pkg.is_empty() || cls.is_empty() {
+            return None;
+        }
+        Some(format!("{pkg}/{cls}"))
+    }
+
+    fn build_platform_application_info(&mut self, pkg: &str, path: &str) -> VRes<Value> {
+        let cls = "Landroid/content/pm/ApplicationInfo;";
+        let pkg_val = self.make_string(pkg.to_string());
+        let app = self.new_service_instance(cls, "(Ljava/lang/String;)V", &[pkg_val])?;
+        let pkg_val = self.make_string(pkg.to_string());
+        self.fw_put(&app, cls, "packageName", "Ljava/lang/String;", pkg_val);
+        self.fw_put(&app, cls, "name", "Ljava/lang/String;", self.make_string(pkg.to_string()));
+        self.fw_put(
+            &app,
+            cls,
+            "processName",
+            "Ljava/lang/String;",
+            self.make_string(pkg.to_string()),
+        );
+        self.fw_put(
+            &app,
+            cls,
+            "dataDir",
+            "Ljava/lang/String;",
+            self.make_string(format!("/data/data/{pkg}")),
+        );
+        self.fw_put(&app, cls, "versionCode", "I", Value::Int(0));
+        if !path.is_empty() {
+            let path_val = self.make_string(path.to_string());
+            self.fw_put(&app, cls, "sourceDir", "Ljava/lang/String;", path_val.clone());
+            self.fw_put(&app, cls, "publicSourceDir", "Ljava/lang/String;", path_val);
+        }
+        Ok(app)
+    }
+
+    fn build_platform_package_info(&mut self, pkg: &str, path: &str) -> VRes<Value> {
+        let cls = "Landroid/content/pm/PackageInfo;";
+        let app = self.build_platform_application_info(pkg, path)?;
+        let pkg_val = self.make_string(pkg.to_string());
+        let info = self.new_service_instance(cls, "(Ljava/lang/String;)V", &[pkg_val])?;
+        let pkg_val = self.make_string(pkg.to_string());
+        let version_name = self.make_string("0".to_string());
+        self.fw_put(&info, cls, "packageName", "Ljava/lang/String;", pkg_val);
+        self.fw_put(&info, cls, "versionCode", "I", Value::Int(0));
+        self.fw_put(&info, cls, "longVersionCode", "J", Value::Long(0));
+        self.fw_put(&info, cls, "versionName", "Ljava/lang/String;", version_name);
+        self.fw_put(
+            &info,
+            cls,
+            "applicationInfo",
+            "Landroid/content/pm/ApplicationInfo;",
+            app,
+        );
+        Ok(info)
     }
 
     fn manifest_package(&self) -> String {
@@ -5526,4 +7300,268 @@ fn unit_at(th: &ThreadState, off: usize) -> VRes<u32> {
         .insns
         .get(f.pc + off)
         .ok_or_else(|| format!("{}: pc {} out of bounds", f.method_key, f.pc))? as u32)
+}
+
+fn m7_arg_i32(args: &[Value], idx: usize) -> i32 {
+    match args.get(idx) {
+        Some(Value::Int(i)) => *i,
+        Some(Value::Long(l)) => *l as i32,
+        _ => 0,
+    }
+}
+
+fn m7_arg_i64(args: &[Value], idx: usize) -> i64 {
+    match args.get(idx) {
+        Some(Value::Long(l)) => *l,
+        Some(Value::Int(i)) => *i as i64,
+        _ => 0,
+    }
+}
+
+fn m7_arg_f32(args: &[Value], idx: usize) -> f32 {
+    match args.get(idx) {
+        Some(Value::Float(f)) => *f,
+        Some(Value::Double(d)) => *d as f32,
+        Some(Value::Int(i)) => *i as f32,
+        _ => 0.0,
+    }
+}
+
+fn m7_rd16(d: &[u8], o: usize) -> Option<u16> {
+    let end = o.checked_add(2)?;
+    let b = d.get(o..end)?;
+    Some(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn m7_rd32(d: &[u8], o: usize) -> Option<u32> {
+    let end = o.checked_add(4)?;
+    let b = d.get(o..end)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn m7_utf8_len(d: &[u8], p: usize) -> Option<(usize, usize)> {
+    let b0 = *d.get(p)? as usize;
+    if b0 & 0x80 != 0 {
+        let b1 = *d.get(p.checked_add(1)?)? as usize;
+        Some((((b0 & 0x7f) << 8) | b1, p + 2))
+    } else {
+        Some((b0, p + 1))
+    }
+}
+
+fn m7_pool_strings(d: &[u8], start: usize, hsize: usize, size: usize) -> Vec<String> {
+    let pool_end = start.saturating_add(size);
+    if pool_end > d.len() || hsize < 28 || hsize > size {
+        return Vec::new();
+    }
+    let count = m7_rd32(d, start + 8).unwrap_or(0) as usize;
+    let flags = m7_rd32(d, start + 16).unwrap_or(0);
+    let strings_start = m7_rd32(d, start + 20).unwrap_or(0) as usize;
+    let offsets_at = start + hsize;
+    let utf8 = flags & 0x100 != 0;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let Some(rel) = m7_rd32(d, offsets_at + 4 * i) else {
+            break;
+        };
+        let p = start.saturating_add(strings_start).saturating_add(rel as usize);
+        if p >= pool_end {
+            continue;
+        }
+        if utf8 {
+            let Some((_, q)) = m7_utf8_len(d, p) else {
+                continue;
+            };
+            let Some((byte_len, q)) = m7_utf8_len(d, q) else {
+                continue;
+            };
+            let end = q.saturating_add(byte_len);
+            if end > pool_end {
+                continue;
+            }
+            if let Ok(s) = std::str::from_utf8(&d[q..end]) {
+                out.push(s.to_string());
+            } else {
+                out.push(String::new());
+            }
+        } else {
+            let Some(mut len) = m7_rd16(d, p).map(|v| v as usize) else {
+                continue;
+            };
+            let mut q = p + 2;
+            if len & 0x8000 != 0 {
+                let Some(hi) = m7_rd16(d, q).map(|v| v as usize) else {
+                    continue;
+                };
+                len = ((len & 0x7fff) << 16) | hi;
+                q += 2;
+            }
+            let bytes = len.saturating_mul(2);
+            if q.saturating_add(bytes) > pool_end {
+                continue;
+            }
+            let mut units = Vec::with_capacity(len);
+            for j in 0..len {
+                units.push(m7_rd16(d, q + 2 * j).unwrap_or(0));
+            }
+            out.push(String::from_utf16_lossy(&units));
+        }
+    }
+    out
+}
+
+/// Scan Android binary XML for `<uses-permission>` / `<uses-permission-sdk-23>`
+/// `android:name` string attributes.
+fn axml_uses_permissions(d: &[u8]) -> Vec<String> {
+    if d.len() < 8 || m7_rd16(d, 0) != Some(0x0003) {
+        return Vec::new();
+    }
+    let total = (m7_rd32(d, 4).unwrap_or(0) as usize).min(d.len());
+    let mut strings: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut off = 8usize;
+    while off + 8 <= total {
+        let ty = m7_rd16(d, off).unwrap_or(0);
+        let hs = m7_rd16(d, off + 2).unwrap_or(0) as usize;
+        let sz = m7_rd32(d, off + 4).unwrap_or(0) as usize;
+        if sz < 8 || hs < 8 || hs > sz || off.saturating_add(sz) > total {
+            break;
+        }
+        let chunk_end = off + sz;
+        match ty {
+            0x0001 => {
+                strings = m7_pool_strings(d, off, hs, sz);
+            }
+            0x0102 => {
+                if off + 36 <= chunk_end {
+                    let name_idx = m7_rd32(d, off + 20).unwrap_or(u32::MAX) as usize;
+                    let raw_name = strings.get(name_idx).cloned().unwrap_or_default();
+                    let local = raw_name.rsplit(':').next().unwrap_or(&raw_name);
+                    if local == "uses-permission" || local == "uses-permission-sdk-23" {
+                        let attr_start = m7_rd16(d, off + 24).unwrap_or(0) as usize;
+                        let attr_size = m7_rd16(d, off + 26).unwrap_or(0) as usize;
+                        let attr_count = m7_rd16(d, off + 28).unwrap_or(0) as usize;
+                        if attr_size >= 20 {
+                            let base = off + 16 + attr_start;
+                            for i in 0..attr_count {
+                                let a = base + i * attr_size;
+                                if a + 20 > chunk_end {
+                                    break;
+                                }
+                                let aname_idx = m7_rd32(d, a + 4).unwrap_or(u32::MAX) as usize;
+                                let aname_raw =
+                                    strings.get(aname_idx).cloned().unwrap_or_default();
+                                let aname = aname_raw.rsplit(':').next().unwrap_or(&aname_raw);
+                                if aname != "name" {
+                                    continue;
+                                }
+                                let raw = m7_rd32(d, a + 8).unwrap_or(u32::MAX);
+                                let data_type = *d.get(a + 15).unwrap_or(&0);
+                                let data = m7_rd32(d, a + 16).unwrap_or(0);
+                                let idx = if data_type == 0x03 {
+                                    if raw != u32::MAX {
+                                        raw
+                                    } else {
+                                        data
+                                    }
+                                } else if raw != u32::MAX {
+                                    raw
+                                } else {
+                                    continue;
+                                };
+                                if let Some(perm) = strings.get(idx as usize) {
+                                    let norm = crate::permissions::normalize_permission(perm);
+                                    if !norm.is_empty() && !out.contains(&norm) {
+                                        out.push(norm);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        off = chunk_end;
+    }
+    out
+}
+
+fn env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod platform_service_tests {
+    use super::*;
+    use crate::android::STUB_DEX;
+
+    fn test_vm(out: &mut Vec<u8>) -> Vm<'_> {
+        let dexes = Dex::parse_container(STUB_DEX).expect("parse stub dex");
+        Vm::new(dexes, out)
+    }
+
+    #[test]
+    fn platform_package_info_sets_package_and_source_dir() {
+        let mut out = Vec::new();
+        let mut vm = test_vm(&mut out);
+        let path = "/data/app/com.fake.pkg/base.apk";
+        let info = vm
+            .build_platform_package_info("com.fake.pkg", path)
+            .expect("package info");
+        assert_eq!(
+            vm.get_string_field(
+                &info,
+                "Landroid/content/pm/PackageInfo;->packageName:Ljava/lang/String;"
+            )
+            .as_deref(),
+            Some("com.fake.pkg")
+        );
+        assert!(matches!(
+            vm.get_object_field(
+                &info,
+                "Landroid/content/pm/PackageInfo;->versionCode:I"
+            ),
+            Some(Value::Int(0))
+        ));
+        let app = vm
+            .get_object_field(
+                &info,
+                "Landroid/content/pm/PackageInfo;->applicationInfo:Landroid/content/pm/ApplicationInfo;",
+            )
+            .expect("applicationInfo");
+        for field in ["sourceDir", "publicSourceDir"] {
+            let key = format!("Landroid/content/pm/ApplicationInfo;->{field}:Ljava/lang/String;");
+            assert_eq!(vm.get_string_field(&app, &key).as_deref(), Some(path));
+        }
+    }
+
+    #[test]
+    fn explicit_intent_component_requires_a_component() {
+        let mut out = Vec::new();
+        let mut vm = test_vm(&mut out);
+        let intent = vm
+            .new_service_instance("Landroid/content/Intent;", "()V", &[])
+            .expect("intent");
+        assert_eq!(vm.explicit_intent_component(&intent), None);
+        let pkg = vm.make_string("com.example".to_string());
+        let cls = vm.make_string("com.example.Main".to_string());
+        vm.call_method(
+            "Landroid/content/Intent;",
+            "setClassName",
+            "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;",
+            &[intent.clone(), pkg, cls],
+        )
+        .expect("setClassName");
+        assert_eq!(
+            vm.explicit_intent_component(&intent).as_deref(),
+            Some("com.example/com.example.Main")
+        );
+    }
 }

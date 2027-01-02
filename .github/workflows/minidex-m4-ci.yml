@@ -121,6 +121,8 @@ jobs:
             adb shell "cd /data/local/tmp/minidex && ./bindercli --service-list | head -5 && ./bindercli --package-path android && ./bindercli --packages | head -5"
             adb shell "cd /data/local/tmp/minidex && ./apkrun m5.apk --tree --snapshot m5.png --width 240 --height 160"
             adb pull /data/local/tmp/minidex/m5.png runtime/m5-snapshot.png
+            echo "M7 CORPUS + PLATFORM SERVICES:"
+            bash runtime/scripts/m7_emulator_probe.sh
             echo "M6 PRESENTER + GLES:"
             adb shell settings put global hide_error_dialogs 1
             adb shell input keyevent 4 || true
@@ -161,3 +163,14 @@ jobs:
           path: |
             runtime/m6-presenter.png
             runtime/m6-gles.png
+
+      - name: Upload M7 corpus and platform-service artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m7-artifacts
+          path: |
+            runtime/m7-notes.png
+            runtime/m7-calc.png
+            runtime/m7-emulator.log
+            runtime/m7-logcat.txt

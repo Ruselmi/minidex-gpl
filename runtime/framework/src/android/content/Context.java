@@ -20,6 +20,16 @@ public class Context {
     public static final String POWER_SERVICE = "power";
     public static final String AUDIO_SERVICE = "audio";
     public static final String CLIPBOARD_SERVICE = "clipboard";
+    public static final String SENSOR_SERVICE = "sensor";
+    public static final String ALARM_SERVICE = "alarm";
+    public static final String CAMERA_SERVICE = "camera";
+    public static final String MEDIA_ROUTER_SERVICE = "media_router";
+    public static final String DOWNLOAD_SERVICE = "download";
+    public static final String NFC_SERVICE = "nfc";
+    public static final String BLUETOOTH_SERVICE = "bluetooth";
+    public static final String USB_SERVICE = "usb";
+    public static final String KEYGUARD_SERVICE = "keyguard";
+    public static final String SEARCH_SERVICE = "search";
     public static final int MODE_PRIVATE = 0;
     public static final int MODE_WORLD_READABLE = 1;
     public static final int MODE_WORLD_WRITEABLE = 2;
@@ -28,6 +38,8 @@ public class Context {
     private String packageName = "minidex.app";
     private HashMap<String, SharedPreferences> sharedPreferences;
     private android.content.pm.PackageManager packageManager;
+    private android.content.res.AssetManager assetManager;
+    private HashMap<String, Object> systemServices;
 
     public Context() {}
 
@@ -87,7 +99,63 @@ public class Context {
     }
 
     public Object getSystemService(String name) {
-        return null;
+        if (name == null) {
+            return null;
+        }
+        if (systemServices == null) {
+            systemServices = new HashMap<String, Object>();
+        }
+        Object service = systemServices.get(name);
+        if (service != null) {
+            return service;
+        }
+        if (name.equals(LAYOUT_INFLATER_SERVICE)) {
+            service = android.view.LayoutInflater.from(this);
+        } else if (name.equals(INPUT_METHOD_SERVICE)) {
+            service = new android.view.inputmethod.InputMethodManager();
+        } else if (name.equals(WINDOW_SERVICE)) {
+            service = new android.view.WindowManagerImpl();
+        } else if (name.equals(ACTIVITY_SERVICE)) {
+            service = new android.app.ActivityManager();
+        } else if (name.equals(NOTIFICATION_SERVICE)) {
+            service = new android.app.NotificationManager(packageName);
+        } else if (name.equals(VIBRATOR_SERVICE)) {
+            service = new android.os.Vibrator();
+        } else if (name.equals(VIBRATOR_MANAGER_SERVICE)) {
+            service = new android.os.VibratorManager();
+        } else if (name.equals(CONNECTIVITY_SERVICE)) {
+            service = new android.net.ConnectivityManager();
+        } else if (name.equals(TELEPHONY_SERVICE)) {
+            service = new android.telephony.TelephonyManager();
+        } else if (name.equals(LOCATION_SERVICE)) {
+            service = new android.location.LocationManager();
+        } else if (name.equals(SENSOR_SERVICE)) {
+            service = new android.hardware.SensorManager();
+        } else if (name.equals(AUDIO_SERVICE)) {
+            service = new android.media.AudioManager();
+        } else if (name.equals(WIFI_SERVICE)) {
+            service = new android.net.wifi.WifiManager();
+        } else if (name.equals(DISPLAY_SERVICE)) {
+            service = new android.hardware.display.DisplayManager();
+        } else if (name.equals(CLIPBOARD_SERVICE)) {
+            service = new android.content.ClipboardManager();
+        } else if (name.equals(ALARM_SERVICE)) {
+            service = new android.app.AlarmManager();
+        } else if (name.equals(KEYGUARD_SERVICE)) {
+            service = new android.app.KeyguardManager();
+        } else if (name.equals(NFC_SERVICE)) {
+            service = new android.nfc.NfcManager();
+        } else if (name.equals(BLUETOOTH_SERVICE)) {
+            service = new android.bluetooth.BluetoothManager();
+        } else if (name.equals(CAMERA_SERVICE)) {
+            service = new android.hardware.camera2.CameraManager();
+        } else if (name.equals(DOWNLOAD_SERVICE)) {
+            service = new android.app.DownloadManager();
+        }
+        if (service != null) {
+            systemServices.put(name, service);
+        }
+        return service;
     }
 
     public ContentResolver getContentResolver() {
@@ -149,10 +217,53 @@ public class Context {
     }
 
     public Object getSystemService(Class<?> serviceClass) {
-        return null;
+        String name = getSystemServiceName(serviceClass);
+        return name != null ? getSystemService(name) : null;
     }
 
     public String getSystemServiceName(Class<?> serviceClass) {
+        if (serviceClass == null) {
+            return null;
+        }
+        if (serviceClass == android.hardware.SensorManager.class) {
+            return SENSOR_SERVICE;
+        }
+        if (serviceClass == android.app.NotificationManager.class) {
+            return NOTIFICATION_SERVICE;
+        }
+        if (serviceClass == android.media.AudioManager.class) {
+            return AUDIO_SERVICE;
+        }
+        if (serviceClass == android.os.Vibrator.class) {
+            return VIBRATOR_SERVICE;
+        }
+        if (serviceClass == android.os.VibratorManager.class) {
+            return VIBRATOR_MANAGER_SERVICE;
+        }
+        if (serviceClass == android.view.LayoutInflater.class) {
+            return LAYOUT_INFLATER_SERVICE;
+        }
+        if (serviceClass == android.view.WindowManager.class) {
+            return WINDOW_SERVICE;
+        }
+        if (serviceClass == android.app.ActivityManager.class) {
+            return ACTIVITY_SERVICE;
+        }
+        if (serviceClass == android.net.ConnectivityManager.class) {
+            return CONNECTIVITY_SERVICE;
+        }
+        if (serviceClass == android.net.wifi.WifiManager.class) {
+            return WIFI_SERVICE;
+        }
+        if (serviceClass == android.location.LocationManager.class) {
+            return LOCATION_SERVICE;
+        }
+        if (serviceClass == android.hardware.display.DisplayManager.class) {
+            return DISPLAY_SERVICE;
+        }
+        if (serviceClass == android.content.ClipboardManager.class) {
+            return CLIPBOARD_SERVICE;
+        }
         return null;
     }
 
@@ -165,7 +276,10 @@ public class Context {
     }
 
     public android.content.res.AssetManager getAssets() {
-        return new android.content.res.AssetManager();
+        if (assetManager == null) {
+            assetManager = new android.content.res.AssetManager();
+        }
+        return assetManager;
     }
 
     public boolean bindService(Intent service, ServiceConnection conn, int flags) {
@@ -277,7 +391,7 @@ public class Context {
     }
 
     public android.graphics.drawable.Drawable getDrawable(int id) {
-        return null;
+        return new android.graphics.drawable.ColorDrawable(0xff000000);
     }
 
     public int getColor(int id) {

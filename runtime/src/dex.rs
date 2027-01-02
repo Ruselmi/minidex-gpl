@@ -7,45 +7,73 @@ const LOCAL_HEADER_MAGIC: &[u8; 8] = b"MDXLOC41";
 pub const NO_INDEX: u32 = 0xffff_ffff;
 pub const ACC_STATIC: u32 = 0x0008;
 
-fn rd_u16(d: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([d[o], d[o + 1]])
+fn rd_u16(d: &[u8], o: usize) -> Option<u16> {
+    let s = d.get(o..)?.get(..2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
 }
 
-fn rd_u32(d: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
+fn rd_u32(d: &[u8], o: usize) -> Option<u32> {
+    let s = d.get(o..)?.get(..4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-fn uleb(d: &[u8], mut o: usize) -> (u32, usize) {
+fn uleb(d: &[u8], o: usize) -> Option<(u32, usize)> {
     let mut result = 0u32;
-    let mut shift = 0;
-    loop {
-        let b = d[o];
-        o += 1;
-        result |= ((b & 0x7f) as u32) << shift;
+    let mut p = o;
+    for i in 0..5u32 {
+        let b = *d.get(p)?;
+        p += 1;
+        result |= ((b & 0x7f) as u32) << (7 * i);
         if b < 0x80 {
-            return (result, o);
+            return Some((result, p));
         }
-        shift += 7;
     }
+    None
 }
 
-fn sleb(d: &[u8], mut o: usize) -> (i32, usize) {
+fn sleb(d: &[u8], o: usize) -> Option<(i32, usize)> {
     let mut result = 0i32;
-    let mut shift = 0;
-    let mut b;
-    loop {
-        b = d[o];
-        o += 1;
-        result |= ((b & 0x7f) as i32) << shift;
-        shift += 7;
+    let mut p = o;
+    let mut shift = 0u32;
+    let mut b = 0u8;
+    for i in 0..5u32 {
+        b = *d.get(p)?;
+        p += 1;
+        result |= ((b & 0x7f) as i32) << (7 * i);
+        shift = 7 * (i + 1);
         if b < 0x80 {
             break;
+        }
+        if i == 4 {
+            return None;
         }
     }
     if shift < 32 && (b & 0x40) != 0 {
         result |= !0i32 << shift;
     }
-    (result, o)
+    Some((result, p))
+}
+
+fn read_le_unsigned(d: &[u8], p: &mut usize, n: usize) -> Option<u64> {
+    if n > 8 {
+        return None;
+    }
+    let s = d.get(*p..)?.get(..n)?;
+    let mut v = 0u64;
+    for (i, b) in s.iter().enumerate() {
+        v |= (*b as u64) << (8 * i);
+    }
+    *p += n;
+    Some(v)
+}
+
+fn read_le_signed(d: &[u8], p: &mut usize, n: usize) -> Option<i64> {
+    let v = read_le_unsigned(d, p, n)? as i64;
+    if n > 0 && n < 8 && (v & (1i64 << (8 * n - 1))) != 0 {
+        Some(v | (-1i64 << (8 * n)))
+    } else {
+        Some(v)
+    }
 }
 
 fn decode_mutf8(bytes: &[u8]) -> String {
@@ -57,14 +85,27 @@ fn decode_mutf8(bytes: &[u8]) -> String {
             units.push(a);
             i += 1;
         } else if a & 0xe0 == 0xc0 {
+            if i + 1 >= bytes.len() {
+                units.push(0xfffd);
+                i += 1;
+                continue;
+            }
             let b = bytes[i + 1] as u16;
             units.push(((a & 0x1f) << 6) | (b & 0x3f));
             i += 2;
-        } else {
+        } else if a & 0xf0 == 0xe0 {
+            if i + 2 >= bytes.len() {
+                units.push(0xfffd);
+                i += 1;
+                continue;
+            }
             let b = bytes[i + 1] as u16;
             let c = bytes[i + 2] as u16;
             units.push(((a & 0x0f) << 12) | ((b & 0x3f) << 6) | (c & 0x3f));
             i += 3;
+        } else {
+            units.push(0xfffd);
+            i += 1;
         }
     }
     String::from_utf16_lossy(&units)
@@ -169,8 +210,8 @@ impl Dex {
             return Err("dex smaller than header".into());
         }
         let version = parse_version(data)?;
-        let header_size = rd_u32(data, 0x24) as usize;
-        let file_size = rd_u32(data, 0x20) as usize;
+        let header_size = rd_u32(data, 0x24).ok_or("dex header truncated")? as usize;
+        let file_size = rd_u32(data, 0x20).ok_or("dex header truncated")? as usize;
         if header_size != 0x70 && header_size != 0x78 {
             return Err(format!("unexpected header_size {header_size:#x}"));
         }
@@ -186,8 +227,11 @@ impl Dex {
                 version,
             }]);
         }
-        let container_size = rd_u32(data, 0x70) as usize;
-        let header_offset = rd_u32(data, 0x74) as usize;
+        if data.len() < 0x78 {
+            return Err("v41 container header extends past end of data".into());
+        }
+        let container_size = rd_u32(data, 0x70).ok_or("v41 header truncated")? as usize;
+        let header_offset = rd_u32(data, 0x74).ok_or("v41 header truncated")? as usize;
         if header_offset != 0 {
             return Err(format!(
                 "v41 container starts at header_offset {header_offset:#x}, not 0"
@@ -207,13 +251,13 @@ impl Dex {
             }
             let slice = &data[off..];
             parse_version(slice)?;
-            let hs = rd_u32(slice, 0x24) as usize;
+            let hs = rd_u32(slice, 0x24).ok_or("v41 entry header truncated")? as usize;
             if hs < 0x78 {
                 return Err(format!("v41 entry at {off:#x} has header_size {hs:#x}"));
             }
-            let fs = rd_u32(slice, 0x20) as usize;
-            let cs = rd_u32(slice, 0x70) as usize;
-            let ho = rd_u32(slice, 0x74) as usize;
+            let fs = rd_u32(slice, 0x20).ok_or("v41 entry header truncated")? as usize;
+            let cs = rd_u32(slice, 0x70).ok_or("v41 entry header truncated")? as usize;
+            let ho = rd_u32(slice, 0x74).ok_or("v41 entry header truncated")? as usize;
             if cs != container_size {
                 return Err(format!(
                     "entry {off:#x}: container_size {cs} != {container_size}"
@@ -222,7 +266,7 @@ impl Dex {
             if ho != off {
                 return Err(format!("entry at {off:#x}: header_offset {ho:#x}"));
             }
-            if fs == 0 || off + fs > container_size {
+            if fs < 0x78 || off + fs > container_size {
                 return Err(format!("entry at {off:#x}: bad file_size {fs}"));
             }
             entries.push((off, fs));
@@ -246,9 +290,16 @@ impl Dex {
     fn hdr_u32(&self, field: usize) -> u32 {
         let n = self.data.len();
         if n >= 0x78 + 8 && &self.data[n - 8..] == LOCAL_HEADER_MAGIC {
-            return rd_u32(&self.data, n - 8 - 0x78 + field);
+            return rd_u32(&self.data, n - 8 - 0x78 + field).unwrap_or(0);
         }
-        rd_u32(&self.data, field)
+        rd_u32(&self.data, field).unwrap_or(0)
+    }
+
+    fn slot(&self, table_field: usize, idx: u32, stride: usize) -> Option<usize> {
+        let base = self.hdr_u32(table_field) as usize;
+        (idx as usize)
+            .checked_mul(stride)
+            .and_then(|o| base.checked_add(o))
     }
 
     pub fn string_count(&self) -> u32 {
@@ -271,33 +322,52 @@ impl Dex {
     }
 
     pub fn string(&self, idx: u32) -> String {
-        let str_off = self.hdr_u32(0x3c) as usize;
-        let data_off = rd_u32(&self.data, str_off + 4 * idx as usize) as usize;
-        let (_utf16_len, mut p) = uleb(&self.data, data_off);
-        let start = p;
-        while self.data[p] != 0 {
-            p += 1;
-        }
-        decode_mutf8(&self.data[start..p])
+        let Some(pos) = self.slot(0x3c, idx, 4) else {
+            return String::new();
+        };
+        let Some(data_off) = rd_u32(&self.data, pos).map(|v| v as usize) else {
+            return String::new();
+        };
+        let Some((_utf16_len, start)) = uleb(&self.data, data_off) else {
+            return String::new();
+        };
+        let Some(rest) = self.data.get(start..) else {
+            return String::new();
+        };
+        let Some(end) = rest.iter().position(|&b| b == 0) else {
+            return String::new();
+        };
+        decode_mutf8(&rest[..end])
     }
 
     pub fn type_name(&self, idx: u32) -> String {
-        let type_off = self.hdr_u32(0x44) as usize;
-        let descriptor_idx = rd_u32(&self.data, type_off + 4 * idx as usize);
+        let Some(pos) = self.slot(0x44, idx, 4) else {
+            return String::new();
+        };
+        let Some(descriptor_idx) = rd_u32(&self.data, pos) else {
+            return String::new();
+        };
         self.string(descriptor_idx)
     }
 
     pub fn proto_descriptor(&self, idx: u32) -> String {
-        let proto_off = self.hdr_u32(0x4c) as usize;
-        let item = proto_off + 12 * idx as usize;
-        let ret_idx = rd_u32(&self.data, item + 4);
-        let params_off = rd_u32(&self.data, item + 8) as usize;
         let mut out = String::from("(");
+        let Some(item) = self.slot(0x4c, idx, 12) else {
+            return "()".to_string();
+        };
+        let Some(ret_idx) = rd_u32(&self.data, item + 4) else {
+            return "()".to_string();
+        };
+        let Some(params_off) = rd_u32(&self.data, item + 8).map(|v| v as usize) else {
+            return "()".to_string();
+        };
         if params_off != 0 {
-            let n = rd_u32(&self.data, params_off) as usize;
+            let n = rd_u32(&self.data, params_off).unwrap_or(0) as usize;
             for i in 0..n {
-                let t = rd_u16(&self.data, params_off + 4 + 2 * i) as u32;
-                out.push_str(&self.type_name(t));
+                let Some(t) = rd_u16(&self.data, params_off + 4 + 2 * i) else {
+                    break;
+                };
+                out.push_str(&self.type_name(t as u32));
             }
         }
         out.push(')');
@@ -306,16 +376,31 @@ impl Dex {
     }
 
     pub fn field_class(&self, idx: u32) -> String {
-        let off = self.hdr_u32(0x54) as usize + 8 * idx as usize;
-        self.type_name(rd_u16(&self.data, off) as u32)
+        let Some(off) = self.slot(0x54, idx, 8) else {
+            return String::new();
+        };
+        match rd_u16(&self.data, off) {
+            Some(t) => self.type_name(t as u32),
+            None => String::new(),
+        }
     }
     pub fn field_name(&self, idx: u32) -> String {
-        let off = self.hdr_u32(0x54) as usize + 8 * idx as usize;
-        self.string(rd_u32(&self.data, off + 4))
+        let Some(off) = self.slot(0x54, idx, 8) else {
+            return String::new();
+        };
+        match rd_u32(&self.data, off + 4) {
+            Some(s) => self.string(s),
+            None => String::new(),
+        }
     }
     pub fn field_type(&self, idx: u32) -> String {
-        let off = self.hdr_u32(0x54) as usize + 8 * idx as usize;
-        self.type_name(rd_u16(&self.data, off + 2) as u32)
+        let Some(off) = self.slot(0x54, idx, 8) else {
+            return String::new();
+        };
+        match rd_u16(&self.data, off + 2) {
+            Some(t) => self.type_name(t as u32),
+            None => String::new(),
+        }
     }
     pub fn field_key(&self, idx: u32) -> String {
         format!(
@@ -327,16 +412,31 @@ impl Dex {
     }
 
     pub fn method_class(&self, idx: u32) -> String {
-        let off = self.hdr_u32(0x5c) as usize + 8 * idx as usize;
-        self.type_name(rd_u16(&self.data, off) as u32)
+        let Some(off) = self.slot(0x5c, idx, 8) else {
+            return String::new();
+        };
+        match rd_u16(&self.data, off) {
+            Some(t) => self.type_name(t as u32),
+            None => String::new(),
+        }
     }
     pub fn method_name(&self, idx: u32) -> String {
-        let off = self.hdr_u32(0x5c) as usize + 8 * idx as usize;
-        self.string(rd_u32(&self.data, off + 4))
+        let Some(off) = self.slot(0x5c, idx, 8) else {
+            return String::new();
+        };
+        match rd_u32(&self.data, off + 4) {
+            Some(s) => self.string(s),
+            None => String::new(),
+        }
     }
     pub fn method_proto(&self, idx: u32) -> String {
-        let off = self.hdr_u32(0x5c) as usize + 8 * idx as usize;
-        self.proto_descriptor(rd_u16(&self.data, off + 2) as u32)
+        let Some(off) = self.slot(0x5c, idx, 8) else {
+            return "()".to_string();
+        };
+        match rd_u16(&self.data, off + 2) {
+            Some(t) => self.proto_descriptor(t as u32),
+            None => String::new(),
+        }
     }
     pub fn method_key(&self, idx: u32) -> String {
         format!(
@@ -347,27 +447,47 @@ impl Dex {
         )
     }
 
-    fn read_encoded_fields(&self, mut p: usize, count: u32) -> (Vec<(u32, u32)>, usize) {
+    fn read_encoded_fields(
+        &self,
+        mut p: usize,
+        count: u32,
+    ) -> Result<(Vec<(u32, u32)>, usize), String> {
+        let remaining = self.data.len().saturating_sub(p);
+        if count as usize > remaining / 2 {
+            return Err(format!(
+                "encoded fields count {count} exceeds {remaining} remaining bytes"
+            ));
+        }
         let mut out = Vec::with_capacity(count as usize);
         let mut idx = 0u32;
         for _ in 0..count {
-            let (diff, q) = uleb(&self.data, p);
-            let (flags, q) = uleb(&self.data, q);
-            idx += diff;
+            let (diff, q) = uleb(&self.data, p).ok_or("truncated encoded field diff")?;
+            let (flags, q) = uleb(&self.data, q).ok_or("truncated encoded field flags")?;
+            idx = idx.wrapping_add(diff);
             p = q;
             out.push((idx, flags));
         }
-        (out, p)
+        Ok((out, p))
     }
 
-    fn read_encoded_methods(&self, mut p: usize, count: u32) -> (Vec<EncodedMethod>, usize) {
+    fn read_encoded_methods(
+        &self,
+        mut p: usize,
+        count: u32,
+    ) -> Result<(Vec<EncodedMethod>, usize), String> {
+        let remaining = self.data.len().saturating_sub(p);
+        if count as usize > remaining / 3 {
+            return Err(format!(
+                "encoded methods count {count} exceeds {remaining} remaining bytes"
+            ));
+        }
         let mut out = Vec::with_capacity(count as usize);
         let mut idx = 0u32;
         for _ in 0..count {
-            let (diff, q) = uleb(&self.data, p);
-            let (flags, q) = uleb(&self.data, q);
-            let (code_off, q) = uleb(&self.data, q);
-            idx += diff;
+            let (diff, q) = uleb(&self.data, p).ok_or("truncated encoded method diff")?;
+            let (flags, q) = uleb(&self.data, q).ok_or("truncated encoded method flags")?;
+            let (code_off, q) = uleb(&self.data, q).ok_or("truncated encoded method code_off")?;
+            idx = idx.wrapping_add(diff);
             p = q;
             out.push(EncodedMethod {
                 method_idx: idx,
@@ -375,39 +495,44 @@ impl Dex {
                 code_off,
             });
         }
-        (out, p)
+        Ok((out, p))
     }
 
-    pub fn class_data_at(&self, off: usize) -> ClassData {
+    fn try_class_data_at(&self, off: usize) -> Result<ClassData, String> {
         if off == 0 {
-            return ClassData::default();
+            return Ok(ClassData::default());
         }
         let p = off;
-        let (sf, q) = uleb(&self.data, p);
-        let (inf, q) = uleb(&self.data, q);
-        let (dm, q) = uleb(&self.data, q);
-        let (vm, q) = uleb(&self.data, q);
-        let (static_fields, q) = self.read_encoded_fields(q, sf);
-        let (instance_fields, q) = self.read_encoded_fields(q, inf);
-        let (direct_methods, q) = self.read_encoded_methods(q, dm);
-        let (virtual_methods, _) = self.read_encoded_methods(q, vm);
-        ClassData {
+        let (sf, q) = uleb(&self.data, p).ok_or("truncated class_data counts")?;
+        let (inf, q) = uleb(&self.data, q).ok_or("truncated class_data counts")?;
+        let (dm, q) = uleb(&self.data, q).ok_or("truncated class_data counts")?;
+        let (vm, q) = uleb(&self.data, q).ok_or("truncated class_data counts")?;
+        let (static_fields, q) = self.read_encoded_fields(q, sf)?;
+        let (instance_fields, q) = self.read_encoded_fields(q, inf)?;
+        let (direct_methods, q) = self.read_encoded_methods(q, dm)?;
+        let (virtual_methods, _) = self.read_encoded_methods(q, vm)?;
+        Ok(ClassData {
             static_fields,
             instance_fields,
             direct_methods,
             virtual_methods,
-        }
+        })
+    }
+
+    pub fn class_data_at(&self, off: usize) -> ClassData {
+        self.try_class_data_at(off).unwrap_or_default()
     }
 
     pub fn class_at(&self, idx: u32) -> ClassInfo {
         let defs_off = self.hdr_u32(0x64) as usize;
         let o = defs_off + 32 * idx as usize;
-        let class_idx = rd_u32(&self.data, o);
-        let access = rd_u32(&self.data, o + 4);
-        let super_idx = rd_u32(&self.data, o + 8);
-        let source_idx = rd_u32(&self.data, o + 16);
-        let class_data_off = rd_u32(&self.data, o + 24) as usize;
-        let static_values_off = rd_u32(&self.data, o + 28);
+        let read = |field: usize| rd_u32(&self.data, o + field).unwrap_or(0);
+        let class_idx = read(0);
+        let access = read(4);
+        let super_idx = read(8);
+        let source_idx = read(16);
+        let class_data_off = read(24) as usize;
+        let static_values_off = read(28);
         ClassInfo {
             class_idx,
             descriptor: self.type_name(class_idx),
@@ -428,9 +553,10 @@ impl Dex {
     }
 
     pub fn classes(&self) -> Vec<ClassInfo> {
-        (0..self.class_def_count())
-            .map(|i| self.class_at(i))
-            .collect()
+        let defs_off = self.hdr_u32(0x64) as usize;
+        let max = self.data.len().saturating_sub(defs_off) / 32;
+        let n = (self.class_def_count() as usize).min(max);
+        (0..n).map(|i| self.class_at(i as u32)).collect()
     }
 
     pub fn find_class(&self, descriptor: &str) -> Option<ClassInfo> {
@@ -455,10 +581,26 @@ impl Dex {
         if map_off == 0 {
             return out;
         }
-        let n = rd_u32(&self.data, map_off);
+        let Some(n) = rd_u32(&self.data, map_off) else {
+            return out;
+        };
+        let remaining = self
+            .data
+            .len()
+            .saturating_sub(map_off)
+            .saturating_sub(4);
+        let n = (n as usize).min(remaining / 12);
+        out.reserve(n);
         for i in 0..n {
-            let p = map_off + 4 + 12 * i as usize;
-            out.push((rd_u16(&self.data, p), rd_u32(&self.data, p + 4), rd_u32(&self.data, p + 8)));
+            let p = map_off + 4 + 12 * i;
+            let Some(kind) = rd_u16(&self.data, p) else {
+                break;
+            };
+            let (Some(size), Some(off)) = (rd_u32(&self.data, p + 4), rd_u32(&self.data, p + 8))
+            else {
+                break;
+            };
+            out.push((kind, size, off));
         }
         out
     }
@@ -472,63 +614,55 @@ impl Dex {
         if idx >= size {
             return None;
         }
-        let p = off as usize + 8 * idx as usize;
-        Some(MethodHandleItem {
-            kind: rd_u16(&self.data, p),
-            method_idx: rd_u16(&self.data, p + 4) as u32,
-        })
+        let p = (off as usize).checked_add((idx as usize).checked_mul(8)?)?;
+        let kind = rd_u16(&self.data, p)?;
+        let method_idx = rd_u16(&self.data, p + 4)? as u32;
+        Some(MethodHandleItem { kind, method_idx })
     }
 
-    fn encoded_value(&self, o: usize) -> (EncodedValue, usize) {
-        let b = self.data[o];
+    fn encoded_value(&self, o: usize) -> Option<(EncodedValue, usize)> {
+        let b = *self.data.get(o)?;
         let arg = (b >> 5) as usize;
         let t = b & 0x1f;
         let mut p = o + 1;
-        let read_unsigned = |p: &mut usize, n: usize| -> u64 {
-            let mut v: u64 = 0;
-            for i in 0..n {
-                v |= (self.data[*p + i] as u64) << (8 * i);
-            }
-            *p += n;
-            v
-        };
-        let read_signed = |p: &mut usize, n: usize| -> i64 {
-            let v = read_unsigned(p, n) as i64;
-            if n < 8 && (v & (1i64 << (8 * n - 1))) != 0 {
-                v | (-1i64 << (8 * n))
-            } else {
-                v
-            }
-        };
-        match t {
-            0x00 => { let v = read_signed(&mut p, arg + 1) as i8; (EncodedValue::Byte(v), p) }
-            0x02 => { let v = read_signed(&mut p, arg + 1) as i16; (EncodedValue::Short(v), p) }
-            0x03 => { let v = read_unsigned(&mut p, arg + 1) as u16; (EncodedValue::Char(v), p) }
-            0x04 => { let v = read_signed(&mut p, arg + 1) as i32; (EncodedValue::Int(v), p) }
-            0x06 => { let v = read_signed(&mut p, arg + 1); (EncodedValue::Long(v), p) }
+        let n = arg + 1;
+        let val = match t {
+            0x00 => EncodedValue::Byte(read_le_signed(&self.data, &mut p, n)? as i8),
+            0x02 => EncodedValue::Short(read_le_signed(&self.data, &mut p, n)? as i16),
+            0x03 => EncodedValue::Char(read_le_unsigned(&self.data, &mut p, n)? as u16),
+            0x04 => EncodedValue::Int(read_le_signed(&self.data, &mut p, n)? as i32),
+            0x06 => EncodedValue::Long(read_le_signed(&self.data, &mut p, n)?),
             0x10 => {
-                let v = read_unsigned(&mut p, arg + 1) as u32;
-                let bits = v << (32 - 4 * (arg + 1));
-                (EncodedValue::Float(f32::from_bits(bits)), p)
+                let v = read_le_unsigned(&self.data, &mut p, n)? as u32;
+                let shift = 32 - 4 * n;
+                let bits = if shift >= 32 { 0 } else { v << shift };
+                EncodedValue::Float(f32::from_bits(bits))
             }
             0x11 => {
-                let v = read_unsigned(&mut p, arg + 1);
-                let bits = v << (64 - 4 * (arg + 1));
-                (EncodedValue::Double(f64::from_bits(bits)), p)
+                let v = read_le_unsigned(&self.data, &mut p, n)?;
+                let shift = 64 - 4 * n;
+                let bits = if shift >= 64 { 0 } else { v << shift };
+                EncodedValue::Double(f64::from_bits(bits))
             }
-            0x15 => { let v = read_unsigned(&mut p, arg + 1) as u32; (EncodedValue::MethodType(v), p) }
-            0x16 => { let v = read_unsigned(&mut p, arg + 1) as u32; (EncodedValue::MethodHandle(v), p) }
-            0x17 => { let v = read_unsigned(&mut p, arg + 1) as u32; (EncodedValue::String(self.string(v)), p) }
-            0x18 => { let v = read_unsigned(&mut p, arg + 1) as u32; (EncodedValue::Type(self.type_name(v)), p) }
-            0x19 => { let _ = read_unsigned(&mut p, arg + 1); (EncodedValue::Other, p) }
-            0x1a => { let _ = read_unsigned(&mut p, arg + 1); (EncodedValue::Other, p) }
-            0x1b => { let _ = read_unsigned(&mut p, arg + 1); (EncodedValue::Other, p) }
-            0x1c => { let _ = read_unsigned(&mut p, arg + 1); (EncodedValue::Other, p) }
-            0x1d => { let _ = read_unsigned(&mut p, arg + 1); (EncodedValue::Other, p) }
-            0x1e => (EncodedValue::Null, p),
-            0x1f => { let v = read_unsigned(&mut p, arg + 1) != 0; (EncodedValue::Boolean(v), p) }
-            _ => (EncodedValue::Other, p),
-        }
+            0x15 => EncodedValue::MethodType(read_le_unsigned(&self.data, &mut p, n)? as u32),
+            0x16 => EncodedValue::MethodHandle(read_le_unsigned(&self.data, &mut p, n)? as u32),
+            0x17 => {
+                let v = read_le_unsigned(&self.data, &mut p, n)? as u32;
+                EncodedValue::String(self.string(v))
+            }
+            0x18 => {
+                let v = read_le_unsigned(&self.data, &mut p, n)? as u32;
+                EncodedValue::Type(self.type_name(v))
+            }
+            0x19 | 0x1a | 0x1b | 0x1c | 0x1d => {
+                let _ = read_le_unsigned(&self.data, &mut p, n)?;
+                EncodedValue::Other
+            }
+            0x1e => EncodedValue::Null,
+            0x1f => EncodedValue::Boolean(read_le_unsigned(&self.data, &mut p, n)? != 0),
+            _ => EncodedValue::Other,
+        };
+        Some((val, p))
     }
 
     pub fn static_values(&self, class: &ClassInfo) -> Vec<EncodedValue> {
@@ -536,11 +670,14 @@ impl Dex {
         if class.static_values_off == 0 {
             return out;
         }
-        let mut p = class.static_values_off as usize;
-        let (n, q) = uleb(&self.data, p);
-        p = q;
-        for _ in 0..n {
-            let (v, q) = self.encoded_value(p);
+        let Some((n, mut p)) = uleb(&self.data, class.static_values_off as usize) else {
+            return out;
+        };
+        let max = (n as usize).min(self.data.len().saturating_sub(p));
+        for _ in 0..max {
+            let Some((v, q)) = self.encoded_value(p) else {
+                break;
+            };
             p = q;
             out.push(v);
         }
@@ -552,15 +689,16 @@ impl Dex {
         if idx >= size {
             return None;
         }
-        let site_off = rd_u32(&self.data, off as usize + 4 * idx as usize) as usize;
+        let slot = (off as usize).checked_add((idx as usize).checked_mul(4)?)?;
+        let site_off = rd_u32(&self.data, slot)? as usize;
         let mut p = site_off;
-        let (n, q) = uleb(&self.data, p);
+        let (n, q) = uleb(&self.data, p)?;
         p = q;
-        let (hv, q) = self.encoded_value(p);
+        let (hv, q) = self.encoded_value(p)?;
         p = q;
-        let (nv, q) = self.encoded_value(p);
+        let (nv, q) = self.encoded_value(p)?;
         p = q;
-        let (tv, q) = self.encoded_value(p);
+        let (tv, q) = self.encoded_value(p)?;
         p = q;
         let handle_idx = match hv {
             EncodedValue::MethodHandle(i) => i,
@@ -576,8 +714,11 @@ impl Dex {
             _ => String::new(),
         };
         let mut extra = Vec::new();
-        for _ in 3..n {
-            let (v, q) = self.encoded_value(p);
+        let max = (n as usize).saturating_sub(3).min(self.data.len().saturating_sub(p));
+        for _ in 0..max {
+            let Some((v, q)) = self.encoded_value(p) else {
+                break;
+            };
             p = q;
             extra.push(v);
         }
@@ -589,46 +730,57 @@ impl Dex {
             return None;
         }
         let o = code_off as usize;
-        let registers_size = rd_u16(&self.data, o);
-        let ins_size = rd_u16(&self.data, o + 2);
-        let outs_size = rd_u16(&self.data, o + 4);
-        let tries_size = rd_u16(&self.data, o + 6) as usize;
-        let insns_size = rd_u32(&self.data, o + 12) as usize;
+        let registers_size = rd_u16(&self.data, o)?;
+        let ins_size = rd_u16(&self.data, o + 2)?;
+        let outs_size = rd_u16(&self.data, o + 4)?;
+        let tries_size = rd_u16(&self.data, o + 6)? as usize;
+        let insns_size = rd_u32(&self.data, o + 12)? as usize;
         let start = o + 16;
+        let insns_bytes = insns_size.checked_mul(2)?;
+        if start.checked_add(insns_bytes)? > self.data.len() {
+            return None;
+        }
         let mut insns = Vec::with_capacity(insns_size);
         for i in 0..insns_size {
-            insns.push(rd_u16(&self.data, start + 2 * i));
+            insns.push(rd_u16(&self.data, start + 2 * i)?);
         }
         let mut tries = Vec::new();
         if tries_size > 0 {
-            let mut t = start + 2 * insns_size;
+            let mut t = start + insns_bytes;
             if insns_size % 2 == 1 {
                 t += 2;
             }
-            let handlers_base = t + tries_size * 8;
+            let handlers_base = t.checked_add(tries_size.checked_mul(8)?)?;
             for i in 0..tries_size {
                 let item = t + 8 * i;
-                let start_pc = rd_u32(&self.data, item);
-                let count = rd_u16(&self.data, item + 4) as u32;
-                let handler_off = rd_u16(&self.data, item + 6) as usize;
-                let mut hp = handlers_base + handler_off;
-                let (size, q) = sleb(&self.data, hp);
+                let start_pc = rd_u32(&self.data, item)?;
+                let count = rd_u16(&self.data, item + 4)? as u32;
+                let handler_off = rd_u16(&self.data, item + 6)? as usize;
+                let mut hp = handlers_base.checked_add(handler_off)?;
+                let (size, q) = sleb(&self.data, hp)?;
                 hp = q;
                 let mut handlers = Vec::new();
-                for _ in 0..size.abs() {
-                    let (type_idx, q) = uleb(&self.data, hp);
+                if size == i32::MIN {
+                    return None;
+                }
+                let n = size.unsigned_abs() as usize;
+                if n > self.data.len().saturating_sub(hp) / 2 {
+                    return None;
+                }
+                for _ in 0..n {
+                    let (type_idx, q) = uleb(&self.data, hp)?;
                     hp = q;
-                    let (addr, q) = uleb(&self.data, hp);
+                    let (addr, q) = uleb(&self.data, hp)?;
                     hp = q;
                     handlers.push((Some(type_idx), addr));
                 }
                 if size <= 0 {
-                    let (addr, _q) = uleb(&self.data, hp);
+                    let (addr, _q) = uleb(&self.data, hp)?;
                     handlers.push((None, addr));
                 }
                 tries.push(TryItem {
                     start_pc,
-                    end_pc: start_pc + count,
+                    end_pc: start_pc.wrapping_add(count),
                     handlers,
                 });
             }
@@ -672,17 +824,23 @@ fn string_data_end(
         if root < eoff || root >= eoff + efs {
             continue;
         }
-        let map_off = rd_u32(container, eoff + 0x34) as usize;
+        let Some(map_off) = rd_u32(container, eoff + 0x34).map(|v| v as usize) else {
+            continue;
+        };
         if map_off < eoff || map_off + 4 > eoff + efs {
             continue;
         }
-        let n = rd_u32(container, map_off);
+        let Some(n) = rd_u32(container, map_off) else {
+            continue;
+        };
         for i in 0..n as usize {
             let p = map_off + 4 + 12 * i;
             if p + 12 > eoff + efs {
                 break;
             }
-            let item_off = rd_u32(container, p + 8) as usize;
+            let Some(item_off) = rd_u32(container, p + 8).map(|v| v as usize) else {
+                break;
+            };
             if item_off > root && item_off < end {
                 end = item_off;
             }
@@ -698,33 +856,39 @@ fn reencode_class_data(
     base: usize,
 ) -> Result<usize, String> {
     let mut p = abs;
-    let (sf, q) = uleb(container, p);
+    let (sf, q) = uleb(container, p).ok_or_else(|| format!("class_data at {abs:#x}: truncated counts"))?;
     p = q;
-    let (inf, q) = uleb(container, p);
+    let (inf, q) = uleb(container, p).ok_or_else(|| format!("class_data at {abs:#x}: truncated counts"))?;
     p = q;
-    let (dm, q) = uleb(container, p);
+    let (dm, q) = uleb(container, p).ok_or_else(|| format!("class_data at {abs:#x}: truncated counts"))?;
     p = q;
-    let (vm, q) = uleb(container, p);
+    let (vm, q) = uleb(container, p).ok_or_else(|| format!("class_data at {abs:#x}: truncated counts"))?;
     p = q;
     let new_off = out.len();
     push_uleb(out, sf);
     push_uleb(out, inf);
     push_uleb(out, dm);
     push_uleb(out, vm);
-    for _ in 0..sf + inf {
-        let (diff, q) = uleb(container, p);
+    let field_count = sf
+        .checked_add(inf)
+        .ok_or_else(|| format!("class_data at {abs:#x}: field count overflow"))?;
+    for _ in 0..field_count {
+        let (diff, q) = uleb(container, p).ok_or_else(|| format!("class_data at {abs:#x}: truncated field"))?;
         p = q;
-        let (flags, q) = uleb(container, p);
+        let (flags, q) = uleb(container, p).ok_or_else(|| format!("class_data at {abs:#x}: truncated field"))?;
         p = q;
         push_uleb(out, diff);
         push_uleb(out, flags);
     }
-    for _ in 0..dm + vm {
-        let (diff, q) = uleb(container, p);
+    let method_count = dm
+        .checked_add(vm)
+        .ok_or_else(|| format!("class_data at {abs:#x}: method count overflow"))?;
+    for _ in 0..method_count {
+        let (diff, q) = uleb(container, p).ok_or_else(|| format!("class_data at {abs:#x}: truncated method"))?;
         p = q;
-        let (flags, q) = uleb(container, p);
+        let (flags, q) = uleb(container, p).ok_or_else(|| format!("class_data at {abs:#x}: truncated method"))?;
         p = q;
-        let (code_off, q) = uleb(container, p);
+        let (code_off, q) = uleb(container, p).ok_or_else(|| format!("class_data at {abs:#x}: truncated method"))?;
         p = q;
         let local_code = if code_off == 0 {
             0
@@ -750,33 +914,56 @@ fn rebase_v41_entry(
     fs: usize,
     container_size: usize,
 ) -> Result<Vec<u8>, String> {
+    if fs < 0x78
+        || base
+            .checked_add(fs)
+            .map_or(true, |end| end > container.len())
+    {
+        return Err(format!("entry at {base:#x}: span outside container"));
+    }
     let orig_header = container[base..base + 0x78].to_vec();
     let mut out = container[base..base + fs].to_vec();
-    let string_ids_size = rd_u32(&out, 0x38) as usize;
-    let string_ids_off = rd_u32(&out, 0x3c) as usize;
-    let map_off_abs = rd_u32(&out, 0x34) as usize;
+    let string_ids_size = rd_u32(&out, 0x38)
+        .ok_or_else(|| format!("entry at {base:#x}: truncated header"))?
+        as usize;
+    let string_ids_off = rd_u32(&out, 0x3c)
+        .ok_or_else(|| format!("entry at {base:#x}: truncated header"))?
+        as usize;
+    let map_off_abs = rd_u32(&out, 0x34)
+        .ok_or_else(|| format!("entry at {base:#x}: truncated header"))?
+        as usize;
     let map_off = map_off_abs
         .checked_sub(base)
         .filter(|&o| o + 4 <= fs)
         .ok_or_else(|| format!("entry at {base:#x}: map_off {map_off_abs:#x} outside span"))?;
-    let map_n = rd_u32(&out, map_off);
-    let mut map_items = Vec::with_capacity(map_n as usize);
-    for i in 0..map_n as usize {
-        let p = map_off + 4 + 12 * i;
-        if p + 12 > fs {
-            return Err(format!("entry at {base:#x}: truncated map list"));
-        }
-        map_items.push((
-            rd_u16(&out, p),
-            rd_u32(&out, p + 4),
-            rd_u32(&out, p + 8) as usize,
+    let map_n = rd_u32(&out, map_off)
+        .ok_or_else(|| format!("entry at {base:#x}: truncated map list"))?
+        as usize;
+    let max_map = (fs - map_off - 4) / 12;
+    if map_n > max_map {
+        return Err(format!(
+            "entry at {base:#x}: map list count {map_n} exceeds {max_map} items"
         ));
+    }
+    let mut map_items = Vec::with_capacity(map_n);
+    for i in 0..map_n {
+        let p = map_off + 4 + 12 * i;
+        let kind = rd_u16(&out, p)
+            .ok_or_else(|| format!("entry at {base:#x}: truncated map list"))?;
+        let size = rd_u32(&out, p + 4)
+            .ok_or_else(|| format!("entry at {base:#x}: truncated map list"))?;
+        let off = rd_u32(&out, p + 8)
+            .ok_or_else(|| format!("entry at {base:#x}: truncated map list"))? as usize;
+        map_items.push((kind, size, off));
     }
     let str_data_root = map_items.iter().find(|m| m.0 == 0x2002).map(|m| m.2);
 
-    let in_place_ids = string_ids_off
-        .checked_sub(base)
-        .filter(|&o| o + 4 * string_ids_size <= fs);
+    let in_place_ids = string_ids_off.checked_sub(base).filter(|&o| {
+        string_ids_size
+            .checked_mul(4)
+            .and_then(|b| o.checked_add(b))
+            .is_some_and(|end| end <= fs)
+    });
     let in_place_data = str_data_root.map_or(string_ids_size == 0, |r| {
         r >= base && r + 1 <= base + fs
     });
@@ -787,7 +974,9 @@ fn rebase_v41_entry(
         let ids_local = string_ids_off - base;
         for i in 0..string_ids_size {
             let p = ids_local + 4 * i;
-            let abs = rd_u32(&out, p) as usize;
+            let abs = rd_u32(&out, p)
+                .ok_or_else(|| format!("entry at {base:#x}: truncated string ids"))?
+                as usize;
             let local = abs.checked_sub(base).filter(|&o| o < fs).ok_or_else(|| {
                 format!("entry at {base:#x}: string data offset {abs:#x} outside span")
             })?;
@@ -806,17 +995,37 @@ fn rebase_v41_entry(
         let root = str_data_root
             .ok_or_else(|| format!("entry at {base:#x}: no string_data map item"))?;
         let data_end = string_data_end(container, entries, root, container_size);
-        if root + 1 > data_end {
+        if root >= data_end || data_end > container.len() {
             return Err(format!("entry at {base:#x}: bad string data range"));
+        }
+        let ids_bytes = string_ids_size
+            .checked_mul(4)
+            .ok_or_else(|| format!("entry at {base:#x}: string ids size overflow"))?;
+        let ids_end = string_ids_off
+            .checked_add(ids_bytes)
+            .ok_or_else(|| format!("entry at {base:#x}: string ids offset overflow"))?;
+        if ids_end > container.len() {
+            return Err(format!(
+                "entry at {base:#x}: string ids table exceeds container size"
+            ));
         }
         while out.len() % 4 != 0 {
             out.push(0);
         }
         let ids_new = out.len();
-        let data_new = ids_new + 4 * string_ids_size;
-        out.reserve(4 * string_ids_size + (data_end - root));
+        let data_new = ids_new
+            .checked_add(ids_bytes)
+            .ok_or_else(|| format!("entry at {base:#x}: string ids table overflow"))?;
+        let copy_len = data_end - root;
+        out.reserve(
+            ids_bytes
+                .checked_add(copy_len)
+                .ok_or_else(|| format!("entry at {base:#x}: string table size overflow"))?,
+        );
         for i in 0..string_ids_size {
-            let abs = rd_u32(container, string_ids_off + 4 * i) as usize;
+            let abs = rd_u32(container, string_ids_off + 4 * i)
+                .ok_or_else(|| format!("entry at {base:#x}: truncated string ids"))?
+                as usize;
             if abs < root || abs >= data_end {
                 return Err(format!(
                     "entry at {base:#x}: string data offset {abs:#x} outside shared table"
@@ -830,7 +1039,9 @@ fn rebase_v41_entry(
     };
 
     for hdr in [0x30usize, 0x34, 0x44, 0x4c, 0x54, 0x5c, 0x64, 0x6c] {
-        let abs = rd_u32(&out, hdr) as usize;
+        let abs = rd_u32(&out, hdr)
+            .ok_or_else(|| format!("entry at {base:#x}: truncated header"))?
+            as usize;
         if abs != 0 {
             let local = abs.checked_sub(base).filter(|&o| o < fs).ok_or_else(|| {
                 format!("entry at {base:#x}: header offset {abs:#x} outside span")
@@ -859,11 +1070,25 @@ fn rebase_v41_entry(
     for i in 0..map_items.len() {
         if map_items[i].0 == 0x0007 {
             let p = map_off + 4 + 12 * i;
-            let size = rd_u32(&out, p + 4) as usize;
-            let table = rd_u32(&out, p + 8) as usize;
+            let size = rd_u32(&out, p + 4)
+                .ok_or_else(|| format!("entry at {base:#x}: truncated map list"))?
+                as usize;
+            let table = rd_u32(&out, p + 8)
+                .ok_or_else(|| format!("entry at {base:#x}: truncated map list"))?
+                as usize;
+            let bytes = size.checked_mul(4).ok_or_else(|| {
+                format!("entry at {base:#x}: call site table size overflow")
+            })?;
+            if table.checked_add(bytes).map_or(true, |end| end > fs) {
+                return Err(format!(
+                    "entry at {base:#x}: call site table count {size} outside span"
+                ));
+            }
             for j in 0..size {
                 let o = table + 4 * j;
-                let abs = rd_u32(&out, o) as usize;
+                let abs = rd_u32(&out, o)
+                    .ok_or_else(|| format!("entry at {base:#x}: truncated call site table"))?
+                    as usize;
                 if abs != 0 {
                     let local = abs.checked_sub(base).filter(|&x| x < fs).ok_or_else(|| {
                         format!("entry at {base:#x}: call site offset {abs:#x} outside span")
@@ -874,11 +1099,29 @@ fn rebase_v41_entry(
         }
     }
 
-    let proto_off = rd_u32(&out, 0x4c) as usize;
-    let proto_count = rd_u32(&out, 0x48) as usize;
+    let proto_off = rd_u32(&out, 0x4c)
+        .ok_or_else(|| format!("entry at {base:#x}: truncated header"))?
+        as usize;
+    let proto_count = rd_u32(&out, 0x48)
+        .ok_or_else(|| format!("entry at {base:#x}: truncated header"))?
+        as usize;
+    if proto_count > 0 {
+        let end = proto_off
+            .checked_add(proto_count.checked_mul(12).ok_or_else(|| {
+                format!("entry at {base:#x}: proto table size overflow")
+            })?)
+            .ok_or_else(|| format!("entry at {base:#x}: proto table offset overflow"))?;
+        if end > fs {
+            return Err(format!(
+                "entry at {base:#x}: proto table count {proto_count} outside span"
+            ));
+        }
+    }
     for i in 0..proto_count {
         let item = proto_off + 12 * i;
-        let abs = rd_u32(&out, item + 8) as usize;
+        let abs = rd_u32(&out, item + 8)
+            .ok_or_else(|| format!("entry at {base:#x}: truncated proto table"))?
+            as usize;
         if abs != 0 {
             let local = abs.checked_sub(base).filter(|&o| o < fs).ok_or_else(|| {
                 format!("entry at {base:#x}: proto params offset {abs:#x} outside span")
@@ -887,19 +1130,44 @@ fn rebase_v41_entry(
         }
     }
 
-    let class_defs_off = rd_u32(&out, 0x64) as usize;
-    let class_def_count = rd_u32(&out, 0x60) as usize;
+    let class_defs_off = rd_u32(&out, 0x64)
+        .ok_or_else(|| format!("entry at {base:#x}: truncated header"))?
+        as usize;
+    let class_def_count = rd_u32(&out, 0x60)
+        .ok_or_else(|| format!("entry at {base:#x}: truncated header"))?
+        as usize;
+    if class_def_count > 0 {
+        let end = class_defs_off
+            .checked_add(class_def_count.checked_mul(32).ok_or_else(|| {
+                format!("entry at {base:#x}: class defs size overflow")
+            })?)
+            .ok_or_else(|| format!("entry at {base:#x}: class defs offset overflow"))?;
+        if end > fs {
+            return Err(format!(
+                "entry at {base:#x}: class defs count {class_def_count} outside span"
+            ));
+        }
+    }
     for i in 0..class_def_count {
         let item = class_defs_off + 32 * i;
-        let sv_abs = rd_u32(&out, item + 28) as usize;
+        let sv_abs = rd_u32(&out, item + 28)
+            .ok_or_else(|| format!("entry at {base:#x}: truncated class defs"))?
+            as usize;
         if sv_abs != 0 {
             let local = sv_abs.checked_sub(base).filter(|&o| o < fs).ok_or_else(|| {
                 format!("entry at {base:#x}: static values offset {sv_abs:#x} outside span")
             })?;
             wr_u32(&mut out, item + 28, local as u32);
         }
-        let cdo_abs = rd_u32(&out, item + 24) as usize;
+        let cdo_abs = rd_u32(&out, item + 24)
+            .ok_or_else(|| format!("entry at {base:#x}: truncated class defs"))?
+            as usize;
         if cdo_abs != 0 && base != 0 {
+            if cdo_abs >= container.len() {
+                return Err(format!(
+                    "entry at {base:#x}: class data offset {cdo_abs:#x} outside container"
+                ));
+            }
             let new_off = reencode_class_data(container, &mut out, cdo_abs, base)?;
             wr_u32(&mut out, item + 24, new_off as u32);
         }
@@ -914,6 +1182,9 @@ fn rebase_v41_entry(
 }
 
 fn parse_version(data: &[u8]) -> Result<u32, String> {
+    if data.len() < 8 {
+        return Err("dex header truncated".into());
+    }
     if &data[0..4] != b"dex\n" {
         return Err("bad dex magic".into());
     }

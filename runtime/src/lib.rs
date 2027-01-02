@@ -15,3 +15,24 @@ pub mod surface;
 pub mod jni;
 pub mod ipc;
 pub mod binder_client;
+
+pub mod media;
+pub mod input;
+pub mod webview;
+pub mod storage;
+pub mod permissions;
+pub mod perf;
+
+pub mod m81_arm64;
+pub mod m82_gpu;
+pub mod m85_large;
+pub mod audio_codec;
+pub mod binder_parcel;
+pub mod cache;
+
+pub mod sensors;
+pub mod net_http;
+pub mod notify_ipc;
+
+pub mod gles_dispatch;
+pub mod media_dispatch;

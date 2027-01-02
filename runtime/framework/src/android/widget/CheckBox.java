@@ -18,10 +18,20 @@ public class CheckBox extends Button {
         super(context, style);
     }
 
+    public CheckBox(Context context, android.util.AttributeSet attrs) {
+        super(context);
+    }
+
+    public CheckBox(Context context, android.util.AttributeSet attrs, int defStyleAttr) {
+        super(context);
+    }
+
     public void setChecked(boolean checked) {
-        this.checked = checked;
-        if (listener != null) {
-            listener.onCheckedChanged(this, checked);
+        if (this.checked != checked) {
+            this.checked = checked;
+            if (listener != null) {
+                listener.onCheckedChanged(this, checked);
+            }
         }
     }
 
@@ -31,6 +41,15 @@ public class CheckBox extends Button {
 
     public void toggle() {
         setChecked(!checked);
+    }
+
+    public boolean performClick() {
+        boolean before = checked;
+        boolean handled = super.performClick();
+        if (checked == before) {
+            toggle();
+        }
+        return handled;
     }
 
     public void setOnCheckedChangeListener(OnCheckedChangeListener listener) {

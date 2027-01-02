@@ -1,5 +1,10 @@
 package android.widget;
 
-public class SpinnerAdapter {
-    public android.view.View getDropDownView(int p0, android.view.View p1, android.view.ViewGroup p2) { return null; }
+import android.view.View;
+import android.view.ViewGroup;
+
+public interface SpinnerAdapter extends Adapter {
+    default View getDropDownView(int position, View convertView, ViewGroup parent) {
+        return getView(position, convertView, parent);
+    }
 }
