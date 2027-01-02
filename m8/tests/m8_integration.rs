@@ -2588,3 +2588,147 @@ fn bionic_futex_shared_memory_and_audio_wav_export() {
     assert_eq!(wav_bytes.len(), 44 + 128 * 2);
     let _ = std::fs::remove_file(&wav_path);
 }
+
+#[test]
+fn media_codec_h264_surface_texture_and_mp4_muxer() {
+    use minidex_m8::media_codec::{MediaCodecState, MediaMuxerState, SurfaceTextureState};
+
+    let mut codec = MediaCodecState::new();
+    let dec = codec.create_decoder("video/avc");
+    assert_eq!(codec.configure(dec, 64, 48), 0);
+    assert_eq!(codec.start(dec), 0);
+
+    // Minimal Annex-B H.264 stream: SPS (NAL type 7) + IDR slice (NAL type 5)
+    let annexb = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00,
+    ];
+    assert_eq!(codec.queue_input_buffer(dec, &annexb, 33_333), 0);
+    assert!(codec.nal_count(dec) >= 2);
+    let frame = codec.dequeue_output_frame(dec).expect("expected decoded frame");
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+    assert_eq!(frame.pts_us, 33_333);
+    assert_eq!(frame.rgba.len(), 64 * 48 * 4);
+    assert_eq!(codec.stop(dec), 0);
+    codec.delete(dec);
+
+    let mut st = SurfaceTextureState::new();
+    let st_id = st.create(7);
+    st.attach_frame(st_id, frame.width, frame.height, frame.rgba, 123_456_789);
+    let (fc, ts) = st.update_tex_image(st_id).expect("expected updated surface texture");
+    assert_eq!(fc, 1);
+    assert_eq!(ts, 123_456_789);
+    let mat = st.get_transform_matrix(st_id);
+    assert_eq!(mat[0], 1.0);
+    assert_eq!(mat[15], 1.0);
+
+    let mp4_path = std::env::temp_dir().join(format!("minidex_m8_s11_{}.mp4", std::process::id()));
+    let mut mux = MediaMuxerState::new();
+    let mx = mux.create(mp4_path.clone());
+    let track = mux.add_track(mx, "video/avc", 64, 48);
+    assert!(track >= 0);
+    assert_eq!(mux.start(mx), 0);
+    assert_eq!(mux.write_sample(mx, track, &annexb, 0, true), 0);
+    let bytes_written = mux.stop(mx).unwrap();
+    assert!(bytes_written > 32);
+    let mp4 = std::fs::read(&mp4_path).unwrap();
+    assert!(mp4.windows(4).any(|w| w == b"ftyp"), "missing ftyp box");
+    assert!(mp4.windows(4).any(|w| w == b"mdat"), "missing mdat box");
+    assert!(mp4.windows(4).any(|w| w == b"moov"), "missing moov box");
+    let _ = std::fs::remove_file(&mp4_path);
+}
+
+#[test]
+fn app_services_content_provider_work_manager_and_notifications() {
+    use minidex_m8::app_services::{
+        ContentProviderRegistry, NotificationCenter, WorkManagerState, WorkState,
+    };
+    use std::collections::BTreeMap;
+
+    let mut providers = ContentProviderRegistry::new();
+    let mut row = BTreeMap::new();
+    row.insert("name".to_string(), "alpha".to_string());
+    row.insert("status".to_string(), "new".to_string());
+    providers.insert("content://minidex.test/items", row);
+
+    let cursor = providers.query("content://minidex.test/items", Some("name"), Some("alpha"));
+    assert!(providers.cursor_next(cursor));
+    assert_eq!(providers.cursor_get(cursor, "status"), Some("new"));
+    providers.cursor_close(cursor);
+
+    assert_eq!(providers.update("content://minidex.test/items", "status", "done"), 1);
+    assert_eq!(providers.delete("content://minidex.test/items", "status", "done"), 1);
+
+    let mut wm = WorkManagerState::new();
+    let wid = wm.enqueue("sync", "com.example.SyncWorker");
+    assert_eq!(wm.get_state(wid), Some(WorkState::Enqueued));
+    assert_eq!(wm.run_pending(), 1);
+    assert_eq!(wm.get_state(wid), Some(WorkState::Succeeded));
+
+    let mut nc = NotificationCenter::new();
+    nc.create_channel("default", "General");
+    nc.notify(1, "default", "MiniDeX", "Stage 11 active");
+    assert_eq!(nc.active_count(), 1);
+    nc.cancel(1);
+    assert_eq!(nc.active_count(), 0);
+}
+
+#[test]
+fn http_client_loopback_rest_and_push_message_queue() {
+    use minidex_m8::net_http::{HttpClientState, PushMessageQueue};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf);
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nstage11-ok";
+            let _ = sock.write_all(resp);
+        }
+    });
+
+    let mut client = HttpClientState::new();
+    let url = format!("http://127.0.0.1:{port}/health");
+    let resp = client.request("GET", &url, &[], &[]).unwrap();
+    srv.join().unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"stage11-ok");
+
+    let mut push = PushMessageQueue::new();
+    let token = push.register_token("com.example.app");
+    assert!(!token.is_empty());
+    push.enqueue_message("Update", "Ready");
+    assert_eq!(push.pending_count(), 1);
+    assert_eq!(
+        push.poll_message(),
+        Some(("Update".to_string(), "Ready".to_string()))
+    );
+    assert_eq!(push.pending_count(), 0);
+}
+
+#[test]
+fn app_store_fdroid_aurora_and_microg_default() {
+    use minidex_m8::app_store::{AppSource, AppStoreManager};
+
+    let mut store = AppStoreManager::new();
+    assert!(store.microg_config().enabled_by_default);
+    assert!(store.microg_config().download_option_available);
+    assert!(store.find_package("org.fdroid.fdroid").is_some());
+    assert!(store.find_package("com.aurora.store").is_some());
+    let gms = store.find_package("com.google.android.gms").expect("microG entry missing");
+    assert!(gms.default_recommended);
+
+    let added = store.parse_fdroid_repo_lines(
+        "org.example.tool|Example Tool|1.2.3|https://f-droid.org/repo/org.example.tool_123.apk\n",
+    );
+    assert_eq!(added, 1);
+    let plan = store
+        .plan_download("org.example.tool", std::path::Path::new("downloads"))
+        .unwrap();
+    assert_eq!(plan.source, AppSource::FDroid);
+    assert!(plan.url.contains("org.example.tool"));
+}

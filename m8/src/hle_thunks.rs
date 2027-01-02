@@ -4,13 +4,17 @@
 //! to `HardwareGpu` (`wgpu`) for basic clear/draw/swap. Also serves `AAssetManager`.
 
 use crate::angle_gles::AngleGles;
+use crate::app_services::{ContentProviderRegistry, NotificationCenter, WorkManagerState};
+use crate::app_store::AppStoreManager;
 use crate::arm64_jit::Arm64CpuState;
 use crate::audio_host::HostAudioOutput;
 use crate::game_runtime::{AudioState, InputEvent, InputQueueState, PthreadState, AINPUT_EVENT_TYPE_KEY, AINPUT_EVENT_TYPE_MOTION};
 use crate::gpu_hw::HardwareGpu;
 use crate::jni_bridge::JniGuestState;
+use crate::media_codec::{MediaCodecState, MediaMuxerState, SurfaceTextureState};
 use crate::memory::GuestMemory;
 use crate::native_activity::{ConfigState, LooperState, NativeActivityState};
+use crate::net_http::{HttpClientState, PushMessageQueue};
 use crate::vulkan_hw::VulkanHostBridge;
 use std::collections::HashMap;
 
@@ -33,6 +37,15 @@ pub struct HleRegistry {
     pub looper: LooperState,
     pub config: ConfigState,
     pub activity: NativeActivityState,
+    pub media_codec: MediaCodecState,
+    pub surface_tex: SurfaceTextureState,
+    pub media_muxer: MediaMuxerState,
+    pub providers: ContentProviderRegistry,
+    pub work_manager: WorkManagerState,
+    pub notifications: NotificationCenter,
+    pub http_client: HttpClientState,
+    pub push_queue: PushMessageQueue,
+    pub app_store: AppStoreManager,
     pub pending_join: Option<(u64, u64)>,
     pub global_exports: HashMap<String, u64>,
     dl_handles: HashMap<u64, String>,
@@ -59,6 +72,15 @@ impl HleRegistry {
             looper: LooperState::new(),
             config: ConfigState::new(),
             activity: NativeActivityState::new(),
+            media_codec: MediaCodecState::new(),
+            surface_tex: SurfaceTextureState::new(),
+            media_muxer: MediaMuxerState::new(),
+            providers: ContentProviderRegistry::new(),
+            work_manager: WorkManagerState::new(),
+            notifications: NotificationCenter::new(),
+            http_client: HttpClientState::new(),
+            push_queue: PushMessageQueue::new(),
+            app_store: AppStoreManager::new(),
             pending_join: None,
             global_exports: HashMap::new(),
             dl_handles: HashMap::new(),
@@ -1551,6 +1573,33 @@ impl HleRegistry {
                 0
             }
             "AHardwareBuffer_release" => 0,
+
+            // libmediandk.so (AMediaCodec / AMediaMuxer)
+            "AMediaCodec_createDecoderByType" => {
+                let mime = mem.read_cstr(cpu.x[0], 128).unwrap_or_default();
+                self.media_codec.create_decoder(&mime)
+            }
+            "AMediaCodec_configure" => {
+                self.media_codec.configure(cpu.x[0], 1280, 720) as i64 as u64
+            }
+            "AMediaCodec_start" => self.media_codec.start(cpu.x[0]) as i64 as u64,
+            "AMediaCodec_stop" => self.media_codec.stop(cpu.x[0]) as i64 as u64,
+            "AMediaCodec_delete" => {
+                self.media_codec.delete(cpu.x[0]);
+                0
+            }
+            "AMediaMuxer_new" => {
+                let out = std::env::temp_dir().join(format!("minidex_muxer_{}.mp4", self.call_count));
+                self.media_muxer.create(out)
+            }
+            "AMediaMuxer_addTrack" => {
+                self.media_muxer.add_track(cpu.x[0], "video/avc", 1280, 720) as i64 as u64
+            }
+            "AMediaMuxer_start" => self.media_muxer.start(cpu.x[0]) as i64 as u64,
+            "AMediaMuxer_stop" => match self.media_muxer.stop(cpu.x[0]) {
+                Ok(_) => 0,
+                Err(_) => (-1i64) as u64,
+            },
 
             // libandroid.so (ANativeWindow + ALooper + AConfiguration + ANativeActivity + AAssetManager)
             "ALooper_prepare" => self.looper.prepare(cpu.x[0] as i32),

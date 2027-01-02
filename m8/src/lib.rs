@@ -3,6 +3,8 @@
 
 pub mod angle_gles;
 pub mod apk_native;
+pub mod app_services;
+pub mod app_store;
 pub mod arm64_jit;
 pub mod audio_host;
 pub mod elf64;
@@ -12,8 +14,10 @@ pub mod gpu_hw;
 pub mod hle_thunks;
 pub mod jni_bridge;
 pub mod live_window;
+pub mod media_codec;
 pub mod memory;
 pub mod native_activity;
+pub mod net_http;
 pub mod syscall_bionic;
 pub mod vulkan_hw;
 
