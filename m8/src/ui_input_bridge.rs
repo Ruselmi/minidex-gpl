@@ -11,6 +11,7 @@
 //! timestamps, so it can be driven from `winit` (`live_window`) or from tests
 //! without a GPU or window. No extra dependencies.
 
+use crate::gamepad::{Direction, GamepadAction, GamepadEvent, GamepadMapper};
 use crate::ui_canvas::{Rect, ViewKind, ViewNode, ViewTree};
 use std::collections::HashMap;
 
@@ -480,6 +481,8 @@ pub struct InputBridge {
     edits: HashMap<String, TextEdit>,
     active: Option<ActivePointer>,
     last_click: Option<(String, u64)>,
+    gamepad_slot: Option<usize>,
+    gamepad_mapper: GamepadMapper,
 }
 
 impl InputBridge {
@@ -498,6 +501,8 @@ impl InputBridge {
             edits: HashMap::new(),
             active: None,
             last_click: None,
+            gamepad_slot: None,
+            gamepad_mapper: GamepadMapper::new(),
         }
     }
 
@@ -1071,6 +1076,111 @@ impl InputBridge {
             view: self.focused.clone(),
             text: text.to_string(),
         }]
+    }
+
+    // -- gamepad ------------------------------------------------------------
+
+    /// Slot of the controller currently driving the bridge, if any.
+    pub fn active_gamepad(&self) -> Option<usize> {
+        self.gamepad_slot
+    }
+
+    /// Apply one gamepad event from `gamepad::GamepadManager` or
+    /// `gamepad::XInputBackend`.
+    ///
+    /// The first controller to connect (or report input) becomes the active
+    /// one; other slots are ignored until it disconnects. A disconnect clears
+    /// the active slot and repeat state so no direction stays stuck.
+    pub fn handle_gamepad(
+        &mut self,
+        tree: &mut ViewTree,
+        ev: &GamepadEvent,
+        now_ms: u64,
+    ) -> Vec<InputAction> {
+        match ev {
+            GamepadEvent::Connected { slot } => {
+                if self.gamepad_slot.is_none() {
+                    self.gamepad_slot = Some(*slot);
+                    self.gamepad_mapper.reset();
+                }
+                Vec::new()
+            }
+            GamepadEvent::Disconnected { slot } => {
+                if self.gamepad_slot == Some(*slot) {
+                    self.gamepad_slot = None;
+                    self.gamepad_mapper.reset();
+                }
+                Vec::new()
+            }
+            GamepadEvent::Input {
+                slot,
+                state,
+                pressed,
+                ..
+            } => {
+                if self.gamepad_slot.is_none() {
+                    self.gamepad_slot = Some(*slot);
+                    self.gamepad_mapper.reset();
+                }
+                if self.gamepad_slot != Some(*slot) {
+                    return Vec::new();
+                }
+                let actions = self.gamepad_mapper.update(state, *pressed, now_ms);
+                self.apply_gamepad_actions(tree, &actions)
+            }
+        }
+    }
+
+    /// Advance held-direction repeat while a direction is still held.
+    pub fn tick_gamepad(&mut self, tree: &mut ViewTree, now_ms: u64) -> Vec<InputAction> {
+        let actions = self.gamepad_mapper.tick(now_ms);
+        self.apply_gamepad_actions(tree, &actions)
+    }
+
+    fn apply_gamepad_actions(
+        &mut self,
+        tree: &mut ViewTree,
+        actions: &[GamepadAction],
+    ) -> Vec<InputAction> {
+        let mut out = Vec::new();
+        for action in actions {
+            match action {
+                GamepadAction::Navigate(dir) => {
+                    let key = match dir {
+                        Direction::Up => KeyInput::Up,
+                        Direction::Down => KeyInput::Down,
+                        Direction::Left => KeyInput::Left,
+                        Direction::Right => KeyInput::Right,
+                    };
+                    out.extend(self.handle_key(tree, key));
+                }
+                GamepadAction::Confirm => out.extend(self.handle_key(tree, KeyInput::Enter)),
+                GamepadAction::Back => out.extend(self.handle_key(tree, KeyInput::Back)),
+                GamepadAction::PrevFocus => out.extend(self.handle_key(tree, KeyInput::ShiftTab)),
+                GamepadAction::NextFocus => out.extend(self.handle_key(tree, KeyInput::Tab)),
+                GamepadAction::Scroll { dx, dy } => {
+                    let (vx, vy) = self.gamepad_scroll_origin();
+                    let (wx, wy) = self.viewport.view_to_window(vx, vy);
+                    out.extend(self.handle_scroll(ScrollEvent::new(wx, wy, *dx, *dy)));
+                }
+            }
+        }
+        out
+    }
+
+    fn gamepad_scroll_origin(&self) -> (f32, f32) {
+        if let Some(id) = &self.focused {
+            if let Some(v) = self.views.iter().find(|v| v.id == *id) {
+                return (
+                    v.rect.x as f32 + v.rect.w as f32 / 2.0,
+                    v.rect.y as f32 + v.rect.h as f32 / 2.0,
+                );
+            }
+        }
+        (
+            self.viewport.view_width.max(1) as f32 / 2.0,
+            self.viewport.view_height.max(1) as f32 / 2.0,
+        )
     }
 
     // -- accessibility ------------------------------------------------------
