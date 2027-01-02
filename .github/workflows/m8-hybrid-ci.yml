@@ -52,3 +52,15 @@ jobs:
           M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build
         working-directory: m8
         run: cargo check --features dynarmic-ffi
+      - name: Run pure-CPU AArch64 tests on Dynarmic FFI
+        env:
+          M8_NATIVE_LIB_DIR: ${{ github.workspace }}/m8/native/build
+        working-directory: m8
+        run: |
+          cargo test --features dynarmic-ffi --test m8_integration -- --test-threads=1 \
+            cranelift_jit_arm64_fibonacci_and_stack \
+            cranelift_jit_arm64_ndk_isa_bytes_div_csel_ubfm \
+            cranelift_jit_arm64_fp32_math \
+            cranelift_jit_stage5_ldur_signed_loads_tbz_and_tpidr \
+            arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers \
+            pthread_create_and_join_executes_arm64_worker

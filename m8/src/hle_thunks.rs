@@ -3,14 +3,21 @@
 //! Routes EGL/GLES3 calls to real ANGLE (`AngleGles`) when active, falling back
 //! to `HardwareGpu` (`wgpu`) for basic clear/draw/swap. Also serves `AAssetManager`.
 
+use crate::android_shell::{ClipboardState, PackageManagerState, WebViewState};
 use crate::angle_gles::AngleGles;
+use crate::app_services::{ContentProviderRegistry, NotificationCenter, WorkManagerState};
+use crate::app_store::AppStoreManager;
 use crate::arm64_jit::Arm64CpuState;
 use crate::audio_host::HostAudioOutput;
 use crate::game_runtime::{AudioState, InputEvent, InputQueueState, PthreadState, AINPUT_EVENT_TYPE_KEY, AINPUT_EVENT_TYPE_MOTION};
 use crate::gpu_hw::HardwareGpu;
 use crate::jni_bridge::JniGuestState;
+use crate::media_codec::{MediaCodecState, MediaMuxerState, SurfaceTextureState};
 use crate::memory::GuestMemory;
 use crate::native_activity::{ConfigState, LooperState, NativeActivityState};
+use crate::net_http::{HttpClientState, PushMessageQueue};
+use crate::sqlite_store::SqliteEngine;
+use crate::ui_canvas::ViewTree;
 use crate::vulkan_hw::VulkanHostBridge;
 use std::collections::HashMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -95,6 +102,20 @@ pub struct HleRegistry {
     pub looper: LooperState,
     pub config: ConfigState,
     pub activity: NativeActivityState,
+    pub media_codec: MediaCodecState,
+    pub surface_tex: SurfaceTextureState,
+    pub media_muxer: MediaMuxerState,
+    pub providers: ContentProviderRegistry,
+    pub work_manager: WorkManagerState,
+    pub notifications: NotificationCenter,
+    pub http_client: HttpClientState,
+    pub push_queue: PushMessageQueue,
+    pub app_store: AppStoreManager,
+    pub sqlite: SqliteEngine,
+    pub packages: PackageManagerState,
+    pub clipboard: ClipboardState,
+    pub webview: WebViewState,
+    pub ui_tree: ViewTree,
     pub pending_join: Option<(u64, u64)>,
     pub global_exports: HashMap<String, u64>,
     pub abort_message: String,
@@ -148,6 +169,20 @@ impl HleRegistry {
             looper: LooperState::new(),
             config: ConfigState::new(),
             activity: NativeActivityState::new(),
+            media_codec: MediaCodecState::new(),
+            surface_tex: SurfaceTextureState::new(),
+            media_muxer: MediaMuxerState::new(),
+            providers: ContentProviderRegistry::new(),
+            work_manager: WorkManagerState::new(),
+            notifications: NotificationCenter::new(),
+            http_client: HttpClientState::new(),
+            push_queue: PushMessageQueue::new(),
+            app_store: AppStoreManager::new(),
+            sqlite: SqliteEngine::new(),
+            packages: PackageManagerState::new(),
+            clipboard: ClipboardState::new(),
+            webview: WebViewState::new(),
+            ui_tree: ViewTree::new(),
             pending_join: None,
             global_exports: HashMap::new(),
             abort_message: String::new(),
@@ -2149,6 +2184,284 @@ impl HleRegistry {
                 }
                 0
             }
+            "vkCreateCommandPool" => {
+                let dev = cpu.x[0];
+                let ci_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let qfam = if ci_ptr != 0 {
+                    mem.read_u32(ci_ptr + 20).unwrap_or(0)
+                } else {
+                    0
+                };
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_command_pool(dev, qfam)
+                        .unwrap_or(0x6000 + self.call_count)
+                } else {
+                    0x6000 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyCommandPool" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_command_pool(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkAllocateCommandBuffers" => {
+                let dev = cpu.x[0];
+                let ai_ptr = cpu.x[1];
+                let out_ptr = cpu.x[2];
+                let pool = if ai_ptr != 0 {
+                    mem.read_u64(ai_ptr + 16).unwrap_or(0)
+                } else {
+                    0
+                };
+                let count = if ai_ptr != 0 {
+                    mem.read_u32(ai_ptr + 28).unwrap_or(1).min(64)
+                } else {
+                    1
+                };
+                for i in 0..count {
+                    let handle = if let Some(vk) = self.ensure_vk() {
+                        vk.allocate_command_buffer(dev, pool)
+                            .unwrap_or(0x7000 + self.call_count + i as u64)
+                    } else {
+                        0x7000 + self.call_count + i as u64
+                    };
+                    if out_ptr != 0 {
+                        let _ = mem.write_u64(out_ptr + (i * 8) as u64, handle);
+                    }
+                }
+                0
+            }
+            "vkBeginCommandBuffer" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    let _ = vk.begin_command_buffer(cpu.x[0]);
+                }
+                0
+            }
+            "vkEndCommandBuffer" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    let _ = vk.end_command_buffer(cpu.x[0]);
+                }
+                0
+            }
+            "vkQueueSubmit" => {
+                let queue = cpu.x[0];
+                let submit_count = cpu.x[1] as usize;
+                let submits_ptr = cpu.x[2];
+                let fence = if cpu.x[3] != 0 { Some(cpu.x[3]) } else { None };
+                let cb = if submit_count > 0 && submits_ptr != 0 {
+                    let cb_count = mem.read_u32(submits_ptr + 40).unwrap_or(0);
+                    let cbs_ptr = mem.read_u64(submits_ptr + 48).unwrap_or(0);
+                    if cb_count > 0 && cbs_ptr != 0 {
+                        mem.read_u64(cbs_ptr).ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(vk) = self.vk.as_mut() {
+                    let _ = vk.queue_submit_empty(queue, cb, fence);
+                }
+                0
+            }
+            "vkQueueWaitIdle" => {
+                if let Some(vk) = self.vk.as_ref() {
+                    let _ = vk.queue_wait_idle(cpu.x[0]);
+                }
+                0
+            }
+            "vkCreateFence" => {
+                let dev = cpu.x[0];
+                let ci_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let signaled = if ci_ptr != 0 {
+                    (mem.read_u32(ci_ptr + 16).unwrap_or(0) & 0x1) != 0
+                } else {
+                    false
+                };
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_fence(dev, signaled)
+                        .unwrap_or(0x8000 + self.call_count)
+                } else {
+                    0x8000 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyFence" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_fence(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkWaitForFences" => {
+                let dev = cpu.x[0];
+                let count = cpu.x[1] as usize;
+                let fences_ptr = cpu.x[2];
+                let timeout = cpu.x[4];
+                if let Some(vk) = self.vk.as_ref() {
+                    for i in 0..count.min(64) {
+                        if let Ok(fh) = mem.read_u64(fences_ptr + (i * 8) as u64) {
+                            let _ = vk.wait_for_fence(dev, fh, timeout);
+                        }
+                    }
+                }
+                0
+            }
+            "vkCreateBuffer" => {
+                let dev = cpu.x[0];
+                let ci_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let (size, usage) = if ci_ptr != 0 {
+                    (
+                        mem.read_u64(ci_ptr + 24).unwrap_or(256),
+                        mem.read_u32(ci_ptr + 32).unwrap_or(0x80),
+                    )
+                } else {
+                    (256, 0x80)
+                };
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.create_buffer(dev, size, usage)
+                        .unwrap_or(0x9000 + self.call_count)
+                } else {
+                    0x9000 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkDestroyBuffer" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.destroy_buffer(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkGetBufferMemoryRequirements" => {
+                let dev = cpu.x[0];
+                let buf = cpu.x[1];
+                let out_ptr = cpu.x[2];
+                let (size, align, type_bits) = self
+                    .vk
+                    .as_ref()
+                    .and_then(|vk| vk.get_buffer_memory_requirements(dev, buf).ok())
+                    .unwrap_or((256, 256, 0xFFFF));
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, size);
+                    let _ = mem.write_u64(out_ptr + 8, align);
+                    let _ = mem.write_u32(out_ptr + 16, type_bits);
+                }
+                0
+            }
+            "vkAllocateMemory" => {
+                let dev = cpu.x[0];
+                let ai_ptr = cpu.x[1];
+                let out_ptr = cpu.x[3];
+                let (size, mem_type) = if ai_ptr != 0 {
+                    (
+                        mem.read_u64(ai_ptr + 16).unwrap_or(256),
+                        mem.read_u32(ai_ptr + 24).unwrap_or(0),
+                    )
+                } else {
+                    (256, 0)
+                };
+                let handle = if let Some(vk) = self.ensure_vk() {
+                    vk.allocate_memory(dev, size, mem_type)
+                        .unwrap_or(0xA000 + self.call_count)
+                } else {
+                    0xA000 + self.call_count
+                };
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, handle);
+                }
+                0
+            }
+            "vkFreeMemory" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    vk.free_memory(cpu.x[0], cpu.x[1]);
+                }
+                0
+            }
+            "vkBindBufferMemory" => {
+                if let Some(vk) = self.vk.as_mut() {
+                    let _ = vk.bind_buffer_memory(cpu.x[0], cpu.x[1], cpu.x[2], cpu.x[3]);
+                }
+                0
+            }
+
+            // AHardwareBuffer synthetic HLE stubs
+            "AHardwareBuffer_allocate" => {
+                let out_ptr = cpu.x[1];
+                if out_ptr != 0 {
+                    let _ = mem.write_u64(out_ptr, 0xB000_0000 + self.call_count);
+                }
+                0
+            }
+            "AHardwareBuffer_release" => 0,
+
+            // libmediandk.so (AMediaCodec / AMediaMuxer)
+            "AMediaCodec_createDecoderByType" => {
+                let mime = mem.read_cstr(cpu.x[0], 128).unwrap_or_default();
+                self.media_codec.create_decoder(&mime)
+            }
+            "AMediaCodec_configure" => {
+                self.media_codec.configure(cpu.x[0], 1280, 720) as i64 as u64
+            }
+            "AMediaCodec_start" => self.media_codec.start(cpu.x[0]) as i64 as u64,
+            "AMediaCodec_stop" => self.media_codec.stop(cpu.x[0]) as i64 as u64,
+            "AMediaCodec_delete" => {
+                self.media_codec.delete(cpu.x[0]);
+                0
+            }
+            "AMediaMuxer_new" => {
+                let out = std::env::temp_dir().join(format!("minidex_muxer_{}.mp4", self.call_count));
+                self.media_muxer.create(out)
+            }
+            "AMediaMuxer_addTrack" => {
+                self.media_muxer.add_track(cpu.x[0], "video/avc", 1280, 720) as i64 as u64
+            }
+            "AMediaMuxer_start" => self.media_muxer.start(cpu.x[0]) as i64 as u64,
+            "AMediaMuxer_stop" => match self.media_muxer.stop(cpu.x[0]) {
+                Ok(_) => 0,
+                Err(_) => (-1i64) as u64,
+            },
+
+            // libsqlite.so (clean-room pure-Rust SQLite-compatible table engine)
+            "sqlite3_open" => {
+                let path = mem.read_cstr(cpu.x[0], 512).unwrap_or_else(|_| ":memory:".to_string());
+                let db_id = self.sqlite.open(&path);
+                if cpu.x[1] != 0 {
+                    let _ = mem.write_u64(cpu.x[1], db_id);
+                }
+                0 // SQLITE_OK
+            }
+            "sqlite3_exec" => {
+                let db_id = cpu.x[0];
+                let sql = mem.read_cstr(cpu.x[1], 16384).unwrap_or_default();
+                match self.sqlite.exec(db_id, &sql) {
+                    Ok(_) => 0, // SQLITE_OK
+                    Err(e) => {
+                        if cpu.x[4] != 0 {
+                            let msg = e.to_string();
+                            let va = mem.malloc_simple((msg.len() + 1) as u64);
+                            if va != 0 {
+                                let _ = mem.write_cstr(va, &msg);
+                                let _ = mem.write_u64(cpu.x[4], va);
+                            }
+                        }
+                        1 // SQLITE_ERROR
+                    }
+                }
+            }
+            "sqlite3_close" => self.sqlite.close(cpu.x[0]) as i64 as u64,
 
             // libandroid.so (ANativeWindow + ALooper + AConfiguration + ANativeActivity + AAssetManager)
             "ALooper_prepare" => self.looper.prepare(cpu.x[0] as i32),

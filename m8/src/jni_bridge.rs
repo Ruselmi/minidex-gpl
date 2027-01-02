@@ -40,8 +40,14 @@ pub fn normalize_class_desc(raw: &str) -> String {
 pub struct JniGuestState {
     pub objects: HashMap<u64, JniObject>,
     pub registered_natives: HashMap<(String, String, String), u64>,
+    pub global_refs: HashMap<u64, u64>,
+    pub method_ids: HashMap<(String, String, String), u64>,
+    pub field_ids: HashMap<(String, String, String), u64>,
+    pub pending_exception: bool,
     int_array_pins: HashMap<u64, (u64, usize)>,
     next_handle: u64,
+    next_global_ref: u64,
+    next_member_id: u64,
     pub installed: bool,
     pub onload_calls: u64,
     pub native_calls: u64,
@@ -58,8 +64,14 @@ impl JniGuestState {
         Self {
             objects: HashMap::new(),
             registered_natives: HashMap::new(),
+            global_refs: HashMap::new(),
+            method_ids: HashMap::new(),
+            field_ids: HashMap::new(),
+            pending_exception: false,
             int_array_pins: HashMap::new(),
             next_handle: 0x0000_0000_0001_0000,
+            next_global_ref: 0x0000_0000_0010_0000,
+            next_member_id: 0x0000_0000_0020_0000,
             installed: false,
             onload_calls: 0,
             native_calls: 0,
@@ -116,6 +128,17 @@ impl JniGuestState {
         let env_entries: &[(u64, &str)] = &[
             (4, "jni::GetVersion"),
             (6, "jni::FindClass"),
+            (17, "jni::ExceptionClear"),
+            (21, "jni::NewGlobalRef"),
+            (22, "jni::DeleteGlobalRef"),
+            (23, "jni::DeleteLocalRef"),
+            (31, "jni::GetObjectClass"),
+            (33, "jni::GetMethodID"),
+            (50, "jni::CallIntMethodV"),
+            (62, "jni::CallVoidMethodV"),
+            (94, "jni::GetFieldID"),
+            (113, "jni::GetStaticMethodID"),
+            (144, "jni::GetStaticFieldID"),
             (167, "jni::NewStringUTF"),
             (168, "jni::GetStringUTFLength"),
             (169, "jni::GetStringUTFChars"),
@@ -126,6 +149,7 @@ impl JniGuestState {
             (195, "jni::ReleaseIntArrayElements"),
             (215, "jni::RegisterNatives"),
             (216, "jni::UnregisterNatives"),
+            (228, "jni::ExceptionCheck"),
         ];
         for &(idx, sym) in env_entries {
             let slot = mem.allocate_hle_slot(sym)?;
@@ -175,6 +199,76 @@ impl JniGuestState {
                     self.alloc_class(&name)
                 }
             }
+            "jni::ExceptionClear" => {
+                self.pending_exception = false;
+                0
+            }
+            "jni::ExceptionCheck" => self.pending_exception as u64,
+            "jni::NewGlobalRef" => {
+                let target = cpu.x[1];
+                if target == 0 {
+                    0
+                } else {
+                    let gref = self.next_global_ref;
+                    self.next_global_ref += 1;
+                    self.global_refs.insert(gref, target);
+                    gref
+                }
+            }
+            "jni::DeleteGlobalRef" => {
+                self.global_refs.remove(&cpu.x[1]);
+                0
+            }
+            "jni::DeleteLocalRef" => 0,
+            "jni::GetObjectClass" => {
+                let obj = cpu.x[1];
+                let resolved = self.global_refs.get(&obj).copied().unwrap_or(obj);
+                match self.objects.get(&resolved) {
+                    Some(JniObject::Class(desc)) => {
+                        let d = desc.clone();
+                        self.alloc_class(&d)
+                    }
+                    Some(JniObject::String(_)) => self.alloc_class("java/lang/String"),
+                    _ => self.alloc_class("java/lang/Object"),
+                }
+            }
+            "jni::GetMethodID" | "jni::GetStaticMethodID" => {
+                let cls_handle = self.global_refs.get(&cpu.x[1]).copied().unwrap_or(cpu.x[1]);
+                let cls_desc = match self.objects.get(&cls_handle) {
+                    Some(JniObject::Class(c)) => c.clone(),
+                    _ => "Ljava/lang/Object;".to_string(),
+                };
+                let name = mem.read_cstr(cpu.x[2], 256).unwrap_or_default();
+                let sig = mem.read_cstr(cpu.x[3], 512).unwrap_or_default();
+                let key = (cls_desc, name, sig);
+                if let Some(&id) = self.method_ids.get(&key) {
+                    id
+                } else {
+                    let id = self.next_member_id;
+                    self.next_member_id += 1;
+                    self.method_ids.insert(key, id);
+                    id
+                }
+            }
+            "jni::GetFieldID" | "jni::GetStaticFieldID" => {
+                let cls_handle = self.global_refs.get(&cpu.x[1]).copied().unwrap_or(cpu.x[1]);
+                let cls_desc = match self.objects.get(&cls_handle) {
+                    Some(JniObject::Class(c)) => c.clone(),
+                    _ => "Ljava/lang/Object;".to_string(),
+                };
+                let name = mem.read_cstr(cpu.x[2], 256).unwrap_or_default();
+                let sig = mem.read_cstr(cpu.x[3], 512).unwrap_or_default();
+                let key = (cls_desc, name, sig);
+                if let Some(&id) = self.field_ids.get(&key) {
+                    id
+                } else {
+                    let id = self.next_member_id;
+                    self.next_member_id += 1;
+                    self.field_ids.insert(key, id);
+                    id
+                }
+            }
+            "jni::CallIntMethodV" | "jni::CallVoidMethodV" => 0,
             "jni::NewStringUTF" => {
                 let s = mem.read_cstr(cpu.x[1], 65536).unwrap_or_default();
                 self.alloc_string(s)

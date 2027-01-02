@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! MiniDeX M8: Rust-dominated C++ hybrid ARM64 JIT + Hardware GPU runtime.
 
+pub mod android_shell;
 pub mod angle_gles;
 pub mod apk_native;
+pub mod app_services;
+pub mod app_store;
 pub mod arm64_jit;
 pub mod audio_host;
 pub mod elf64;
@@ -12,14 +15,20 @@ pub mod gpu_hw;
 pub mod hle_thunks;
 pub mod jni_bridge;
 pub mod live_window;
+pub mod media_codec;
 pub mod memory;
 pub mod native_activity;
+pub mod net_http;
+pub mod sqlite_store;
 pub mod syscall_bionic;
+pub mod ui_canvas;
 pub mod vulkan_hw;
 
 use crate::angle_gles::AngleGles;
 use crate::apk_native::ApkNativeBundle;
-use crate::arm64_jit::{Arm64Backend, Arm64CpuState, CraneliftArm64Jit, RunStats};
+#[cfg(not(feature = "dynarmic-ffi"))]
+use crate::arm64_jit::CraneliftArm64Jit;
+use crate::arm64_jit::{Arm64Backend, Arm64CpuState, RunStats};
 use crate::elf64::Elf64Image;
 use crate::gpu_hw::{AngleProbe, HardwareGpu};
 use crate::hle_thunks::HleRegistry;
@@ -205,10 +214,13 @@ impl M8Runtime {
 pub mod webview2;
 pub mod media_foundation;
 pub mod ffmpeg_bridge;
-pub mod media_codec;
 pub mod tls_sqlite;
 pub mod net_dns;
 pub mod unwind;
 pub mod thread_runtime;
 pub mod camera_audio;
 pub mod native_services;
+
+pub mod media_codec_host;
+
+pub mod vulkan_hw_ext;

@@ -4,7 +4,7 @@
 //! `AMediaMuxer` software buffer queues, async callback emulation and error
 //! codes.
 
-use minidex_m8::media_codec::{
+use minidex_m8::media_codec_host::{
     codec_name_for_mime, parse_codec_name, AsyncCallback, BufferInfo, CodecEvent, CodecKind,
     CodecState, DataSource, ExtractorSample, MediaCodecHost, MediaFormat, MuxerState,
     OutputDequeue, AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG, AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM,

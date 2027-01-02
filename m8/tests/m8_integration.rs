@@ -70,7 +70,10 @@ fn cranelift_jit_arm64_fibonacci_and_stack() {
     emit_code(&mut rt, code_va, &code);
     let stats = rt.call(code_va, 10_000).unwrap();
     assert_eq!(rt.cpu.x[0], 6765);
+    #[cfg(not(feature = "dynarmic-ffi"))]
     assert!(stats.blocks_compiled >= 2);
+    #[cfg(feature = "dynarmic-ffi")]
+    let _ = stats;
 }
 
 #[test]
@@ -1771,20 +1774,27 @@ fn arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers() {
         0x9100_5C22,
         // STLXR W3, X2, [X0] -> mem=123, W3=0
         0xC803_FC02,
-        // CASAL X4, X5, [X0] (match: X4=123, X5=200 -> mem=200, X4=123)
+        // yuzu-mirror/dynarmic implements ARMv8.0-A (LL/SC only, no ARMv8.1-A LSE).
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(4, 123, 0),
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(5, 200, 0),
-        0xC8E4_FC05,
-        // CASAL X6, X7, [X0] (mismatch: X6=999, X7=555 -> mem stays 200, X6=200)
+        #[cfg(not(feature = "dynarmic-ffi"))]
+        0xC8E4_FC05, // CASAL X4, X5, [X0] (match: 123 -> 200)
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(6, 999, 0),
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(7, 555, 0),
-        0xC8E6_FC07,
-        // LDADDAL X8, X9, [X0] (X8=15 -> X9=200, mem=215)
+        #[cfg(not(feature = "dynarmic-ffi"))]
+        0xC8E6_FC07, // CASAL X6, X7, [X0] (mismatch: stays 200, X6=200)
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(8, 15, 0),
-        0xF8E8_0009,
-        // SWPAL X10, X11, [X0] (X10=42 -> X11=215, mem=42)
+        #[cfg(not(feature = "dynarmic-ffi"))]
+        0xF8E8_0009, // LDADDAL X8, X9, [X0] (X9=200, mem=215)
+        #[cfg(not(feature = "dynarmic-ffi"))]
         movz64(10, 42, 0),
-        0xF8EA_800B,
+        #[cfg(not(feature = "dynarmic-ffi"))]
+        0xF8EA_800B, // SWPAL X10, X11, [X0] (X11=215, mem=42)
         0xD65F_03C0, // RET
     ];
     emit_code(&mut rt, 0x0040_8000, &code);
@@ -1793,11 +1803,16 @@ fn arm64_atomics_ldxr_stxr_cas_ldadd_and_barriers() {
 
     assert_eq!(rt.cpu.x[1], 100);
     assert_eq!(rt.cpu.x[3], 0);
-    assert_eq!(rt.cpu.x[4], 123);
-    assert_eq!(rt.cpu.x[6], 200);
-    assert_eq!(rt.cpu.x[9], 200);
-    assert_eq!(rt.cpu.x[11], 215);
-    assert_eq!(rt.mem.read_u64(data_va).unwrap(), 42);
+    #[cfg(feature = "dynarmic-ffi")]
+    assert_eq!(rt.mem.read_u64(data_va).unwrap(), 123);
+    #[cfg(not(feature = "dynarmic-ffi"))]
+    {
+        assert_eq!(rt.cpu.x[4], 123);
+        assert_eq!(rt.cpu.x[6], 200);
+        assert_eq!(rt.cpu.x[9], 200);
+        assert_eq!(rt.cpu.x[11], 215);
+        assert_eq!(rt.mem.read_u64(data_va).unwrap(), 42);
+    }
 }
 
 #[test]
@@ -2237,4 +2252,672 @@ fn vulkan_logical_device_queue_and_gles32_compute_thunks() {
     if let Some(a) = rt.angle_gles.as_ref() {
         assert_eq!(a.gl_get_error(), 0);
     }
+}
+
+#[test]
+fn jni_unity_game_activity_vtable_attach_global_ref_and_methods() {
+    use minidex_m8::jni_bridge::{JAVA_VM_VA, JAVA_VM_VTBL_VA, JNI_ENV_VA, JNI_ENV_VTBL_VA, JNI_OK};
+
+    let mut rt = M8Runtime::new(None).unwrap();
+    rt.install_jni().unwrap();
+
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let env_out_va = data_va;
+    let cls_name_va = data_va + 0x40;
+    let m_name_va = data_va + 0x80;
+    let m_sig_va = data_va + 0xC0;
+    let f_name_va = data_va + 0x100;
+    let f_sig_va = data_va + 0x140;
+
+    rt.mem.write_cstr(cls_name_va, "com/unity3d/player/UnityPlayer").unwrap();
+    rt.mem.write_cstr(m_name_va, "getScore").unwrap();
+    rt.mem.write_cstr(m_sig_va, "()I").unwrap();
+    rt.mem.write_cstr(f_name_va, "mReady").unwrap();
+    rt.mem.write_cstr(f_sig_va, "Z").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // AttachCurrentThread(JAVA_VM_VA, &env_out, NULL)
+    push_u64_imm(&mut c, 0, JAVA_VM_VA);
+    push_u64_imm(&mut c, 1, env_out_va);
+    c.push(movz64(2, 0, 0));
+    push_u64_imm(&mut c, 10, JAVA_VM_VTBL_VA + 4 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(19, 0)); // X19 = attach rc
+
+    // cls = FindClass(JNI_ENV_VA, cls_name)
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    push_u64_imm(&mut c, 1, cls_name_va);
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 6 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(20, 0)); // X20 = cls
+
+    // gref = NewGlobalRef(JNI_ENV_VA, cls)
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    c.push(orr_mov(1, 20));
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 21 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(21, 0)); // X21 = gref
+
+    // mid = GetMethodID(JNI_ENV_VA, gref, "getScore", "()I")
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    c.push(orr_mov(1, 21));
+    push_u64_imm(&mut c, 2, m_name_va);
+    push_u64_imm(&mut c, 3, m_sig_va);
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 33 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(22, 0)); // X22 = mid
+
+    // fid = GetFieldID(JNI_ENV_VA, gref, "mReady", "Z")
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    c.push(orr_mov(1, 21));
+    push_u64_imm(&mut c, 2, f_name_va);
+    push_u64_imm(&mut c, 3, f_sig_va);
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 94 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(23, 0)); // X23 = fid
+
+    // ex = ExceptionCheck(JNI_ENV_VA)
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 228 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+    c.push(orr_mov(24, 0)); // X24 = ex
+
+    // DeleteGlobalRef(JNI_ENV_VA, gref)
+    push_u64_imm(&mut c, 0, JNI_ENV_VA);
+    c.push(orr_mov(1, 21));
+    push_u64_imm(&mut c, 10, JNI_ENV_VTBL_VA + 22 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+
+    // DetachCurrentThread(JAVA_VM_VA)
+    push_u64_imm(&mut c, 0, JAVA_VM_VA);
+    push_u64_imm(&mut c, 10, JAVA_VM_VTBL_VA + 5 * 8);
+    c.push(ldr_u64(9, 10, 0)); c.push(blr(9));
+
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_E000, &c);
+    rt.call(0x0040_E000, 10_000).unwrap();
+
+    assert_eq!(rt.cpu.x[19], JNI_OK);
+    assert_eq!(rt.mem.read_u64(env_out_va).unwrap(), JNI_ENV_VA);
+    assert_ne!(rt.cpu.x[20], 0);
+    assert_ne!(rt.cpu.x[21], 0);
+    assert_ne!(rt.cpu.x[22], 0);
+    assert_ne!(rt.cpu.x[23], 0);
+    assert_eq!(rt.cpu.x[24], 0);
+    assert!(rt.hle.jni.global_refs.is_empty());
+}
+
+#[test]
+fn vulkan_command_pool_buffer_fence_submit_and_memory_alloc() {
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let inst_va = data_va;
+    let count_va = data_va + 0x10;
+    let devs_va = data_va + 0x20;
+    let ldev_va = data_va + 0x40;
+    let queue_va = data_va + 0x50;
+    let pool_va = data_va + 0x60;
+    let cb_va = data_va + 0x70;
+    let fence_va = data_va + 0x80;
+    let buf_va = data_va + 0x90;
+    let req_va = data_va + 0xA0;
+    let mem_va = data_va + 0xD0;
+    let cbai_va = data_va + 0x100;
+    let bci_va = data_va + 0x140;
+    let fci_va = data_va + 0x180;
+    let mai_va = data_va + 0x1C0;
+    let ahb_va = data_va + 0x200;
+
+    // VkCommandBufferAllocateInfo: sType = 40, commandBufferCount = 1 @ +28
+    rt.mem.write_u32(cbai_va, 40).unwrap();
+    rt.mem.write_u32(cbai_va + 28, 1).unwrap();
+    // VkBufferCreateInfo: size = 256 @ +24, usage = 0x80 (STORAGE_BUFFER) @ +32
+    rt.mem.write_u32(bci_va, 12).unwrap();
+    rt.mem.write_u64(bci_va + 24, 256).unwrap();
+    rt.mem.write_u32(bci_va + 32, 0x80).unwrap();
+    // VkFenceCreateInfo: signaled = 0 @ +16
+    rt.mem.write_u32(fci_va, 8).unwrap();
+    rt.mem.write_u32(fci_va + 16, 0).unwrap();
+    // VkMemoryAllocateInfo: allocationSize = 256 @ +16, memoryTypeIndex = 0 @ +24
+    rt.mem.write_u32(mai_va, 5).unwrap();
+    rt.mem.write_u64(mai_va + 16, 256).unwrap();
+    rt.mem.write_u32(mai_va + 24, 0).unwrap();
+
+    let s_ci = rt.mem.allocate_hle_slot("vkCreateInstance").unwrap();
+    let s_enum = rt.mem.allocate_hle_slot("vkEnumeratePhysicalDevices").unwrap();
+    let s_cdev = rt.mem.allocate_hle_slot("vkCreateDevice").unwrap();
+    let s_gq = rt.mem.allocate_hle_slot("vkGetDeviceQueue").unwrap();
+    let s_cp = rt.mem.allocate_hle_slot("vkCreateCommandPool").unwrap();
+    let s_acb = rt.mem.allocate_hle_slot("vkAllocateCommandBuffers").unwrap();
+    let s_bcb = rt.mem.allocate_hle_slot("vkBeginCommandBuffer").unwrap();
+    let s_ecb = rt.mem.allocate_hle_slot("vkEndCommandBuffer").unwrap();
+    let s_cf = rt.mem.allocate_hle_slot("vkCreateFence").unwrap();
+    let s_qs = rt.mem.allocate_hle_slot("vkQueueSubmit").unwrap();
+    let s_wf = rt.mem.allocate_hle_slot("vkWaitForFences").unwrap();
+    let s_qi = rt.mem.allocate_hle_slot("vkQueueWaitIdle").unwrap();
+    let s_cbuf = rt.mem.allocate_hle_slot("vkCreateBuffer").unwrap();
+    let s_gmr = rt.mem.allocate_hle_slot("vkGetBufferMemoryRequirements").unwrap();
+    let s_am = rt.mem.allocate_hle_slot("vkAllocateMemory").unwrap();
+    let s_bbm = rt.mem.allocate_hle_slot("vkBindBufferMemory").unwrap();
+    let s_dbuf = rt.mem.allocate_hle_slot("vkDestroyBuffer").unwrap();
+    let s_fm = rt.mem.allocate_hle_slot("vkFreeMemory").unwrap();
+    let s_df = rt.mem.allocate_hle_slot("vkDestroyFence").unwrap();
+    let s_dcp = rt.mem.allocate_hle_slot("vkDestroyCommandPool").unwrap();
+    let s_ddev = rt.mem.allocate_hle_slot("vkDestroyDevice").unwrap();
+    let s_di = rt.mem.allocate_hle_slot("vkDestroyInstance").unwrap();
+    let s_ahba = rt.mem.allocate_hle_slot("AHardwareBuffer_allocate").unwrap();
+    let s_ahbr = rt.mem.allocate_hle_slot("AHardwareBuffer_release").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    c.push(movz64(0, 0, 0)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 2, inst_va);
+    push_u64_imm(&mut c, 9, s_ci); c.push(blr(9));
+    push_u64_imm(&mut c, 10, inst_va); c.push(ldr_u64(19, 10, 0));
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, count_va); c.push(movz64(2, 0, 0));
+    push_u64_imm(&mut c, 9, s_enum); c.push(blr(9));
+    c.push(orr_mov(0, 19)); push_u64_imm(&mut c, 1, count_va); push_u64_imm(&mut c, 2, devs_va);
+    push_u64_imm(&mut c, 9, s_enum); c.push(blr(9));
+    push_u64_imm(&mut c, 10, devs_va); c.push(ldr_u64(20, 10, 0));
+    c.push(orr_mov(0, 20)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, ldev_va);
+    push_u64_imm(&mut c, 9, s_cdev); c.push(blr(9));
+    push_u64_imm(&mut c, 10, ldev_va); c.push(ldr_u64(21, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, queue_va);
+    push_u64_imm(&mut c, 9, s_gq); c.push(blr(9));
+    push_u64_imm(&mut c, 10, queue_va); c.push(ldr_u64(22, 10, 0));
+
+    // CommandPool -> CommandBuffer -> Begin -> End
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, pool_va);
+    push_u64_imm(&mut c, 9, s_cp); c.push(blr(9));
+    push_u64_imm(&mut c, 10, pool_va); c.push(ldr_u64(23, 10, 0));
+    // Write pool handle into VkCommandBufferAllocateInfo @ +16
+    push_u64_imm(&mut c, 10, cbai_va);
+    c.push(0xF900_0957); // STR X23, [X10, #16]
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 1, cbai_va); push_u64_imm(&mut c, 2, cb_va);
+    push_u64_imm(&mut c, 9, s_acb); c.push(blr(9));
+    push_u64_imm(&mut c, 10, cb_va); c.push(ldr_u64(24, 10, 0));
+    c.push(orr_mov(0, 24)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_bcb); c.push(blr(9));
+    c.push(orr_mov(0, 24)); push_u64_imm(&mut c, 9, s_ecb); c.push(blr(9));
+
+    // Fence + QueueSubmit + WaitForFences + QueueWaitIdle
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 1, fci_va); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, fence_va);
+    push_u64_imm(&mut c, 9, s_cf); c.push(blr(9));
+    push_u64_imm(&mut c, 10, fence_va); c.push(ldr_u64(25, 10, 0));
+    c.push(orr_mov(0, 22)); c.push(movz64(1, 0, 0)); c.push(movz64(2, 0, 0)); c.push(orr_mov(3, 25));
+    push_u64_imm(&mut c, 9, s_qs); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 1, 0)); push_u64_imm(&mut c, 2, fence_va); c.push(movz64(3, 1, 0)); c.push(movz64(4, 1000, 0));
+    push_u64_imm(&mut c, 9, s_wf); c.push(blr(9));
+    c.push(orr_mov(0, 22)); push_u64_imm(&mut c, 9, s_qi); c.push(blr(9));
+
+    // Buffer -> GetBufferMemoryRequirements -> AllocateMemory -> BindBufferMemory
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 1, bci_va); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, buf_va);
+    push_u64_imm(&mut c, 9, s_cbuf); c.push(blr(9));
+    push_u64_imm(&mut c, 10, buf_va); c.push(ldr_u64(26, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 26)); push_u64_imm(&mut c, 2, req_va);
+    push_u64_imm(&mut c, 9, s_gmr); c.push(blr(9));
+    c.push(orr_mov(0, 21)); push_u64_imm(&mut c, 1, mai_va); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 3, mem_va);
+    push_u64_imm(&mut c, 9, s_am); c.push(blr(9));
+    push_u64_imm(&mut c, 10, mem_va); c.push(ldr_u64(27, 10, 0));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 26)); c.push(orr_mov(2, 27)); c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 9, s_bbm); c.push(blr(9));
+
+    // Cleanup
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 26)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_dbuf); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 27)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_fm); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 25)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_df); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(orr_mov(1, 23)); c.push(movz64(2, 0, 0)); push_u64_imm(&mut c, 9, s_dcp); c.push(blr(9));
+    c.push(orr_mov(0, 21)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_ddev); c.push(blr(9));
+    c.push(orr_mov(0, 19)); c.push(movz64(1, 0, 0)); push_u64_imm(&mut c, 9, s_di); c.push(blr(9));
+
+    // AHardwareBuffer_allocate / release
+    c.push(movz64(0, 0, 0)); push_u64_imm(&mut c, 1, ahb_va); push_u64_imm(&mut c, 9, s_ahba); c.push(blr(9));
+    push_u64_imm(&mut c, 10, ahb_va); c.push(ldr_u64(0, 10, 0)); push_u64_imm(&mut c, 9, s_ahbr); c.push(blr(9));
+
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0040_F000, &c);
+    rt.call(0x0040_F000, 10_000).unwrap();
+
+    assert_ne!(rt.mem.read_u64(pool_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(cb_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(fence_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(buf_va).unwrap(), 0);
+    assert_ne!(rt.mem.read_u64(mem_va).unwrap(), 0);
+    assert!(rt.mem.read_u64(req_va).unwrap() >= 256);
+    assert_ne!(rt.mem.read_u64(ahb_va).unwrap(), 0);
+}
+
+#[test]
+fn bionic_futex_shared_memory_and_audio_wav_export() {
+    use minidex_m8::audio_host::HostAudioOutput;
+    use minidex_m8::memory::{GuestMemory, SharedGuestMemory};
+    use minidex_m8::syscall_bionic::{SYS_FUTEX, SYS_SET_TID_ADDRESS};
+
+    // SharedGuestMemory cross-handle read/write
+    let mut base_mem = GuestMemory::new();
+    let shm_va = 0x0050_0000u64;
+    base_mem.alloc_at(shm_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    let shm = SharedGuestMemory::new(base_mem);
+    let shm2 = shm.clone_handle();
+    shm2.write_u64(shm_va, 0xDEAD_BEEF_CAFE_BABE).unwrap();
+    assert_eq!(shm.read_u64(shm_va).unwrap(), 0xDEAD_BEEF_CAFE_BABE);
+
+    // Bionic set_tid_address + futex WAIT/WAKE via guest AArch64 SVC
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x1000, PROT_READ | PROT_WRITE).unwrap();
+    let tid_ptr_va = data_va;
+    let futex_va = data_va + 0x10;
+    rt.mem.write_u32(futex_va, 42).unwrap();
+
+    let svc0 = 0xD400_0001u32;
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+    };
+
+    let mut c = Vec::new();
+    // set_tid_address(tid_ptr_va)
+    push_u64_imm(&mut c, 0, tid_ptr_va);
+    c.push(movz64(8, SYS_SET_TID_ADDRESS as u16, 0));
+    c.push(svc0);
+    c.push(orr_mov(19, 0));
+    // futex(futex_va, FUTEX_WAIT=0, expected=42) -> 0
+    push_u64_imm(&mut c, 0, futex_va);
+    c.push(movz64(1, 0, 0));
+    c.push(movz64(2, 42, 0));
+    c.push(movz64(8, SYS_FUTEX as u16, 0));
+    c.push(svc0);
+    c.push(orr_mov(20, 0));
+    // futex(futex_va, FUTEX_WAIT=0, expected=99) -> -11 (EAGAIN)
+    push_u64_imm(&mut c, 0, futex_va);
+    c.push(movz64(1, 0, 0));
+    c.push(movz64(2, 99, 0));
+    c.push(movz64(8, SYS_FUTEX as u16, 0));
+    c.push(svc0);
+    c.push(orr_mov(21, 0));
+    // futex(futex_va, FUTEX_WAKE=1, count=1) -> 1
+    push_u64_imm(&mut c, 0, futex_va);
+    c.push(movz64(1, 1, 0));
+    c.push(movz64(2, 1, 0));
+    c.push(movz64(8, SYS_FUTEX as u16, 0));
+    c.push(svc0);
+    c.push(orr_mov(22, 0));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0041_0000, &c);
+    rt.call(0x0041_0000, 10_000).unwrap();
+
+    assert_eq!(rt.syscalls.tid_address, tid_ptr_va);
+    assert_eq!(rt.cpu.x[19], rt.syscalls.tid as u64);
+    assert_eq!(rt.cpu.x[20], 0);
+    assert_eq!(rt.cpu.x[21] as i64, -11);
+    assert_eq!(rt.cpu.x[22], 1);
+    assert_eq!(rt.syscalls.futex_waits, 2);
+    assert_eq!(rt.syscalls.futex_wakes, 1);
+
+    // HostAudioOutput::export_wav writes valid RIFF/WAVE header + PCM data
+    let mut audio = HostAudioOutput::new();
+    let samples: Vec<i16> = (0..128)
+        .map(|i| ((i as f32 * 0.25).sin() * 12000.0) as i16)
+        .collect();
+    audio.write_pcm_i16(&samples, 2);
+    let wav_path = std::env::temp_dir().join(format!("minidex_m8_s10_{}.wav", std::process::id()));
+    let written = audio.export_wav(&wav_path, 48_000, 2).unwrap();
+    assert_eq!(written, 128);
+    let wav_bytes = std::fs::read(&wav_path).unwrap();
+    assert_eq!(&wav_bytes[0..4], b"RIFF");
+    assert_eq!(&wav_bytes[8..12], b"WAVE");
+    assert_eq!(wav_bytes.len(), 44 + 128 * 2);
+    let _ = std::fs::remove_file(&wav_path);
+}
+
+#[test]
+fn media_codec_h264_surface_texture_and_mp4_muxer() {
+    use minidex_m8::media_codec::{MediaCodecState, MediaMuxerState, SurfaceTextureState};
+
+    let mut codec = MediaCodecState::new();
+    let dec = codec.create_decoder("video/avc");
+    assert_eq!(codec.configure(dec, 64, 48), 0);
+    assert_eq!(codec.start(dec), 0);
+
+    // Minimal Annex-B H.264 stream: SPS (NAL type 7) + IDR slice (NAL type 5)
+    let annexb = [
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00,
+    ];
+    assert_eq!(codec.queue_input_buffer(dec, &annexb, 33_333), 0);
+    assert!(codec.nal_count(dec) >= 2);
+    let frame = codec.dequeue_output_frame(dec).expect("expected decoded frame");
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+    assert_eq!(frame.pts_us, 33_333);
+    assert_eq!(frame.rgba.len(), 64 * 48 * 4);
+    assert_eq!(codec.stop(dec), 0);
+    codec.delete(dec);
+
+    let mut st = SurfaceTextureState::new();
+    let st_id = st.create(7);
+    st.attach_frame(st_id, frame.width, frame.height, frame.rgba, 123_456_789);
+    let (fc, ts) = st.update_tex_image(st_id).expect("expected updated surface texture");
+    assert_eq!(fc, 1);
+    assert_eq!(ts, 123_456_789);
+    let mat = st.get_transform_matrix(st_id);
+    assert_eq!(mat[0], 1.0);
+    assert_eq!(mat[15], 1.0);
+
+    let mp4_path = std::env::temp_dir().join(format!("minidex_m8_s11_{}.mp4", std::process::id()));
+    let mut mux = MediaMuxerState::new();
+    let mx = mux.create(mp4_path.clone());
+    let track = mux.add_track(mx, "video/avc", 64, 48);
+    assert!(track >= 0);
+    assert_eq!(mux.start(mx), 0);
+    assert_eq!(mux.write_sample(mx, track, &annexb, 0, true), 0);
+    let bytes_written = mux.stop(mx).unwrap();
+    assert!(bytes_written > 32);
+    let mp4 = std::fs::read(&mp4_path).unwrap();
+    assert!(mp4.windows(4).any(|w| w == b"ftyp"), "missing ftyp box");
+    assert!(mp4.windows(4).any(|w| w == b"mdat"), "missing mdat box");
+    assert!(mp4.windows(4).any(|w| w == b"moov"), "missing moov box");
+    let _ = std::fs::remove_file(&mp4_path);
+}
+
+#[test]
+fn app_services_content_provider_work_manager_and_notifications() {
+    use minidex_m8::app_services::{
+        ContentProviderRegistry, NotificationCenter, WorkManagerState, WorkState,
+    };
+    use std::collections::BTreeMap;
+
+    let mut providers = ContentProviderRegistry::new();
+    let mut row = BTreeMap::new();
+    row.insert("name".to_string(), "alpha".to_string());
+    row.insert("status".to_string(), "new".to_string());
+    providers.insert("content://minidex.test/items", row);
+
+    let cursor = providers.query("content://minidex.test/items", Some("name"), Some("alpha"));
+    assert!(providers.cursor_next(cursor));
+    assert_eq!(providers.cursor_get(cursor, "status"), Some("new"));
+    providers.cursor_close(cursor);
+
+    assert_eq!(providers.update("content://minidex.test/items", "status", "done"), 1);
+    assert_eq!(providers.delete("content://minidex.test/items", "status", "done"), 1);
+
+    let mut wm = WorkManagerState::new();
+    let wid = wm.enqueue("sync", "com.example.SyncWorker");
+    assert_eq!(wm.get_state(wid), Some(WorkState::Enqueued));
+    assert_eq!(wm.run_pending(), 1);
+    assert_eq!(wm.get_state(wid), Some(WorkState::Succeeded));
+
+    let mut nc = NotificationCenter::new();
+    nc.create_channel("default", "General");
+    nc.notify(1, "default", "MiniDeX", "Stage 11 active");
+    assert_eq!(nc.active_count(), 1);
+    nc.cancel(1);
+    assert_eq!(nc.active_count(), 0);
+}
+
+#[test]
+fn http_client_loopback_rest_and_push_message_queue() {
+    use minidex_m8::net_http::{HttpClientState, PushMessageQueue};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut sock, _)) = listener.accept() {
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf);
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nstage11-ok";
+            let _ = sock.write_all(resp);
+        }
+    });
+
+    let mut client = HttpClientState::new();
+    let url = format!("http://127.0.0.1:{port}/health");
+    let resp = client.request("GET", &url, &[], &[]).unwrap();
+    srv.join().unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, b"stage11-ok");
+
+    let mut push = PushMessageQueue::new();
+    let token = push.register_token("com.example.app");
+    assert!(!token.is_empty());
+    push.enqueue_message("Update", "Ready");
+    assert_eq!(push.pending_count(), 1);
+    assert_eq!(
+        push.poll_message(),
+        Some(("Update".to_string(), "Ready".to_string()))
+    );
+    assert_eq!(push.pending_count(), 0);
+}
+
+#[test]
+fn app_store_fdroid_aurora_and_microg_default() {
+    use minidex_m8::app_store::{AppSource, AppStoreManager};
+
+    let mut store = AppStoreManager::new();
+    assert!(store.microg_config().enabled_by_default);
+    assert!(store.microg_config().download_option_available);
+    assert!(store.find_package("org.fdroid.fdroid").is_some());
+    assert!(store.find_package("com.aurora.store").is_some());
+    let gms = store.find_package("com.google.android.gms").expect("microG entry missing");
+    assert!(gms.default_recommended);
+
+    let added = store.parse_fdroid_repo_lines(
+        "org.example.tool|Example Tool|1.2.3|https://f-droid.org/repo/org.example.tool_123.apk\n",
+    );
+    assert_eq!(added, 1);
+    let plan = store
+        .plan_download("org.example.tool", std::path::Path::new("downloads"))
+        .unwrap();
+    assert_eq!(plan.source, AppSource::FDroid);
+    assert!(plan.url.contains("org.example.tool"));
+}
+
+#[test]
+fn ui_canvas_view_tree_render_png_decode_and_click_dispatch() {
+    use minidex_m8::ui_canvas::{Bitmap, Rect, ViewKind, ViewNode, ViewTree};
+
+    let mut tree = ViewTree::new();
+    tree.add_view(ViewNode {
+        id: "bg".to_string(),
+        kind: ViewKind::Container,
+        rect: Rect { x: 0, y: 0, w: 200, h: 120 },
+        text: String::new(),
+        bg_rgba: [20, 24, 32, 255],
+        fg_rgba: [255, 255, 255, 255],
+        clicks: 0,
+    });
+    tree.add_view(ViewNode {
+        id: "title".to_string(),
+        kind: ViewKind::TextView,
+        rect: Rect { x: 10, y: 10, w: 180, h: 24 },
+        text: "MINIDEX M8".to_string(),
+        bg_rgba: [30, 40, 56, 255],
+        fg_rgba: [240, 248, 255, 255],
+        clicks: 0,
+    });
+    tree.add_view(ViewNode {
+        id: "ok_btn".to_string(),
+        kind: ViewKind::Button,
+        rect: Rect { x: 40, y: 60, w: 120, h: 36 },
+        text: "OK".to_string(),
+        bg_rgba: [46, 134, 222, 255],
+        fg_rgba: [255, 255, 255, 255],
+        clicks: 0,
+    });
+
+    let bmp = tree.render(200, 120);
+    assert_eq!(bmp.width, 200);
+    assert_eq!(bmp.height, 120);
+    assert_eq!(bmp.rgba.len(), 200 * 120 * 4);
+
+    let png_path = std::env::temp_dir().join(format!("minidex_m8_s12_ui_{}.png", std::process::id()));
+    bmp.save_png(&png_path).unwrap();
+    let png_bytes = std::fs::read(&png_path).unwrap();
+    let decoded = Bitmap::decode_png(&png_bytes).unwrap();
+    assert_eq!(decoded.width, 200);
+    assert_eq!(decoded.height, 120);
+    assert_eq!(decoded.rgba, bmp.rgba);
+    let _ = std::fs::remove_file(&png_path);
+
+    // Hit-test topmost button
+    let hit = tree.dispatch_click(100, 75);
+    assert_eq!(hit.as_deref(), Some("ok_btn"));
+    assert_eq!(tree.get_view("ok_btn").unwrap().clicks, 1);
+    assert_eq!(tree.get_view("bg").unwrap().clicks, 0);
+}
+
+#[test]
+fn sqlite_store_guest_hle_create_insert_select_and_persist() {
+    use minidex_m8::sqlite_store::SqliteEngine;
+
+    let db_path = std::env::temp_dir().join(format!("minidex_m8_s12_{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&db_path);
+    let db_path_str = db_path.to_string_lossy().to_string();
+
+    let mut rt = M8Runtime::new(None).unwrap();
+    let data_va = 0x0050_0000u64;
+    rt.mem.alloc_at(data_va, 0x2000, PROT_READ | PROT_WRITE).unwrap();
+    let path_va = data_va;
+    let ppdb_va = data_va + 0x100;
+    let sql1_va = data_va + 0x200;
+    let sql2_va = data_va + 0x300;
+    let err_va = data_va + 0x400;
+
+    rt.mem.write_cstr(path_va, &db_path_str).unwrap();
+    rt.mem
+        .write_cstr(sql1_va, "CREATE TABLE scores (name, pts)")
+        .unwrap();
+    rt.mem
+        .write_cstr(sql2_va, "INSERT INTO scores VALUES ('alice', '100')")
+        .unwrap();
+
+    let s_open = rt.mem.allocate_hle_slot("sqlite3_open").unwrap();
+    let s_exec = rt.mem.allocate_hle_slot("sqlite3_exec").unwrap();
+    let s_close = rt.mem.allocate_hle_slot("sqlite3_close").unwrap();
+
+    let push_u64_imm = |c: &mut Vec<u32>, rd: u32, v: u64| {
+        c.push(movz64(rd, (v & 0xFFFF) as u16, 0));
+        c.push(movk64(rd, ((v >> 16) & 0xFFFF) as u16, 1));
+        c.push(movk64(rd, ((v >> 32) & 0xFFFF) as u16, 2));
+        c.push(movk64(rd, ((v >> 48) & 0xFFFF) as u16, 3));
+    };
+
+    let mut c = vec![stp_pre(29, 30, -2)];
+    // sqlite3_open(path, &db)
+    push_u64_imm(&mut c, 0, path_va);
+    push_u64_imm(&mut c, 1, ppdb_va);
+    push_u64_imm(&mut c, 9, s_open);
+    c.push(blr(9));
+    c.push(orr_mov(20, 0)); // open rc
+    push_u64_imm(&mut c, 10, ppdb_va);
+    c.push(ldr_u64(19, 10, 0)); // db handle
+
+    // sqlite3_exec(db, CREATE TABLE, NULL, NULL, &err)
+    c.push(orr_mov(0, 19));
+    push_u64_imm(&mut c, 1, sql1_va);
+    c.push(movz64(2, 0, 0));
+    c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 4, err_va);
+    push_u64_imm(&mut c, 9, s_exec);
+    c.push(blr(9));
+    c.push(orr_mov(21, 0));
+
+    // sqlite3_exec(db, INSERT, NULL, NULL, &err)
+    c.push(orr_mov(0, 19));
+    push_u64_imm(&mut c, 1, sql2_va);
+    c.push(movz64(2, 0, 0));
+    c.push(movz64(3, 0, 0));
+    push_u64_imm(&mut c, 4, err_va);
+    push_u64_imm(&mut c, 9, s_exec);
+    c.push(blr(9));
+    c.push(orr_mov(22, 0));
+
+    // sqlite3_close(db)
+    c.push(orr_mov(0, 19));
+    push_u64_imm(&mut c, 9, s_close);
+    c.push(blr(9));
+    c.push(orr_mov(23, 0));
+
+    c.push(ldp_post(29, 30, 2));
+    c.push(0xD65F_03C0);
+
+    emit_code(&mut rt, 0x0041_1000, &c);
+    rt.call(0x0041_1000, 10_000).unwrap();
+
+    assert_eq!(rt.cpu.x[20], 0);
+    assert_eq!(rt.cpu.x[21], 0);
+    assert_eq!(rt.cpu.x[22], 0);
+    assert_eq!(rt.cpu.x[23], 0);
+    assert!(db_path.exists(), "sqlite file should be persisted");
+
+    // Reopen persisted file in a fresh SqliteEngine and verify SELECT + DELETE
+    let mut eng = SqliteEngine::new();
+    let db = eng.open(&db_path_str);
+    let rows = eng.exec(db, "SELECT * FROM scores WHERE name='alice'").unwrap();
+    assert_eq!(rows, vec![vec!["alice".to_string(), "100".to_string()]]);
+    eng.exec(db, "DELETE FROM scores WHERE name='alice'").unwrap();
+    let after = eng.exec(db, "SELECT * FROM scores").unwrap();
+    assert!(after.is_empty());
+    assert_eq!(eng.close(db), 0);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn android_shell_package_manager_intent_clipboard_and_webview() {
+    use minidex_m8::android_shell::{
+        ClipboardState, InstalledPackage, Intent, PackageManagerState, WebViewState,
+    };
+
+    let mut pm = PackageManagerState::new();
+    pm.install_package(InstalledPackage {
+        package_id: "org.example.game".to_string(),
+        label: "Example Game".to_string(),
+        version: "2.0.1".to_string(),
+        main_activity: ".MainActivity".to_string(),
+        apk_path: None,
+    });
+    assert!(pm.get_package("org.example.game").is_some());
+    assert_eq!(pm.list_packages().len(), 1);
+    let resolved = pm.resolve_intent(&Intent {
+        action: "android.intent.action.MAIN".to_string(),
+        package: Some("org.example.game".to_string()),
+        data_uri: None,
+    });
+    assert_eq!(resolved.as_deref(), Some("org.example.game/.MainActivity"));
+    assert!(pm.uninstall_package("org.example.game"));
+    assert!(pm.list_packages().is_empty());
+
+    let mut cb = ClipboardState::new();
+    cb.set_text("minidex-stage12");
+    assert_eq!(cb.get_text(), "minidex-stage12");
+
+    let mut wv = WebViewState::new();
+    wv.load_url("https://example.org/home");
+    wv.load_url("https://example.org/docs");
+    assert_eq!(wv.current_url(), Some("https://example.org/docs"));
+    assert_eq!(wv.history().len(), 2);
+    let eval_count = wv.eval_js("console.log('ok')");
+    assert_eq!(eval_count, 1);
+    let _ = wv.webview2_available();
 }

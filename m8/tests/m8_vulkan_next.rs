@@ -7,7 +7,7 @@
 //!
 //! None of these tests load an ICD or touch a real GPU.
 
-use minidex_m8::vulkan_hw::*;
+use minidex_m8::vulkan_hw_ext::*;
 
 fn soft_device() -> (SoftwareVulkan, u64, u64, u64) {
     let mut vk = SoftwareVulkan::new();
